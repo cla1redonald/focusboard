@@ -14,15 +14,45 @@
 #   git push origin feature-x       (explicit non-main branch — even from a main checkout)
 #   anything that isn't a git push
 #
-# exit 0 = allow, exit 2 = block. Never crashes a turn (degrades to allow on bad input).
+# exit 0 = allow, exit 2 = block.
+#
+# FAIL-CLOSED, NARROWLY (decided 2026-12): this hook sees EVERY Bash call, so blocking all
+# of them when jq is missing would wedge the session. Instead:
+#   * jq present            → parse with jq (as before)
+#   * jq missing, python3   → parse with python3 (same checks, nothing lost)
+#   * neither, or bad JSON  → if the raw input mentions both "git" and "push", BLOCK with an
+#                             install hint (cannot prove it is not a push to main);
+#                             anything else is allowed, since it cannot be a push.
 
 set -uo pipefail
 
 input="$(cat)"
-command -v jq >/dev/null 2>&1 || exit 0   # no jq → can't inspect; don't block blindly
 
-cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null)"
-cwd="$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)"
+parsed=0; cmd=""; cwd=""
+if command -v jq >/dev/null 2>&1; then
+  if cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null)"; then
+    cwd="$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)"; parsed=1
+  fi
+elif command -v python3 >/dev/null 2>&1; then
+  # Two lines out: cwd first (never contains a newline in practice), then the command.
+  if out="$(printf '%s' "$input" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print(d.get("cwd") or "")
+sys.stdout.write(((d.get("tool_input") or {}).get("command") or "") + "\n.")' 2>/dev/null)"; then
+    # the trailing "\n." sentinel keeps an empty command from collapsing into the cwd line
+    cwd="${out%%$'\n'*}"; cmd="${out#*$'\n'}"; cmd="${cmd%$'\n'.}"; parsed=1
+  fi
+fi
+
+if [ "$parsed" -eq 0 ]; then
+  if printf '%s' "$input" | grep -Eq '\bgit\b' && printf '%s' "$input" | grep -Eq '\bpush\b'; then
+    printf '[ShipIt gate: no-push-to-main] BLOCKED: cannot inspect this command (no jq or python3, or unparseable hook input) and it looks like a git push.\n' >&2
+    printf 'This gate fails closed for pushes. Install jq (brew install jq) and retry.\n' >&2
+    exit 2
+  fi
+  exit 0
+fi
 [ -n "$cmd" ] || exit 0
 
 # Must actually be a git push (covers `git -C dir push`, compound `... && git push`).

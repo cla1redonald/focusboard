@@ -1,0 +1,145 @@
+name: Runtime smoke-test (authed)
+
+# The AUTHENTICATED tier of the runtime smoke gate: data correctness, not just liveness.
+# It is the only place SHIPIT_SMOKE_AUTH_TOKEN exists, and it is built so a pull request
+# cannot reach that token.
+#
+# WHY A SEPARATE WORKFLOW. runtime-smoke.yml fires on `deployment_status`, and for that
+# event GitHub runs the workflow file from the DEPLOYED commit. A preview deploy of a PR
+# therefore runs the PR's copy of the workflow, and anything a workflow file can name, a PR
+# can name: checking out the default branch inside that file is not a trust boundary.
+# Two things here are outside a PR's reach:
+#   1. `workflow_run` always uses the workflow file on the DEFAULT branch. A PR that edits
+#      this file changes nothing until it is merged.
+#   2. The token is a secret of the `smoke-authed` ENVIRONMENT, and that environment only
+#      accepts runs from the default branch. A PR that adds its own workflow naming the
+#      environment is refused by GitHub before the job starts.
+#
+# ONE-TIME SETUP BY THE REPO OWNER (the installer cannot do this, and without it the token
+# is NOT protected):
+#   a. Settings > Environments > New environment > `smoke-authed`
+#   b. Deployment branches and tags > Selected branches and tags > add the default branch only
+#   c. Add the token as an ENVIRONMENT secret named SHIPIT_SMOKE_AUTH_TOKEN
+#      (FocusBoard: plus the four secrets listed under FOCUSBOARD LOCAL CHANGES below)
+#   d. DELETE any repository-level copy of the token (for example SHIPIT_SMOKE_TOKEN).
+#      A repository secret is readable by every workflow, including a PR's.
+# Until (a) to (c) and (e) are done this job reports "NOT RUN: authed (no token)". If the
+# environment exists but allows every branch, the job FAILS and tells you to restrict it.
+#
+#   e. In .shipit-gates/smoke.conf set SHIPIT_SMOKE_AUTH_ORIGIN to the production origin, for
+#      example https://app.example.com
+#
+# FOCUSBOARD LOCAL CHANGES to the ShipIt template (keep these when re-installing):
+#   * Five environment secrets, not one. Besides SHIPIT_SMOKE_AUTH_TOKEN the token step
+#     reads FOCUSBOARD_SMOKE_EMAIL, FOCUSBOARD_SMOKE_PASSWORD, SUPABASE_URL and
+#     SUPABASE_ANON_KEY. All five must be secrets of the `smoke-authed` environment and
+#     none may exist as a repository secret. `npm run smoke:setup -- --gh-secret` writes
+#     the first three to the environment; add the two Supabase values by hand.
+#   * SHIPIT_SMOKE_AUTH_CMD (scripts/smoke-authed.sh) runs the two login-based scripts,
+#     scripts/oauth-smoke.mjs and scripts/ai-smoke.mjs. They used to run as the E2E tier
+#     of runtime-smoke.yml with repository secrets. They type the smoke password into the
+#     deploy, so they get the same rule as the token: default-branch code, production
+#     origin only.
+#   * Node and Playwright are installed for oauth-smoke.mjs, in steps that hold no secret.
+#   * api/_lib/smoke-workflow-secrets.test.ts fails CI if a secret is named outside the
+#     job bound to `smoke-authed`.
+#
+# The token is only ever sent to that configured production origin, and only after a
+# deploy of a commit that is already on the default branch. The URL is never taken from
+# the event or from a deployment record, because those can be written by anyone with
+# write access. Preview deploys get the unauthenticated tiers only: their code is the
+# PR's code, and it would simply read the token off the request.
+# NOTE: the installer rewrites the gate paths below into the repo's local gate dir.
+
+on:
+  workflow_run:
+    workflows: ["Runtime smoke-test"]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read       # read the environment's branch restriction
+
+jobs:
+  # No environment, no secret: is there an authed tier to run at all? Keeping this out of
+  # the environment-bound job means a repo with no authed config never touches (or
+  # auto-creates) the environment.
+  configured:
+    if: github.event.workflow_run.event == 'deployment_status' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      authed: ${{ steps.check.outputs.authed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Is an authed tier configured on the default branch?
+        id: check
+        run: |
+          if [ -f .shipit-gates/smoke.conf ] && grep -Eq '^[[:space:]]*SHIPIT_SMOKE_AUTH_(PATHS|CMD)=[^[:space:]#]' .shipit-gates/smoke.conf; then
+            echo "authed=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "authed=0" >> "$GITHUB_OUTPUT"
+            echo "No SHIPIT_SMOKE_AUTH_PATHS / SHIPIT_SMOKE_AUTH_CMD in .shipit-gates/smoke.conf: no authed tier requested, nothing to run."
+          fi
+
+  runtime-smoke-authed:
+    needs: configured
+    if: needs.configured.outputs.authed == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: smoke-authed
+    steps:
+      # No `ref`: for workflow_run this is the default branch. Config, gate scripts and any
+      # AUTH_CMD script all come from there.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether the authed tier may run (no token in this step)
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SMOKE_SHA: ${{ github.event.workflow_run.head_sha }}
+          SMOKE_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SMOKE_ENVIRONMENT: smoke-authed
+        run: |
+          set -a; . .shipit-gates/smoke.conf; set +a     # default-branch config: SHIPIT_SMOKE_AUTH_ORIGIN
+          bash .shipit-gates/smoke-authed-target.sh
+
+      # FocusBoard: scripts/oauth-smoke.mjs drives a real browser. These two steps hold no
+      # secret. package.json and the lockfile are the default branch's.
+      - uses: actions/setup-node@v4
+        if: steps.target.outputs.run == '1'
+        with:
+          node-version: "20"
+
+      - name: Install Playwright (for scripts/oauth-smoke.mjs)
+        if: steps.target.outputs.run == '1'
+        run: npm i playwright && npx playwright install --with-deps chromium
+
+      - name: Authed smoke against the configured production origin
+        id: smoke
+        if: steps.target.outputs.run == '1'
+        env:
+          SHIPIT_DEPLOY_URL: ${{ steps.target.outputs.url }}
+          SHIPIT_SMOKE_TIERS: authed
+          SHIPIT_SMOKE_BASE: origin/${{ github.event.repository.default_branch }}
+          SHIPIT_SMOKE_HEAD: ${{ github.event.workflow_run.head_sha }}
+          # An ENVIRONMENT secret. Do not replace this with a repository secret.
+          SHIPIT_SMOKE_AUTH_TOKEN: ${{ secrets.SHIPIT_SMOKE_AUTH_TOKEN }}
+          # FocusBoard: the smoke account login for scripts/oauth-smoke.mjs and
+          # scripts/ai-smoke.mjs (run by SHIPIT_SMOKE_AUTH_CMD). ENVIRONMENT secrets too.
+          FOCUSBOARD_SMOKE_EMAIL: ${{ secrets.FOCUSBOARD_SMOKE_EMAIL }}
+          FOCUSBOARD_SMOKE_PASSWORD: ${{ secrets.FOCUSBOARD_SMOKE_PASSWORD }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -a; . .shipit-gates/smoke.conf; set +a
+          bash .shipit-gates/runtime-smoke-test.sh
+
+      - name: "Result: NOT RUN or PARTIAL (not a clean pass)"
+        if: steps.target.outputs.run != '1' || steps.smoke.outputs.result == 'skipped' || steps.smoke.outputs.not_run != ''
+        run: echo "::warning::runtime-smoke[authed] did not fully run. See the job summary for which tier and why."

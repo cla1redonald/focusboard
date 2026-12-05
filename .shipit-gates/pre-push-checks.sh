@@ -56,6 +56,8 @@ ${more_line}"
   if [ "$first_char" = "{" ]; then
     IS_HOOK=1
     # Extract .tool_input.command with jq if available, else grep fallback
+    # (no jq is NOT a bypass here: the grep fallback still detects the push, and the
+    #  real enforcement path is the git pre-push hook, which needs no JSON at all)
     if command -v jq >/dev/null 2>&1; then
       COMMAND="$(printf '%s' "$raw_stdin" | jq -r '.tool_input.command // empty' 2>/dev/null || true)"
     else

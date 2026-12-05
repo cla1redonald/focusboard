@@ -308,6 +308,24 @@ Soft-revoke (sets `revoked_at`). `404 NOT_FOUND` if not found / already revoked.
 
 ---
 
+### Board command agent · `card:write`
+
+#### `POST /api/ai/agent`
+
+Runs a natural-language instruction against the caller's board. Unlike the standalone `api/ai/*` functions below, this **is** a Hono route: it is in `ROUTE_SCOPES` (`card:write`) and uses the standard `{ ok, ... }` envelope.
+
+Body: `{ instruction }`. `instruction` is required, trimmed, and at most 1000 characters.
+
+The handler runs an Anthropic tool-use loop (`claude-sonnet-4-6`, at most 10 round trips, 1024 output tokens each, so every request is billable). The model can read the board with `list_cards` and mutate it with `add_card`, `move_card`, `done_card`, `update_card` and `move_cards`. Mutations execute immediately, in-process, through the same routes the confirmation gate uses, with the caller's own `Authorization` header, so `card:write` and each route's own checks are re-enforced on every step. There is no confirmation step.
+
+Returns `{ summary, steps, stoppedAtCap }`:
+
+- `summary`: the model's closing text.
+- `steps`: one entry per mutation attempted, `{ tool, args, ok, error? }`. Reads are not listed.
+- `stoppedAtCap`: `true` if the loop hit the 10 round trip limit before the model finished. Some steps may be incomplete; re-read the board.
+
+Errors: `400 VALIDATION` (missing or over-long `instruction`), `500 INTERNAL` (`ANTHROPIC_API_KEY` not set, or the model call failed). A failed tool call does not fail the request: it is reported in `steps` with `ok: false`.
+
 ### Confirmations · `card:write`
 
 Durable Tier-3 confirmation gate for the hosted MCP server (replaces the old in-memory map). Both routes require `card:write` — every gated tool mutates cards.
