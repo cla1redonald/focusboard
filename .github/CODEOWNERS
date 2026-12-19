@@ -1,0 +1,4 @@
+# Every change needs Claire's review before it merges to main (the main ruleset
+# requires a code-owner approval). Factory PRs are authored by the factory account,
+# so this approval is Door 2.
+* @cla1redonald
