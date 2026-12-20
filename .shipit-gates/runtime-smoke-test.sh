@@ -98,8 +98,29 @@ URL="${SHIPIT_DEPLOY_URL:-${1:-}}"
 if [ -z "$URL" ]; then
   finish skipped "no deploy URL (set SHIPIT_DEPLOY_URL or pass one), nothing was checked"
 fi
+# Escape hatches ([no-docs], [no-test], [no-smoke], ...) are refused on factory branches
+# (factory design D12 / R2): an agent must not be able to switch off the gate that judges it.
+# SHIPIT_FACTORY_BRANCH_RE is the pattern (an ERE, default ^factory/). SHIPIT_BRANCH names the
+# branch or branches under test when git cannot tell (CI sets it); "(unknown)" counts as factory.
+shipit_on_factory_branch() {
+  local re="${SHIPIT_FACTORY_BRANCH_RE:-^factory/}" b list
+  if [ -n "${SHIPIT_BRANCH:-}" ]; then list="$SHIPIT_BRANCH"
+  elif [ -n "${GITHUB_HEAD_REF:-}" ]; then list="$GITHUB_HEAD_REF"
+  elif [ -n "${GITHUB_ACTIONS:-}" ] && [ "${GITHUB_REF_TYPE:-}" = branch ]; then list="${GITHUB_REF_NAME:-}"
+  else list="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  fi
+  for b in $list; do
+    [ "$b" = "(unknown)" ] && return 0
+    printf '%s\n' "$b" | grep -qE -- "$re" && return 0
+  done
+  return 1
+}
 if git log --format='%B' "${SHIPIT_SMOKE_BASE:-origin/main}..${SHIPIT_SMOKE_HEAD:-HEAD}" 2>/dev/null | grep -qiF '[no-smoke]'; then
-  finish skipped "[no-smoke] override present in the commits under test"
+  if shipit_on_factory_branch; then
+    echo "::warning::[no-smoke] is refused on factory branches (or on a deploy whose branch could not be found); smoke-testing anyway."
+  else
+    finish skipped "[no-smoke] override present in the commits under test"
+  fi
 fi
 
 fail=0; checks=0

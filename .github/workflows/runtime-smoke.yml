@@ -35,18 +35,19 @@ name: Runtime smoke-test
 
 on: deployment_status
 
-permissions:
-  contents: read
+permissions: {}   # nothing by default; each job asks for what it needs (ShipIt factory design R2)
 
 jobs:
   runtime-smoke:
+    permissions:
+      contents: read
     # Only when a deploy actually succeeded, and only if we got a URL to hit.
     # (The smoke-authed environment's own deployment records are ignored: no loop.)
     if: github.event.deployment_status.state == 'success' && github.event.deployment_status.environment_url != '' && github.event.deployment.environment != 'smoke-authed'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           # The trusted side: default branch, NOT the deployed sha (see TRUST BOUNDARY).
@@ -68,7 +69,7 @@ jobs:
             echo "ui=0" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: steps.conf.outputs.skip == '0' && steps.conf.outputs.ui == '1'
         with:
           node-version: "20"
@@ -77,11 +78,26 @@ jobs:
         if: steps.conf.outputs.skip == '0' && steps.conf.outputs.ui == '1'
         run: npm i playwright && npx playwright install --with-deps chromium
 
+      - name: Which branch was deployed (for the [no-smoke] rule)
+        id: branch
+        if: steps.conf.outputs.skip == '0'
+        # Vercel's deployment ref is a commit sha, so ask GitHub which branch has it at its head.
+        # Not found means "(unknown)", which refuses [no-smoke] (the smoke runs; nothing is lost).
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.deployment.sha }}
+        run: |
+          list=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/branches-where-head" -q '.[].name' 2>/dev/null | tr '\n' ' ')
+          [ -n "${list// /}" ] || list="(unknown)"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
       - name: Smoke-test the live deploy
         id: smoke
         if: steps.conf.outputs.skip == '0'
         env:
           SHIPIT_DEPLOY_URL: ${{ github.event.deployment_status.environment_url }}
+          SHIPIT_BRANCH: ${{ steps.branch.outputs.list }}
+          SHIPIT_FACTORY_BRANCH_RE: ${{ vars.SHIPIT_FACTORY_BRANCH_RE }}
           # The deployed commit, as data only: the [no-smoke] scan reads its messages.
           SHIPIT_SMOKE_BASE: origin/${{ github.event.repository.default_branch }}
           SHIPIT_SMOKE_HEAD: ${{ github.event.deployment_status.deployment.sha }}

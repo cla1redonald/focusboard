@@ -56,22 +56,22 @@ on:
     workflows: ["Runtime smoke-test"]
     types: [completed]
 
-permissions:
-  contents: read
-  actions: read       # read the environment's branch restriction
+permissions: {}   # nothing by default; each job asks for what it needs (ShipIt factory design R2)
 
 jobs:
   # No environment, no secret: is there an authed tier to run at all? Keeping this out of
   # the environment-bound job means a repo with no authed config never touches (or
   # auto-creates) the environment.
   configured:
+    permissions:
+      contents: read
     if: github.event.workflow_run.event == 'deployment_status' && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
       authed: ${{ steps.check.outputs.authed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Is an authed tier configured on the default branch?
@@ -85,6 +85,9 @@ jobs:
           fi
 
   runtime-smoke-authed:
+    permissions:
+      contents: read
+      actions: read       # read the environment's branch restriction
     needs: configured
     if: needs.configured.outputs.authed == '1'
     runs-on: ubuntu-latest
@@ -93,7 +96,7 @@ jobs:
     steps:
       # No `ref`: for workflow_run this is the default branch. Config, gate scripts and any
       # AUTH_CMD script all come from there.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -111,7 +114,7 @@ jobs:
 
       # FocusBoard: scripts/oauth-smoke.mjs drives a real browser. These two steps hold no
       # secret. package.json and the lockfile are the default branch's.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: steps.target.outputs.run == '1'
         with:
           node-version: "20"
