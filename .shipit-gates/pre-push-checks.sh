@@ -92,6 +92,28 @@ if [ "$SKIP_TESTS" = "0" ] && command -v git >/dev/null 2>&1; then
   fi
 fi
 
+# Escape hatches ([no-docs], [no-test], [no-smoke], ...) are refused on factory branches
+# (factory design D12 / R2): an agent must not be able to switch off the gate that judges it.
+# SHIPIT_FACTORY_BRANCH_RE is the pattern (an ERE, default ^factory/). SHIPIT_BRANCH names the
+# branch or branches under test when git cannot tell (CI sets it); "(unknown)" counts as factory.
+shipit_on_factory_branch() {
+  local re="${SHIPIT_FACTORY_BRANCH_RE:-^factory/}" b list
+  if [ -n "${SHIPIT_BRANCH:-}" ]; then list="$SHIPIT_BRANCH"
+  elif [ -n "${GITHUB_HEAD_REF:-}" ]; then list="$GITHUB_HEAD_REF"
+  elif [ -n "${GITHUB_ACTIONS:-}" ] && [ "${GITHUB_REF_TYPE:-}" = branch ]; then list="${GITHUB_REF_NAME:-}"
+  else list="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  fi
+  for b in $list; do
+    [ "$b" = "(unknown)" ] && return 0
+    printf '%s\n' "$b" | grep -qE -- "$re" && return 0
+  done
+  return 1
+}
+if [ "$SKIP_TESTS" = "1" ] && shipit_on_factory_branch; then
+  printf '[ShipIt Gate S4] [no-test] / SHIPIT_NO_TEST is refused on factory branches; running checks.\n' >&2
+  SKIP_TESTS=0
+fi
+
 if [ "$SKIP_TESTS" = "1" ]; then
   printf '[ShipIt Gate S4] [no-test] override active — skipping test/typecheck/build.\n' >&2
 fi

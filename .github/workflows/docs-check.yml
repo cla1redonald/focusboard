@@ -9,15 +9,16 @@ on:
   pull_request:
     branches: [main]
 
-permissions:
-  contents: read
+permissions: {}   # nothing by default; each job asks for what it needs (ShipIt factory design R2)
 
 jobs:
   docs-sync:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0   # need history to diff against the base branch
       - name: Check docs kept in sync with code (touch gate)
@@ -28,10 +29,12 @@ jobs:
   # touch gate above cannot (an unrelated doc edit satisfies the touch gate while
   # API.md/SUPABASE.md silently go stale — the FocusBoard Phase 3–6 incident).
   docs-coverage:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Check docs cover every route + table

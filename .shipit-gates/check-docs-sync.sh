@@ -50,6 +50,28 @@ fi
 docs=$(printf '%s\n' "$changed" | grep -E "$DOCS_RE" || true)
 override=$(printf '%s\n' "$msg" | grep -ci '\[no-docs\]' || true)
 
+# Escape hatches ([no-docs], [no-test], [no-smoke], ...) are refused on factory branches
+# (factory design D12 / R2): an agent must not be able to switch off the gate that judges it.
+# SHIPIT_FACTORY_BRANCH_RE is the pattern (an ERE, default ^factory/). SHIPIT_BRANCH names the
+# branch or branches under test when git cannot tell (CI sets it); "(unknown)" counts as factory.
+shipit_on_factory_branch() {
+  local re="${SHIPIT_FACTORY_BRANCH_RE:-^factory/}" b list
+  if [ -n "${SHIPIT_BRANCH:-}" ]; then list="$SHIPIT_BRANCH"
+  elif [ -n "${GITHUB_HEAD_REF:-}" ]; then list="$GITHUB_HEAD_REF"
+  elif [ -n "${GITHUB_ACTIONS:-}" ] && [ "${GITHUB_REF_TYPE:-}" = branch ]; then list="${GITHUB_REF_NAME:-}"
+  else list="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  fi
+  for b in $list; do
+    [ "$b" = "(unknown)" ] && return 0
+    printf '%s\n' "$b" | grep -qE -- "$re" && return 0
+  done
+  return 1
+}
+if [ "${override:-0}" -gt 0 ] && shipit_on_factory_branch; then
+  echo "::warning::[no-docs] is refused on factory branches; checking docs anyway."
+  override=0
+fi
+
 if [ -n "$code" ] && [ -z "$docs" ] && [ "${override:-0}" -eq 0 ]; then
   echo "::error::Code changed but no docs were updated."
   echo "Update README.md / CLAUDE.md / AGENTS.md / HISTORY.md / docs/ to match — or add [no-docs] to a commit message if this genuinely needs none."
