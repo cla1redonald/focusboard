@@ -26,7 +26,7 @@
 
 set -uo pipefail
 
-CODE_RE="${SHIPIT_CODE_RE:-^(scripts/|agents/|commands/|hooks/|gates/|src/|app/|web/|api/|lib/|server/|packages/|components/|pages/)}"
+CODE_RE="${SHIPIT_CODE_RE:-^(scripts/|agents/|commands/|hooks/|gates/|factory/|src/|app/|web/|api/|lib/|server/|packages/|components/|pages/)}"
 DOCS_RE="${SHIPIT_DOCS_RE:-^(README\.md|CLAUDE\.md|AGENTS\.md|HISTORY\.md|docs/)}"
 # Default: *.test.* / *.spec.* files, Go *_test.go, Python test_*.py and *_test.py, and
 # anything inside __tests__/, __mocks__/ or __snapshots__/.
