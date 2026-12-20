@@ -7,6 +7,10 @@
 #   under src/ the gate matched nothing and silently PASSED every PR — a false-confidence
 #   no-op (worse than no gate). Set SHIPIT_CODE_RE to tailor it to an unusual layout.
 # "Docs" = README.md CLAUDE.md AGENTS.md HISTORY.md docs/
+# Test files are not "code" here, even under src/: a change that only adds or edits tests
+#   changes no behaviour anyone reads about, so it needs no doc update. Found on 2026-12-19,
+#   when a factory spike PR that added one test under src/ failed this gate. A change that
+#   touches tests AND code still needs docs, because the code file alone triggers the check.
 # Override: put [no-docs] in any commit message in the range when a change genuinely
 # needs no doc update (e.g. a bugfix). Then this passes.
 #
@@ -17,11 +21,17 @@
 # Configurable via env vars:
 #   SHIPIT_CODE_RE   — ERE pattern matching "code" files (default: see below)
 #   SHIPIT_DOCS_RE   — ERE pattern matching "docs" files (default: see below)
+#   SHIPIT_TEST_RE   — ERE pattern for test files, removed from "code" (default: see below;
+#                      set it to an empty string to count test files as code again)
 
 set -uo pipefail
 
 CODE_RE="${SHIPIT_CODE_RE:-^(scripts/|agents/|commands/|hooks/|gates/|src/|app/|web/|api/|lib/|server/|packages/|components/|pages/)}"
 DOCS_RE="${SHIPIT_DOCS_RE:-^(README\.md|CLAUDE\.md|AGENTS\.md|HISTORY\.md|docs/)}"
+# Default: *.test.* / *.spec.* files, Go *_test.go, Python test_*.py and *_test.py, and
+# anything inside __tests__/, __mocks__/ or __snapshots__/.
+DEFAULT_TEST_RE='(\.(test|spec)\.[A-Za-z0-9]+$|_test\.(go|py)$|(^|/)test_[^/]*\.py$|(^|/)(__tests__|__mocks__|__snapshots__)/)'
+TEST_RE="${SHIPIT_TEST_RE-$DEFAULT_TEST_RE}"
 
 if [ "${1:-}" = "--staged" ]; then
   changed=$(git diff --cached --name-only)
@@ -34,6 +44,9 @@ else
 fi
 
 code=$(printf '%s\n' "$changed" | grep -E "$CODE_RE" || true)
+if [ -n "$TEST_RE" ] && [ -n "$code" ]; then
+  code=$(printf '%s\n' "$code" | grep -Ev "$TEST_RE" || true)
+fi
 docs=$(printf '%s\n' "$changed" | grep -E "$DOCS_RE" || true)
 override=$(printf '%s\n' "$msg" | grep -ci '\[no-docs\]' || true)
 
