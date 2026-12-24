@@ -8,13 +8,17 @@
  *   ANTHROPIC_API_KEY=sk-... npx tsx scripts/check-models.mts
  *   # or put ANTHROPIC_API_KEY in .env.local
  *
+ * The ids are read from api/_lib/models.ts as text, never imported, so CI can check a
+ * pull request's copy (MODELS_FILE) without running the pull request's code.
+ *
  * Cost: ~1 token per model — effectively free.
  * Exit code: 0 = all live, 1 = one or more dead (CI-failing).
  */
 
 import { readFileSync, existsSync } from "node:fs";
 import Anthropic from "@anthropic-ai/sdk";
-import { MODELS } from "../api/_lib/models.js";
+import { fileURLToPath } from "node:url";
+import { parseModelIds } from "./model-ids.mjs";
 
 if (!process.env.ANTHROPIC_API_KEY && existsSync(".env.local")) {
   for (const line of readFileSync(".env.local", "utf8").split("\n")) {
@@ -28,7 +32,9 @@ if (!process.env.ANTHROPIC_API_KEY) {
 }
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-const ids = [...new Set(Object.values(MODELS))];
+const modelsFile =
+  process.env.MODELS_FILE || fileURLToPath(new URL("../api/_lib/models.ts", import.meta.url));
+const ids = parseModelIds(readFileSync(modelsFile, "utf8"));
 
 let allLive = true;
 for (const model of ids) {

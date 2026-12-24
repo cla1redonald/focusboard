@@ -10,9 +10,11 @@ name: Model liveness
 # Needs repo secret ANTHROPIC_API_KEY (a key with credits). Cost: ~1 token per
 # model per run — effectively free.
 #
-# Security: on pull_request we check out the PR *base* (trusted scripts/lockfile)
-# and only overlay api/_lib/models.ts from the head. Never run npm from an
-# untrusted head with ANTHROPIC_API_KEY in the environment (pwn-request).
+# Security: this job holds ANTHROPIC_API_KEY, so on a pull request it runs only the BASE
+# branch's code and lockfile. The PR's model ids are read as text from its copy of
+# api/_lib/models.ts, which is never imported: importing it would run the PR's code with
+# the key in the environment. (A PR that edits this workflow file still controls the job.
+# The factory's App has no workflow permission, and .github/ is a protected path.)
 
 on:
   schedule:
@@ -25,27 +27,28 @@ on:
       - "api/capture/process.ts"
       - "scripts/check-models.mts"
 
-permissions:
-  contents: read
+permissions: {}   # nothing by default; each job asks for what it needs (ShipIt factory design R2)
 
 jobs:
   liveness:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          # Trusted tree for npm ci + check-models.mts. PR heads must not supply
-          # package.json scripts or the checker while the Anthropic secret is set.
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
-
-      - name: Overlay PR model id map only
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+      - name: Fetch the PR's model ids as data
         if: github.event_name == 'pull_request'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          git fetch --depth=1 origin "${{ github.event.pull_request.head.sha }}"
-          git checkout "${{ github.event.pull_request.head.sha }}" -- api/_lib/models.ts
-
-      - uses: actions/setup-node@v5
+          git fetch --quiet --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$HEAD_SHA"
+          git show "$HEAD_SHA:api/_lib/models.ts" > "$RUNNER_TEMP/pr-models.txt"
+          echo "MODELS_FILE=$RUNNER_TEMP/pr-models.txt" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 20
           cache: npm

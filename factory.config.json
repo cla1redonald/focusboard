@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "install": "npm ci --ignore-scripts",
+  "test_files": [
+    { "match": "^src/", "command": "npx vitest run {files} --reporter=default --reporter=junit --outputFile.junit={junit}" },
+    { "match": "^api/", "command": "npx vitest run --config vitest.api.config.ts {files} --reporter=default --reporter=junit --outputFile.junit={junit}" }
+  ],
+  "checks": {
+    "typecheck": "npm run typecheck",
+    "typecheck-api": "npm run typecheck:api",
+    "lint": "npm run lint",
+    "test": "npm run test:run",
+    "test-api": "npm run test:api",
+    "build": "npm run build"
+  },
+  "protected": ["^src/test/", "^supabase/migrations/", "^scripts/", "^\\.cursor/", "^memory/"]
+}

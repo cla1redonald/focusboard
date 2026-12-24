@@ -337,13 +337,47 @@ round-trips) runs against a **dedicated smoke account**, never Claire's:
   all-scopes API token (stored at `~/.config/focusboard/smoke-credentials.json`,
   0600; the plaintext is never printed). Re-run after any phase that adds
   scopes — it revokes prior smoke tokens and re-mints with the current full set.
-- `npm run smoke:setup -- --gh-secret` additionally syncs the token to the
-  `FOCUSBOARD_SMOKE_TOKEN` GitHub Actions secret for the runtime-smoke gate.
+- `npm run smoke:setup -- --gh-secret` additionally syncs the token, email and
+  password to the `smoke-authed` GitHub **environment** as `SHIPIT_SMOKE_AUTH_TOKEN`,
+  `FOCUSBOARD_SMOKE_EMAIL` and `FOCUSBOARD_SMOKE_PASSWORD`. See
+  [CI smoke secrets](#ci-smoke-secrets-the-smoke-authed-environment) below.
 - Use it locally via `FOCUSBOARD_TOKEN=$(jq -r .token ~/.config/focusboard/smoke-credentials.json) fb …`
   so Claire's own `fb auth` credentials are never displaced.
 - The smoke user's board is created by the app's own new-user path on first
   sign-in — deliberately not seeded by the script, so fresh-user save/load gets
   exercised too.
+
+## CI smoke secrets (the `smoke-authed` environment)
+
+The post-deploy smoke gate is two workflows, split by whether they hold a credential:
+
+| Workflow | Runs on | Secrets | Checks |
+|---|---|---|---|
+| `runtime-smoke.yml` | every deploy, previews included | none, ever | `SHIPIT_SMOKE_PATHS`, the UI selector |
+| `runtime-smoke-authed.yml` | production deploys of commits on `main` | five, from the `smoke-authed` environment | `SHIPIT_SMOKE_AUTH_PATHS`, `scripts/smoke-authed.sh` (OAuth login + authed AI call) |
+
+Why the split: `runtime-smoke.yml` fires on `deployment_status`, and for that event
+GitHub runs the workflow file from the deployed commit. A pull request can therefore
+rewrite that file, so any secret it names is readable by a pull request. The authed
+workflow fires on `workflow_run`, which always uses the file on `main`, and its job is
+bound to the GitHub Environment `smoke-authed`, which only accepts runs from `main`.
+The token and the login are only sent to `SHIPIT_SMOKE_AUTH_ORIGIN` in
+`.shipit-gates/smoke.conf`, never to a preview URL.
+
+Rules:
+
+- The five secrets (`SHIPIT_SMOKE_AUTH_TOKEN`, `FOCUSBOARD_SMOKE_EMAIL`,
+  `FOCUSBOARD_SMOKE_PASSWORD`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`) live in the
+  `smoke-authed` environment only. No repository-level copies.
+- `smoke-authed` must restrict deployment branches to `main`. If it allows every
+  branch the authed job fails with "UNSAFE SETUP".
+- `runtime-smoke.yml` must never reference `secrets.*`.
+  `api/_lib/smoke-workflow-secrets.test.ts` fails CI if it does, or if a secret is named
+  outside the environment-bound job.
+- Authed and login checks run against production only. A preview deploy gets the
+  unauthenticated checks.
+- CI reads `smoke.conf`, the gate scripts and `scripts/*-smoke.mjs` from `main`. A change
+  to any of them takes effect after merge, not on its own pull request.
 
 ## Token scope refresh
 

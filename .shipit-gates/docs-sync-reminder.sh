@@ -3,7 +3,7 @@
 # On a `git commit`, warns (exit 0) if code is staged without docs. The CI gate is the
 # wall; this is just the early nudge. Installed per-repo by install-gates.sh.
 set -uo pipefail
-command -v jq >/dev/null 2>&1 || exit 0
+command -v jq >/dev/null 2>&1 || exit 0   # fail-open by design: a reminder/nudge, never a blocking gate
 cmd="$(cat | jq -r '.tool_input.command // empty' 2>/dev/null || true)"
 printf '%s' "$cmd" | grep -q 'git commit' || exit 0
 here="$(cd "$(dirname "$0")" && pwd)"

@@ -67,6 +67,10 @@ export const COLUMN_COLORS: Record<string, string> = {
 // Confetti uses the warm Roami palette — copper, pine, river, sand, mist.
 export const CONFETTI_COLORS = ["#c4956a", "#5a7247", "#2a5a5a", "#a89880", "#f0eee8"];
 
+// Longest note the card editor allows. The API cuts notes off here, so keep in
+// sync with NOTES_MAX_LENGTH in api/_lib/constants.ts.
+export const NOTES_MAX_LENGTH = 5000;
+
 // Lucide icon names for column picker
 export const DEFAULT_COLUMN_ICONS = ["archive", "palette", "list-todo", "zap", "ban", "check-circle", "brain", "flame", "lightbulb", "target", "package", "rocket"];
 
