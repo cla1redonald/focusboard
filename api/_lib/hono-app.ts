@@ -2329,7 +2329,13 @@ app.delete("/mcp", (c: Context<AuthEnv>) => c.body(null, 405));
 app.post("/mcp", (c: Context<AuthEnv>) => {
   // Pass a lazy reference to server.fetch so mcp-server.ts can dispatch
   // in-process without importing server at module-init time (circular dep risk).
-  return handleMcpRpc(c, () => (req: Request) => Promise.resolve(server.fetch(req)));
+  // The host goes with it: POST /api/capture builds its AI-processing URL from that
+  // header, and a synthetic Request has none (it would call https://undefined/...).
+  const host = c.req.header("host");
+  return handleMcpRpc(c, () => (req: Request) => {
+    if (host) req.headers.set("host", host);
+    return Promise.resolve(server.fetch(req));
+  });
 });
 
 // ── Well-known router (no basePath — paths arrive as-is from the rewrite) ─────
