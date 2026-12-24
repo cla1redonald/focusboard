@@ -88,9 +88,18 @@ for (const t of run.threads) for (const file of t.tests) {
   const want = [...new Set(t.proves.filter((x) => x.file === file).map((x) => x.criterion))];
   const green = test(head, file);
   // A helper, a fixture, or tests that only pin existing behaviour: frozen above, and whatever tests it has must pass.
-  if (!want.length && !green.cases.length) { say(`- ${t.id}: ${file} holds no tests of its own.`); continue; }
+  if (green.exit === null) fail(`${t.id}: ${file} did not finish.`);
+  if (!want.length && !green.cases.length) {
+    // A real helper reports no tests before the code either. Tests that vanished are a failure.
+    if (test(t.red, file).cases.length) fail(`${t.id}: ${file} had tests before the code was written and reports none now.`);
+    say(`- ${t.id}: ${file} holds no tests of its own.`); continue;
+  }
   if (green.exit !== 0 || green.cases.some((c) => c.state === 'failed')) fail(`${t.id}: ${file} does not pass (exit ${green.exit}).`);
-  if (!blob(run.base, file) && green.cases.some((c) => c.state === 'skipped')) fail(`${t.id}: ${file} has skipped tests.`);
+  const skipped = green.cases.filter((c) => c.state === 'skipped').map((c) => c.name);
+  if (skipped.length) {
+    const before = blob(run.base, file) ? test(run.base, file).cases.filter((c) => c.state === 'skipped').map((c) => c.name) : [];
+    if (skipped.some((n) => !before.includes(n))) fail(`${t.id}: ${file} has skipped tests.`);
+  }
   if (!want.length) { say(`- ${t.id}: ${file} passes. The run does not claim it proves a criterion.`); continue; }
   for (const id of want) if (!green.cases.some((c) => c.state === 'passed' && names(c, id))) fail(`${t.id}: no test named ${id} ran and passed in ${file}.`);
   const red = test(t.red, file);
