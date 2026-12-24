@@ -36,3 +36,28 @@ jobs:
         run: |
           case "$BRANCH" in factory/*) ;; *) echo "Not a factory branch: nothing to check."; exit 0 ;; esac
           node base/.shipit-gates/check-factory-evidence.mjs head "$BASE_SHA" "$BRANCH"
+
+  # For information only: how many small breaking changes the run's tests notice. Never make this a required check.
+  factory-mutation:
+    permissions:
+      contents: read
+    if: startsWith(github.head_ref, 'factory/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Try small breaking changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BRANCH: ${{ github.head_ref }}
+        run: node base/.shipit-gates/factory-mutate.mjs head "$BASE_SHA" "$BRANCH"

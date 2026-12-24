@@ -23,9 +23,9 @@ export function testCommand(config, paths, junit) {
   for (const p of paths) {
     const r = ruleFor(config, p);
     if (!r) throw new Error(`No test_files command matches ${p}.`);
-    groups.set(r, [...(groups.get(r) ?? []), quote(p)]);
+    groups.set(r.command, [...(groups.get(r.command) ?? []), quote(p)]);
   }
-  return [...groups].map(([r, files]) => r.command.replaceAll('{files}', () => files.join(' ')).replaceAll('{junit}', () => quote(junit))).join(' && ');
+  return [...groups].map(([command, files]) => command.replaceAll('{files}', () => files.join(' ')).replaceAll('{junit}', () => quote(junit))).join(' && ');
 }
 
 // Reads a JUnit file into [{name, state}]. A name includes the describe blocks around it, but not the
