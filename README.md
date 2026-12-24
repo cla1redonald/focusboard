@@ -173,7 +173,7 @@ claude mcp add focusboard -- fb mcp   # or any MCP client; auth via `fb auth log
 | Document | What it covers |
 |----------|----------------|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Data model, state machine, and architectural decisions |
-| [TESTING.md](TESTING.md) | Testing strategy and patterns |
+| [TESTING.md](TESTING.md) | Testing strategy and patterns, the smoke-test account, and the [post-deploy smoke gate's secrets](TESTING.md#ci-smoke-secrets-the-smoke-authed-environment) (kept in the `smoke-authed` GitHub Environment, never as repository secrets) |
 | [docs/API.md](docs/API.md) | Webhook, Capture Hub, and Feedback API reference |
 | [docs/SUPABASE.md](docs/SUPABASE.md) | Database schema and RLS setup |
 

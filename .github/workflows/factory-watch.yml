@@ -1,0 +1,85 @@
+name: Factory watch
+run-name: Factory watch ${{ github.event.workflow_run.head_sha }}
+
+# After a factory run reaches production: checks that production is serving it, polls the smoke routes for five
+# minutes, reads the smoke results, and opens an incident issue if something failed.
+# `workflow_run` always uses this file from the DEFAULT branch, so a pull request cannot change what runs here.
+#
+# ROLLBACK IS OFF until the repo owner does all of this:
+#   a. Run one rollback by hand: `vercel rollback <previous deployment>`, check production, then
+#      `vercel promote <newest deployment>`. After any rollback, new merges do not go live until a promote.
+#   b. Settings > Environments > New environment > `factory-watch`, then Deployment branches > Selected branches >
+#      add the default branch only.
+#   c. Add a Vercel token for this project's team there, as an ENVIRONMENT secret named VERCEL_TOKEN.
+#   d. Set the repository variable SHIPIT_FACTORY_ROLLBACK to `on`.
+# To switch it off again, delete that variable.
+
+on:
+  workflow_run:
+    workflows: ["Factory smoke"]
+    types: [completed]
+
+permissions: {}   # nothing by default; each job asks for what it needs (factory design R2)
+
+concurrency:
+  group: factory-watch-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.conclusion == 'skipped' && github.run_id || 'watch' }}
+
+jobs:
+  watch:
+    permissions:
+      contents: read
+      actions: read         # the signed-in smoke run
+      checks: read          # the other smoke results
+      deployments: read     # which deployment this is, and the one before it
+      pull-requests: read   # which run this commit belongs to
+      issues: write         # the incident issue
+    if: github.event.workflow_run.event == 'deployment_status' && (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      issue: ${{ steps.watch.outputs.issue }}
+      bad: ${{ steps.watch.outputs.bad }}
+      good: ${{ steps.watch.outputs.good }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Watch production
+        id: watch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ -f .shipit-gates/smoke.conf ]; then set -a; . .shipit-gates/smoke.conf; set +a; fi
+          node .shipit-gates/factory-watch.mjs watch
+
+  rollback:
+    needs: watch
+    if: always() && needs.watch.result == 'failure' && needs.watch.outputs.good != '' && vars.SHIPIT_FACTORY_ROLLBACK == 'on'
+    permissions:
+      contents: read
+      actions: read         # read the environment's branch restriction
+      issues: write         # say so on the incident issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: factory-watch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Put the previous deployment back
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          ISSUE: ${{ needs.watch.outputs.issue }}
+          BAD_URL: ${{ needs.watch.outputs.bad }}
+          GOOD_URL: ${{ needs.watch.outputs.good }}
+        run: |
+          set -a; . .shipit-gates/smoke.conf; set +a
+          node .shipit-gates/factory-watch.mjs rollback

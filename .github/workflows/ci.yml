@@ -5,22 +5,22 @@ on:
     branches: [main]
   pull_request:
 
+permissions: {}   # nothing by default; each job asks for what it needs (ShipIt factory design R2)
+
 jobs:
   test:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-
-      # This repo is why the gate was hardened: a webhook credential lived in
-      # output/Send to FocusBoard.workflow for ~8 months and the warn-only
-      # PostToolUse hook never blocked it. Runs before the Node setup because
-      # it is language-agnostic and should fail fast.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # First, because it needs no install. A webhook secret once sat in this public repo for
+      # eight months; a tracked file that looks like it holds one now fails the build.
       - name: Secret scan
         run: |
           bash .shipit-gates/detect-secrets.test.sh
           bash .shipit-gates/detect-secrets.sh --scan .
-
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 20
           cache: npm

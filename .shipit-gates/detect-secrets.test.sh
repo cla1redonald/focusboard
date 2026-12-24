@@ -1,75 +1,90 @@
 #!/usr/bin/env bash
-# detect-secrets.test.sh — self-test for detect-secrets.sh.
-#
-# Run:  bash gates/detect-secrets.test.sh
-# Exits non-zero if any case fails, so CI can run it directly.
-#
-# The regression case is the shape that actually escaped this gate: a 64-hex
-# credential inside an escaped-JSON body in a shell command. The old key/value
-# pattern required the separator to follow the key name directly, so the
-# intervening \" defeated it, and there was no entropy check to catch the value
-# on its own.
-
+# Self-test for detect-secrets.sh. Run: bash gates/detect-secrets.test.sh
+# Values are put together at run time, so this file holds no credential-shaped text.
 set -uo pipefail
-
 GATE="$(cd "$(dirname "$0")" && pwd)/detect-secrets.sh"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+pass=0; fail=0; n=0
+ok() { if [ "$2" = "$3" ]; then pass=$((pass+1)); else fail=$((fail+1)); printf '  FAIL  %s (wanted exit %s, got %s)\n' "$1" "$2" "$3"; fi; }
+scan() { bash "$GATE" --scan "$1" >"$TMP/out" 2>&1; echo $?; }
+# %V stands for a made-up value that looks random.
+flag()  { n=$((n+1)); printf '%s\n' "$2" >"$TMP/f$n.txt"; ok "flags: $1" 1 "$(scan "$TMP/f$n.txt")"; }
+clean() { n=$((n+1)); printf '%s\n' "$2" >"$TMP/f$n.txt"; ok "clean: $1" 0 "$(scan "$TMP/f$n.txt")"; }
 
-pass=0; fail=0
+hex="$(printf '%s%s%s' a0e9c519d5464330ef25 70e4c546aee22f5f651d ff1732265350e51372dc40b5)"
+sha="${hex:0:40}"
+rnd="$(printf '%s%s%s' q7Zt2LmX9vRb 4KsW1nYc8HdP 3gJf6TaE5uQo)"
+sk="$(printf 'sk-%s-%s' ant-api03 "$rnd")"
+gh="$(printf 'ghp_%s' "$rnd")"
+aws="$(printf 'AKIA%s' Q7ZT2LMX9VRB4KSW)"
+xox="$(printf 'xoxb-%s-%s' 2718281828 "$rnd")"
+jwt="$(printf 'eyJ%s.eyJ%s.%s' "$rnd" "$rnd" "$rnd")"
 
-# expect_flag <name> <file>  — the file must be reported as containing a secret
-expect_flag() {
-  if bash "$GATE" --scan "$2" >/dev/null 2>&1; then
-    printf '  FAIL  %s (expected a finding, got clean)\n' "$1"; fail=$((fail+1))
-  else
-    printf '  ok    %s\n' "$1"; pass=$((pass+1))
-  fi
-}
+flag 'escaped JSON (the real miss)'      "  -d \"{\\\"content\\\":\$X,\\\"secret\\\":\\\"$hex\\\"}\""
+flag 'escaped JSON beside a URL'         "curl https://app.example.com/api -d \"{\\\"secret\\\":\\\"$hex\\\"}\" # commit"
+flag 'plain JSON'                        "  \"clientSecret\": \"$rnd\","
+flag 'bare hex under a neutral name'     "WEBHOOK=$hex"
+flag 'env assignment'                    "SOME_API_KEY=$rnd"
+flag 'env assignment with a suffix'      "SECRET_KEY_BASE='$rnd'"
+flag 'YAML'                              "password: $rnd"
+flag 'second assignment on one line'     "token = getToken(); secret = \"$rnd\""
+flag 'sk- key beside a property access'  "const client = new Anthropic.Client({ key: \"$sk\" }); // e.g. for example.com"
+flag 'sk- key on a TODO line'            "// TODO move $sk out"
+flag 'AWS key beside process.env'        "const k = process.env.AWS ?? \"$aws\";"
+flag 'GitHub token'                      "git clone https://$gh@github.com/a/b"
+flag 'Slack token'                       "slack.send('$xox')"
+flag 'JWT'                               "const anon = '$jwt'"
+flag 'Bearer value'                      "curl -H 'Authorization: Bearer $rnd' https://api.example.com"
+flag 'private key'                       "$(printf -- '-----BEGIN %s KEY-----' PRIVATE)"
+flag 'typed private key'                 "$(printf -- '-----BEGIN RSA %s KEY-----' PRIVATE)"
 
-# expect_clean <name> <file> — the file must come back clean
-expect_clean() {
-  if bash "$GATE" --scan "$2" >/dev/null 2>&1; then
-    printf '  ok    %s\n' "$1"; pass=$((pass+1))
-  else
-    printf '  FAIL  %s (expected clean, got a finding)\n' "$1"; fail=$((fail+1))
-  fi
-}
+clean 'env references'        'const t = process.env.UPSTASH_REDIS_REST_TOKEN2; const s = import.meta.env.VITE_TOKEN;'
+clean 'property chains'       'const confirmToken = args.confirm_token2 as string;'
+clean 'constants and calls'   'token: DEFAULT_TOKEN_V2_NAME, secret = generateSecretValue2(32)'
+clean 'shell interpolation'   'curl -d "{\"secret\":\"${VALUE_FROM_FILE_NUMBER_1}\"}"'
+clean 'secret read from file' 'SECRET="$(cat "$HOME/.config/app/secret")"'
+clean 'GitHub secrets'        'ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY_2 }}'
+clean 'autocomplete values'   '<input type="password" autoComplete="current-password" />'
+clean 'placeholder key'       'api_key: your_anthropic_key_1_here'
+clean 'placeholder Slack'     'slack: xoxb-your-bot-token-1'
+clean 'placeholder sk-'       'k: sk-ant-xxxxxxxxxxxxxxxxxxxx1'
+clean 'pinned actions'        "- uses: actions/checkout@$sha # v5.1.0"
+clean 'commit and integrity'  "$(printf 'Fixed in commit %s.\nintegrity sha512-%s==' "$sha" "$rnd$rnd")"
+clean 'uuid'                  'const uuid = "550e8400e29b41d4a716446655440000";'
+clean 'words that end in sk'  'see task-force-2026-long-branch-name and desk-booking-app-v2-final-copy'
+clean 'accepted on its line'  "fixture = '$hex' # detect-secrets: allow"
 
-# --- fixtures. Values are assembled at runtime so this file holds no literal
-# --- credential of its own.
-# Split so this file contains no 32+ char hex run of its own; the scanner is
-# supposed to flag those, and it should stay honest about its own source.
-HEX="$(printf '%s%s%s' 'a0e9c519d5464330ef25' '70e4c546aee22f5f651d' 'ff1732265350e51372dc40b5')"
+# The allow comment covers its own line only.
+printf 'a = "%s" # detect-secrets: allow\nb = "%s"\n' "$hex" "$hex" >"$TMP/two.txt"
+ok 'allow covers one line only' 1 "$(scan "$TMP/two.txt")"
+{ grep -q 'line 2' "$TMP/out" && ! grep -q 'line 1' "$TMP/out"; }; ok 'names the right line' 0 $?
+grep -q "$hex" "$TMP/out"; ok 'never prints the value' 1 $?
 
-printf '  -d "{\\"content\\":$X,\\"secret\\":\\"%s\\"}"\n' "$HEX" > "$TMP/escaped-json.sh"
-printf 'WEBHOOK=%s\n' "$HEX" > "$TMP/bare-assignment.sh"
-printf 'const k = "AKIA%s";\n' 'ABCDEFGHIJKLMNOP' > "$TMP/aws.ts"
+# A match at the top of a big file: `printf | grep -q` with pipefail loses these.
+filler() { head -c 900000 /dev/zero | tr '\0' 'a' | fold -w 100; }
+{ printf 'k = "%s"\n' "$sk"; filler; } >"$TMP/big.txt"
+ok 'key at the top of a large file' 1 "$(scan "$TMP/big.txt")"
+{ filler; printf '\nk = "%s"\n' "$sk"; } >"$TMP/big2.txt"
+ok 'key at the end of a large file' 1 "$(scan "$TMP/big2.txt")"
 
-{ printf 'SECRET_VALUE="$(cat "$HOME/.config/app/secret")"\n'
-  printf 'curl -d "{\\"secret\\":\\"${SECRET_VALUE}\\"}"\n'; } > "$TMP/indirect.sh"
+# A scan that could not run is not a clean scan.
+ok 'missing path is an error' 2 "$(scan "$TMP/nope")"
+mkdir "$TMP/plain"; ok 'folder outside git is an error' 2 "$(scan "$TMP/plain")"
 
-{ printf 'Fixed in commit a6a572f08e2aa03c886f96a245bf5eee6c3e9cbd.\n'
-  printf 'integrity sha512-Zv7Kc8Xh3JqLmN0pQrStUvWxYz1234567890abcdefABCDEF==\n'; } > "$TMP/shas.md"
+# A repo: tracked files only, awkward names included, from a folder other than its root.
+R="$TMP/repo"; mkdir -p "$R/sub"; git -C "$R" init -q
+ok 'repo with no tracked files is an error' 2 "$(scan "$R")"
+printf 'fine\n' >"$R/a.txt"; printf 'k = "%s"\n' "$sk" >"$R/untracked.txt"; git -C "$R" add a.txt
+ok 'untracked files are left out' 0 "$(scan "$R")"
+printf 'k = "%s"\n' "$sk" >"$R/sub/Send to café.wflow"; git -C "$R" add sub
+ok 'names with spaces and accents' 1 "$(scan "$R")"
+ok 'a folder inside the repo' 1 "$(scan "$R/sub")"
 
-{ printf 'ANTHROPIC_API%s=your_anthropic_key_here\n' '_KEY'
-  printf 'SLACK_BOT%s=xoxb-your-bot-token\n' '_TOKEN'; } > "$TMP/placeholders.env"
+# Hook mode warns and never blocks.
+hook() { printf '{"tool_input":{"file_path":"%s"}}' "$1" | bash "$GATE" 2>"$TMP/err"; }
+hook "$TMP/two.txt"; ok 'hook exits 0 on a finding' 0 $?
+grep -q WARNING "$TMP/err"; ok 'hook warns' 0 $?
+hook "$R/a.txt"; [ ! -s "$TMP/err" ]; ok 'hook is quiet on a clean file' 0 $?
 
-{ printf 'const t = process.env.UPSTASH_REDIS_REST_TOKEN;\n'
-  printf 'const confirmToken = args.confirm_token as string;\n'
-  printf 'const uuid = "550e8400e29b41d4a716446655440000"; // uuid\n'; } > "$TMP/code.ts"
-
-echo "detect-secrets self-test"
-echo "must flag:"
-expect_flag "credential in escaped JSON (the regression)" "$TMP/escaped-json.sh"
-expect_flag "credential in a bare assignment"             "$TMP/bare-assignment.sh"
-expect_flag "AWS access key ID"                           "$TMP/aws.ts"
-
-echo "must stay clean:"
-expect_clean "secret read from a local file"     "$TMP/indirect.sh"
-expect_clean "commit SHAs and integrity hashes"  "$TMP/shas.md"
-expect_clean "placeholder env values"            "$TMP/placeholders.env"
-expect_clean "env refs, property access, uuid"   "$TMP/code.ts"
-
-printf '\n%d passed, %d failed\n' "$pass" "$fail"
-[ "$fail" -eq 0 ]
+printf 'detect-secrets self-test: %d passed, %d failed\n' "$pass" "$fail"
+[ "$fail" = 0 ]

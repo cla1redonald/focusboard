@@ -1,0 +1,57 @@
+name: Factory smoke
+
+# After every preview and production deploy of a ShipIt factory run, opens the routes its spec tagged
+# [smoke:/route] in a real browser. A deploy that is not a factory run is reported as nothing to check.
+#
+# THIS JOB HOLDS NO SECRET, AND MUST NEVER HOLD ONE. For `deployment_status` GitHub runs the workflow file from
+# the deployed commit, and a pull request's preview fires it, so a pull request controls this whole file.
+# The script comes from the default branch, which protects an honest pull request from itself and nothing more.
+
+on: deployment_status
+
+permissions: {}   # nothing by default; each job asks for what it needs (factory design R2)
+
+jobs:
+  factory-smoke:
+    permissions:
+      contents: read
+      pull-requests: read   # which run does this commit belong to
+    # Named environments only: a job bound to a GitHub environment makes deployment records of its own.
+    if: github.event.deployment_status.state == 'success' && github.event.deployment_status.environment_url != '' && (startsWith(github.event.deployment.environment, 'Preview') || startsWith(github.event.deployment.environment, 'Production'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DEPLOY_SHA: ${{ github.event.deployment.sha }}
+      DEPLOY_URL: ${{ github.event.deployment_status.environment_url }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Which run and which routes
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # The pull request that installs this workflow fires it before the script is on the default branch.
+        run: |
+          if [ -f .shipit-gates/factory-smoke.mjs ]; then node .shipit-gates/factory-smoke.mjs plan; else
+            echo 'routes=[]' >> "$GITHUB_OUTPUT"
+            echo 'Not installed on the default branch yet: nothing to check. This is not a pass.' | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Install Playwright
+        if: steps.plan.outputs.routes != '[]'
+        # A stuck download must fail this step, not cancel the job: a cancelled job would leave production unwatched.
+        timeout-minutes: 5
+        # Outside the checkout, so the repo's own dependencies are not installed.
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke" && cp .shipit-gates/factory-smoke.mjs "$RUNNER_TEMP/smoke/" && cd "$RUNNER_TEMP/smoke"
+          npm init -y >/dev/null && npm i --ignore-scripts playwright && npx playwright install --with-deps chromium
+      - name: Open the routes
+        if: steps.plan.outputs.routes != '[]'
+        timeout-minutes: 7
+        env:
+          ROUTES: ${{ steps.plan.outputs.routes }}
+        run: cd "$RUNNER_TEMP/smoke" && node factory-smoke.mjs check
