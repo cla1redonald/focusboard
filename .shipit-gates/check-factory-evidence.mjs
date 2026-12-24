@@ -91,6 +91,9 @@ for (const t of run.threads) for (const file of t.tests) {
   // Every test that ran before the code must still be there. A nameless case is only the runner reporting the file.
   const gone = red.cases.filter((c) => c.name && !green.cases.some((g) => g.name === c.name)).map((c) => c.name);
   if (gone.length) fail(`${t.id}: ${file} no longer reports ${gone.length} of its tests, for example "${gone[0]}".`);
+  // A file that contains tests has to report at least one by name. This also covers tests that could not load
+  // before the code and end the process early after it.
+  if (/\b(test|it)\s*(\.\w+\s*)*\(/.test(must('cat-file', 'blob', `HEAD:${file}`)) && !green.cases.some((c) => c.name && c.state === 'passed')) fail(`${t.id}: ${file} contains tests, but none was reported as run and passed.`);
   // A helper, a fixture, or tests that only pin existing behaviour: frozen above, and whatever tests it has must pass.
   if (!want.length && !green.cases.length) { say(`- ${t.id}: ${file} holds no tests of its own.`); continue; }
   if (green.exit !== 0 || green.cases.some((c) => c.state === 'failed')) fail(`${t.id}: ${file} does not pass (exit ${green.exit}).`);
