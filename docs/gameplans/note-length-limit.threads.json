@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "threads": [
+    {
+      "id": "T1",
+      "title": "Limit notes in the card editor to 5,000 characters",
+      "kind": "modify-existing",
+      "files": ["src/app/constants.ts", "src/components/CardModal.tsx", "docs/API.md"],
+      "tests": ["src/components/CardModal.notes-limit.test.tsx"],
+      "criteria": ["AC1", "AC2", "AC3", "AC4", "AC5"],
+      "depends_on": [],
+      "notes": "Export NOTES_MAX_LENGTH from src/app/constants.ts. The message sits under the Notes textarea with role=\"status\". Accept a new value as it is when its length is at most the longer of the limit and the current note's length. Otherwise find the inserted text by comparing the old and new values (common start, then common end) and drop characters from the end of the inserted text until it fits, dropping a surrogate pair whole. Do not rely on the maxLength attribute alone: tests use fireEvent.change, which ignores it. The Notes label is not tied to its textarea today, so give the textarea an accessible name, \"Notes\". In docs/API.md, add the web editor to the paragraph about the notes cap. See src/components/CardModal.test.tsx for how the modal is rendered in tests."
+    }
+  ]
+}
