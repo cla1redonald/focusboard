@@ -7,7 +7,7 @@
 # That split is deliberate (MANDATORY rule #1): detection is free; the sweep stays
 # you-triggered, so nothing ever bills the API wallet unattended.
 set -uo pipefail
-command -v jq >/dev/null 2>&1 || exit 0
+command -v jq >/dev/null 2>&1 || exit 0   # fail-open by design: a reminder/nudge, never a blocking gate
 
 input="$(cat)"
 cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null || true)"

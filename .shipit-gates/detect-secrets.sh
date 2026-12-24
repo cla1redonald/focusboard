@@ -24,8 +24,14 @@ MAX_BYTES=65536   # scan first 64 KB only
 # Read the PostToolUse hook JSON from stdin.
 input="$(cat)"
 
-# jq availability — degrade gracefully if missing.
+# jq availability. FAIL-OPEN BY DESIGN (decided 2026-12): this is a PostToolUse WARN-only
+# gate, the write has already happened and exit 2 could not undo it. Without jq it cannot
+# read the path, so it says so on stderr (not silently) and exits 0.
 have_jq=1; command -v jq >/dev/null 2>&1 || have_jq=0
+if [ "$have_jq" = 0 ]; then
+  printf '[detect-secrets] jq is not installed: secret scanning is OFF for this write (brew install jq).\n' >&2
+  exit 0
+fi
 
 get() { # get <jq-path>
   [ "$have_jq" = 1 ] && printf '%s' "$input" | jq -r "$1 // empty" 2>/dev/null || true

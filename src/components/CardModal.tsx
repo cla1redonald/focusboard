@@ -3,7 +3,7 @@ import { X, Trash2, CheckCircle, Sparkles, Loader2, Upload, Download, FileText, 
 import type { Card, CardLink, RelationType, Tag, TagCategory, Attachment } from "../app/types";
 import { nanoid } from "nanoid";
 import { RelationshipPicker, RelationshipBadge } from "./RelationshipPicker";
-import { TAG_COLOR_PALETTE, DEFAULT_SWIMLANES } from "../app/constants";
+import { TAG_COLOR_PALETTE, DEFAULT_SWIMLANES, NOTES_MAX_LENGTH } from "../app/constants";
 import { UnsplashPicker } from "./UnsplashPicker";
 import { useAI } from "../app/useAI";
 import { useAttachments, isImageType, formatFileSize } from "../app/useAttachments";
@@ -246,6 +246,41 @@ function saveRecentEmoji(emoji: string): string[] {
   return updated;
 }
 
+const HIGH_SURROGATE = /[\uD800-\uDBFF]/;
+const LOW_SURROGATE = /[\uDC00-\uDFFF]/;
+
+// A note may not grow past the limit, or past its own length if it is already
+// longer. When an edit would, cut the end off the inserted text, in the textarea
+// itself so that the cursor stays where the kept text ends.
+function trimNotesEdit(previous: string, box: HTMLTextAreaElement, inputType?: string) {
+  const next = box.value;
+  const max = Math.max(NOTES_MAX_LENGTH, previous.length);
+  if (next.length <= max) return;
+
+  // A textarea reports every line break as "\n", so compare like with like.
+  const old = previous.replace(/\r\n?/g, "\n");
+  const shorter = Math.min(old.length, next.length);
+  // The inserted text ends at the cursor. A change with no inputType was not
+  // typed or pasted, so a cursor at the very end says nothing about it.
+  const cursor = box.selectionEnd;
+  const useCursor = (Boolean(inputType) || cursor < next.length) && old.endsWith(next.slice(cursor));
+
+  // Lengths of the unchanged text on each side, never splitting an emoji.
+  let start = 0;
+  let end = useCursor ? next.length - cursor : 0;
+  while (start < shorter - end && old[start] === next[start]) start++;
+  if (HIGH_SURROGATE.test(next.charAt(start - 1))) start--;
+  if (!useCursor) {
+    while (end < shorter - start && old[old.length - 1 - end] === next[next.length - 1 - end]) end++;
+    if (LOW_SURROGATE.test(next.charAt(next.length - end))) end--;
+  }
+
+  let cut = max - end;
+  if (HIGH_SURROGATE.test(next.charAt(cut - 1))) cut--;
+  box.value = next.slice(0, cut) + next.slice(next.length - end);
+  box.setSelectionRange(cut, cut);
+}
+
 type Props = {
   open: boolean;
   card: Card | null;
@@ -292,6 +327,7 @@ export function CardModal({
   const [customUrl, setCustomUrl] = React.useState("");
   const [recentEmojis, setRecentEmojis] = React.useState<string[]>(() => loadRecentEmojis());
   const emojiInputRef = React.useRef<HTMLInputElement>(null);
+  const notesId = React.useId();
 
   // AI task breakdown
   const { breakdownTask, isLoading: aiLoading } = useAI();
@@ -509,12 +545,24 @@ export function CardModal({
           </div>
 
           <div>
-            <label className="text-xs font-medium text-gray-500 dark:text-gray-400">Notes</label>
+            <label htmlFor={notesId} className="text-xs font-medium text-gray-500 dark:text-gray-400">Notes</label>
             <textarea
+              id={notesId}
               value={draft.notes ?? ""}
-              onChange={(e) => update({ notes: e.target.value })}
+              onChange={(e) => {
+                trimNotesEdit(draft.notes ?? "", e.target, (e.nativeEvent as InputEvent).inputType);
+                update({ notes: e.target.value });
+              }}
               className="mt-1.5 w-full min-h-[90px] rounded-md border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
             />
+            {/* Always rendered, so screen readers announce the message when it appears. */}
+            <div role="status">
+              {(draft.notes?.length ?? 0) >= NOTES_MAX_LENGTH && (
+                <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                  Notes are limited to {NOTES_MAX_LENGTH.toLocaleString("en-US")} characters
+                </p>
+              )}
+            </div>
           </div>
 
           {/* Links Section */}

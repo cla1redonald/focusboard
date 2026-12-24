@@ -18,10 +18,7 @@ on:
   pull_request:
     branches: [main]
 
-permissions:
-  contents: read
-  pull-requests: write
-  models: read
+permissions: {}   # nothing by default; each job asks for what it needs (ShipIt factory design R2)
 
 concurrency:
   group: independent-review-${{ github.event.pull_request.number }}
@@ -29,6 +26,10 @@ concurrency:
 
 jobs:
   review:
+    permissions:
+      contents: read
+      pull-requests: write
+      models: read
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -39,7 +40,7 @@ jobs:
       MAX_FILES: "25"          # cost cap: never review more than this many files per PR
       PER_FILE_CHARS: "24000"  # ~6k tokens; only a single oversized file is truncated
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -47,6 +48,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          SHIPIT_FACTORY_BRANCH_RE: ${{ vars.SHIPIT_FACTORY_BRANCH_RE }}
           BASE_REF: ${{ github.base_ref }}
         run: |
           set +e +u +o pipefail   # aggregator: handle every error manually; never spurious-fail (GH defaults to set -e)
@@ -55,9 +57,14 @@ jobs:
 
           # Conscious opt-out (like [no-docs]/[no-test]) — for a verified false positive.
           if git log --format='%B' "$base..HEAD" 2>/dev/null | grep -qiF '[no-review]'; then
-            echo "[no-review] override present in a commit message — skipping independent review."
-            gh pr comment "$PR" --body "🔍 Independent review **skipped** via the \`[no-review]\` override." || true
-            exit 0
+            # Refused on factory branches (ShipIt factory design D12 / R2): the agent must not switch off its own review.
+            if printf '%s\n' "${GITHUB_HEAD_REF:-}" | grep -qE -- "${SHIPIT_FACTORY_BRANCH_RE:-^factory/}"; then
+              echo "::warning::[no-review] is refused on factory branch $GITHUB_HEAD_REF; reviewing anyway."
+            else
+              echo "[no-review] override present in a commit message — skipping independent review."
+              gh pr comment "$PR" --body "🔍 Independent review **skipped** via the \`[no-review]\` override." || true
+              exit 0
+            fi
           fi
 
           # Changed files, excluding lockfiles and binaries; capped at MAX_FILES.

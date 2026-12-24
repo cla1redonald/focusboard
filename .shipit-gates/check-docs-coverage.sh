@@ -53,13 +53,35 @@ FUNCS_DOC="${SHIPIT_FUNCS_DOC:-$ROUTES_DOC}"
 DB_GLOB="${SHIPIT_DB_GLOB:-supabase/migrations/*.sql}"
 DB_DOC="${SHIPIT_DB_DOC:-docs/SUPABASE.md}"
 
+# Escape hatches ([no-docs], [no-test], [no-smoke], ...) are refused on factory branches
+# (factory design D12 / R2): an agent must not be able to switch off the gate that judges it.
+# SHIPIT_FACTORY_BRANCH_RE is the pattern (an ERE, default ^factory/). SHIPIT_BRANCH names the
+# branch or branches under test when git cannot tell (CI sets it); "(unknown)" counts as factory.
+shipit_on_factory_branch() {
+  local re="${SHIPIT_FACTORY_BRANCH_RE:-^factory/}" b list
+  if [ -n "${SHIPIT_BRANCH:-}" ]; then list="$SHIPIT_BRANCH"
+  elif [ -n "${GITHUB_HEAD_REF:-}" ]; then list="$GITHUB_HEAD_REF"
+  elif [ -n "${GITHUB_ACTIONS:-}" ] && [ "${GITHUB_REF_TYPE:-}" = branch ]; then list="${GITHUB_REF_NAME:-}"
+  else list="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  fi
+  for b in $list; do
+    [ "$b" = "(unknown)" ] && return 0
+    printf '%s\n' "$b" | grep -qE -- "$re" && return 0
+  done
+  return 1
+}
+
 # ── [no-docs] override (range mode only — needs a base ref to read commit msgs) ──
 base="${SHIPIT_DOCS_COVERAGE_BASE:-}"
 if [ -n "$base" ]; then
   msg=$(git log --format='%B' "${base}..HEAD" 2>/dev/null || true)
   if printf '%s\n' "$msg" | grep -qi '\[no-docs\]'; then
-    echo "docs-coverage: [no-docs] override present — skipping."
-    exit 0
+    if shipit_on_factory_branch; then
+      echo "::warning::docs-coverage: [no-docs] is refused on factory branches; checking anyway."
+    else
+      echo "docs-coverage: [no-docs] override present — skipping."
+      exit 0
+    fi
   fi
 fi
 
