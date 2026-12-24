@@ -51,7 +51,9 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 20
-          cache: npm
+          # No npm cache: ci.yml runs the PR's code and shares this PR's cache, so a restored
+          # one could overwrite the trusted files checked out above.
+          package-manager-cache: false
       - run: npm ci
       - name: Ping every model id
         env:

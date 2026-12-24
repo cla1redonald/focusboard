@@ -7,6 +7,9 @@
  * @returns {string[]}
  */
 export function parseModelIds(source) {
+  if (source.split("export const MODELS").length > 2) {
+    throw new Error("More than one `export const MODELS` found (an old copy in a comment?).");
+  }
   const block = source.match(/export const MODELS = \{([\s\S]*?)\} as const;/)?.[1];
   if (block === undefined) throw new Error("No `export const MODELS = { … } as const;` block found.");
   const entries = block

@@ -18,6 +18,10 @@ describe("parseModelIds", () => {
 
   it.each([
     ["no MODELS block", `export const OTHER = {} as const;`],
+    [
+      "an old copy left in a comment",
+      `/* export const MODELS = { A: "claude-old" } as const; */\nexport const MODELS = { A: "claude-new" } as const;`,
+    ],
     ["an empty block", `export const MODELS = {} as const;`],
     ["an expression", `export const MODELS = { A: process.env.HOME } as const;`],
     ["a spread", `export const MODELS = { ...others } as const;`],
@@ -35,6 +39,11 @@ describe("model liveness keeps the API key away from a pull request's code", () 
     expect(workflow).toContain("ref: ${{ github.event.pull_request.base.sha || github.sha }}");
     expect(workflow).toContain('> "$RUNNER_TEMP/pr-models.txt"');
     expect(workflow).not.toMatch(/git checkout/);
+  });
+
+  it("restores no cache, which the PR's own CI run could have written", () => {
+    expect(workflow).not.toMatch(/^\s*cache:/m);
+    expect(workflow).toContain("package-manager-cache: false");
   });
 
   it("does not import models.ts in the checker", () => {
