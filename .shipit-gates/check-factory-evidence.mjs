@@ -86,14 +86,13 @@ if (config.install !== '' && sh(pristine, config.install ?? 'npm ci --ignore-scr
 for (const t of run.threads) for (const file of t.tests) {
   if (!ruleFor(config, file)) fail(`${t.id}: no test_files command in factory.config.json matches ${file}.`);
   const want = [...new Set(t.proves.filter((x) => x.file === file).map((x) => x.criterion))];
-  const green = test(head, file);
-  // A helper, a fixture, or tests that only pin existing behaviour: frozen above, and whatever tests it has must pass.
+  const red = test(t.red, file), green = test(head, file);
   if (green.exit === null) fail(`${t.id}: ${file} did not finish.`);
-  if (!want.length && !green.cases.length) {
-    // A real helper reports no tests before the code either. Tests that vanished are a failure.
-    if (test(t.red, file).cases.length) fail(`${t.id}: ${file} had tests before the code was written and reports none now.`);
-    say(`- ${t.id}: ${file} holds no tests of its own.`); continue;
-  }
+  // Every test that ran before the code must still be there. A nameless case is only the runner reporting the file.
+  const gone = red.cases.filter((c) => c.name && !green.cases.some((g) => g.name === c.name)).map((c) => c.name);
+  if (gone.length) fail(`${t.id}: ${file} no longer reports ${gone.length} of its tests, for example "${gone[0]}".`);
+  // A helper, a fixture, or tests that only pin existing behaviour: frozen above, and whatever tests it has must pass.
+  if (!want.length && !green.cases.length) { say(`- ${t.id}: ${file} holds no tests of its own.`); continue; }
   if (green.exit !== 0 || green.cases.some((c) => c.state === 'failed')) fail(`${t.id}: ${file} does not pass (exit ${green.exit}).`);
   const skipped = green.cases.filter((c) => c.state === 'skipped').map((c) => c.name);
   if (skipped.length) {
@@ -102,7 +101,6 @@ for (const t of run.threads) for (const file of t.tests) {
   }
   if (!want.length) { say(`- ${t.id}: ${file} passes. The run does not claim it proves a criterion.`); continue; }
   for (const id of want) if (!green.cases.some((c) => c.state === 'passed' && names(c, id))) fail(`${t.id}: no test named ${id} ran and passed in ${file}.`);
-  const red = test(t.red, file);
   if (red.exit === 0) fail(`${t.id}: ${file} already passed before the code was written, so it proves nothing.`);
   if (red.exit === null || !red.cases.length) fail(`${t.id}: ${file} did not finish, or the runner reported no tests, at the red commit.`);
   const failed = want.filter((id) => red.cases.some((c) => c.state === 'failed' && names(c, id)));
