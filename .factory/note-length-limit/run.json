@@ -1,0 +1,156 @@
+{
+  "version": 1,
+  "run": "note-length-limit",
+  "base": "a6b6cca1ddd561bd8e2357e7cac120aeb566850a",
+  "criteria": [
+    {
+      "id": "AC1",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC2",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC3",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC4",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC5",
+      "verifier": "unit",
+      "route": null
+    }
+  ],
+  "threads": [
+    {
+      "id": "T1",
+      "files": [
+        "src/app/constants.ts",
+        "src/components/CardModal.tsx",
+        "docs/API.md"
+      ],
+      "tests": [
+        "src/components/CardModal.notes-limit.test.tsx"
+      ],
+      "red": "4775fc3bb3b4dbe0239dcd228c546b68d467ae77",
+      "proves": [
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC2",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC2",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC2",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC3",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC4",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC4",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC4",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC4",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC4",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC4",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC4",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        },
+        {
+          "criterion": "AC5",
+          "file": "src/components/CardModal.notes-limit.test.tsx"
+        }
+      ]
+    }
+  ]
+}
