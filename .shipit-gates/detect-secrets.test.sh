@@ -3,7 +3,8 @@
 # Values are put together at run time, so this file holds no credential-shaped text.
 set -uo pipefail
 GATE="$(cd "$(dirname "$0")" && pwd)/detect-secrets.sh"
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+TMP="$(mktemp -d)" && [ -d "$TMP" ] || { echo "detect-secrets self-test: could not make a temp dir" >&2; exit 1; }
+trap 'rm -rf "$TMP"' EXIT
 pass=0; fail=0; n=0
 ok() { if [ "$2" = "$3" ]; then pass=$((pass+1)); else fail=$((fail+1)); printf '  FAIL  %s (wanted exit %s, got %s)\n' "$1" "$2" "$3"; fi; }
 scan() { bash "$GATE" --scan "$1" >"$TMP/out" 2>&1; echo $?; }
@@ -53,6 +54,11 @@ flag 'Stripe live key'                   "new Stripe('$(printf 'sk_%s_%s' live "
 flag 'Google key'                        "init('$(printf 'AIza%s' "${rnd:0:35}")')"
 flag 'password in a database URL'        "DATABASE_URL=postgres://app:$rnd@db.host.io/x"
 flag 'PGP private key'                   "$(printf -- '-----BEGIN PGP %s KEY BLOCK-----' PRIVATE)"
+
+flag 'URL password, placeholder user'    "postgres://example_user:$rnd@db.host.io/x"
+flag 'hex after another key (JSON)'      "{\"account_id\": \"12345\", \"signing\": \"$hex\"}"
+flag 'hex after another key (env)'       "ACCOUNT_ID=12345 SIGNING=$hex"
+flag 'short Vault token'                 "VAULT_TOKEN=$(printf 'hvs.%s' "${rnd:0:24}")"
 
 clean 'env references'        'const t = process.env.UPSTASH_REDIS_REST_TOKEN2; const s = import.meta.env.VITE_TOKEN;'
 clean 'property chains'       'const confirmToken = args.confirm_token2 as string;'

@@ -43,7 +43,7 @@ VALUE='[A-Za-z0-9+/=_.~-]'
 SEGMENT='[A-Za-z_][A-Za-z0-9_]{0,31}'   # longer than this in a dotted value is a token (SendGrid, Vault), not code
 CODE_VALUE=":(.*\\(|[A-Z][A-Z0-9]*(_[A-Z0-9]+)+|\\.{0,2}/[a-z._-]+/.*|${SEGMENT}(\\.(${SEGMENT}|[A-Z][A-Z0-9_]*))+|[0-9A-Za-z]{1,12}/[A-Za-z]+=[0-9A-Za-z]{1,12})\$"
 # Looser than every pattern below, so one grep rules out most files.
-ANY="AKIA|PRIVATE KEY|sk-|[sr]k_live_|AIza|SG\\.|gh[pousr]_|github_pat_|xox[a-z]-|eyJ|Bearer |://[^/]*:[^/]*@|[0-9a-f]{32}|${NAMES}.*[=:].*${VALUE}{16}"
+ANY="AKIA|PRIVATE KEY|sk-|[sr]k_live_|AIza|SG\\.|hv[sbr]\\.|gh[pousr]_|github_pat_|xox[a-z]-|eyJ|Bearer |://[^/]*:[^/]*@|[0-9a-f]{32}|${NAMES}.*[=:].*${VALUE}{16}"
 
 should_skip() { # should_skip <path>: true for content that is hashes or other people's code
   case "/$1" in
@@ -81,11 +81,15 @@ hex_lines() {
     { rest = $0; seen = ""
       while (match(rest, /[0-9A-Za-z]+/)) {
         word = substr(rest, RSTART, RLENGTH); seen = seen substr(rest, 1, RSTART - 1)
+        rest = substr(rest, RSTART + RLENGTH)   # before the match() calls below, which reset RSTART
         before = tolower(substr(seen, length(seen) > 40 ? length(seen) - 39 : 1))
+        # Only the key this value belongs to counts, not an earlier one on the line.
+        if (match(before, /[,;&][ \t]*["\047\\]*[a-z0-9_.-]+["\047\\]*[ \t]*[:=][ \t]*["\047\\]*$/) ||
+            match(before, /[ \t][a-z0-9_.-]+=["\047\\]*$/)) before = substr(before, RSTART)
         if (length(word) >= 32 && length(word) != 40 && word !~ /[^0-9A-Fa-f]/ && word ~ /[A-Fa-f]/ && !run(word) &&
             before !~ /sha-?[0-9]|md5|integrity|checksum|digest|commit|revision|fingerprint|hash|uuid|guid|trace_?id|account_?id|(^|[^a-z])(sha|etag|blob|oid)[^a-z]/)
           print NR ":hex"
-        seen = substr(before word, length(before word) > 60 ? length(before word) - 59 : 1); rest = substr(rest, RSTART + RLENGTH)
+        seen = seen word; seen = substr(seen, length(seen) > 60 ? length(seen) - 59 : 1);
       } }'
 }
 
@@ -114,13 +118,15 @@ scan_file() { # scan_file <path> [max-bytes] [name]: prints findings. 0 = findin
   report 'Stripe live key' "$(matches '[sr]k_live_[A-Za-z0-9]{20,}' | real)"
   report 'Google API key' "$(matches 'AIza[A-Za-z0-9_-]{35}' | real)"
   report 'SendGrid key' "$(matches 'SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}' | real)"
+  report 'Vault token' "$(matches 'hv[sbr]\.[A-Za-z0-9_-]{20,}' | grep -E 'hv[sbr]\..*[0-9]' | real)"
   report 'Anthropic key' "$(matches 'sk-ant-[a-z]+[0-9]+-[A-Za-z0-9_-]{20,}' | real)"
   if [ "$strict" = 0 ]; then
     report 'API key (sk-…)' "$(matches '(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}' | grep -E 'sk-.*[0-9]' | real)"
     report 'Slack token' "$(matches 'xox[abeoprs]-[A-Za-z0-9-]{10,}' | real)"
     report 'JWT' "$(matches 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}' | real)"
     report 'Bearer token' "$(matches 'Bearer [A-Za-z0-9._~+/=-]{20,}' | grep -E 'Bearer .*[0-9]' | real)"
-    report 'password in a URL' "$(matches '[a-z][a-z0-9+]*://[^:/@[:space:]"]*:[^@/[:space:]"$<{]{12,}@' | grep -Eiv ':[^:]*password[^:]*@$' | real)"
+    report 'password in a URL' "$(matches '[a-z][a-z0-9+]*://[^:/@[:space:]"]*:[^@/[:space:]"$<{]{12,}@' \
+      | sed -E 's#^([0-9]+):[^:]*://[^:]*:(.*)@$#\1:\2#' | grep -Eiv 'password' | real)"
 
     # name=value, "name": "value", and \"name\":\"value\". A value with no digit, a path, a
     # constant's name, a property chain (args.token2) or a call is code or prose, not a credential.
