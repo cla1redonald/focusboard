@@ -1597,6 +1597,12 @@ app.post("/ai/agent", async (c: Context<AuthEnv>) => {
   const principal = c.get("principal");
   const authHeader = c.req.header("authorization") ?? "";
 
+  // ROUTE_SCOPES requires card:write. The agent also reads the whole board, straight
+  // from the database, so it needs the scope GET /api/cards asks for too.
+  if (!principalHasScope(principal, SCOPES.BOARD_READ)) {
+    return fail(c, 403, "INSUFFICIENT_SCOPE", `Requires scope ${SCOPES.BOARD_READ}`);
+  }
+
   let body: { instruction?: unknown };
   try {
     body = (await c.req.json()) as typeof body;
