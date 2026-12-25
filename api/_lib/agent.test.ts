@@ -218,6 +218,23 @@ describe("runBoardAgent: card text is untrusted", () => {
     expect(cut.notes).toHaveLength(5000);
   });
 
+  it("reaches every card, page by page", async () => {
+    const cards = Array.from({ length: 60 }, (_, i) => ({
+      id: `c${i}`, title: "Same title ".repeat(14), column: "todo", order: i, createdAt: "2026-06-01", updatedAt: "2026-06-01",
+      ...(i === 30 ? { blockedReason: "x".repeat(9000) } : {}),
+    }));
+    const board = async () => ({ ...((await loadBoardFn()) as object), cards, versions: new Map() }) as never;
+    const seen: string[] = [];
+    let offset: number | undefined = 0;
+    for (let page = 0; offset !== undefined && page < 20; page++) {
+      const { json } = await resultOf("list_cards", { offset }, fakeApp(), board);
+      seen.push(...json.data.items.map((c: { id: string }) => c.id));
+      offset = json.data.nextOffset;
+    }
+    expect(offset).toBeUndefined();
+    expect(seen).toEqual(cards.map((c) => c.id).filter((id) => id !== "c30")); // too big to show at all
+  });
+
   it("does not let one huge card, or a huge tag list, hide the cards after it", async () => {
     const at = { column: "todo", createdAt: "2026-06-01", updatedAt: "2026-06-01" };
     const board = async () =>
