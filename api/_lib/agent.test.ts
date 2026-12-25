@@ -221,7 +221,7 @@ describe("runBoardAgent: card text is untrusted", () => {
   it("reaches every card, page by page", async () => {
     const cards = Array.from({ length: 60 }, (_, i) => ({
       id: `c${i}`, title: "Same title ".repeat(14), column: "todo", order: i, createdAt: "2026-06-01", updatedAt: "2026-06-01",
-      ...(i === 30 ? { blockedReason: "x".repeat(9000) } : {}),
+      ...(i === 30 ? { blockedReason: "x".repeat(15_000) } : {}),
     }));
     const board = async () => ({ ...((await loadBoardFn()) as object), cards, versions: new Map() }) as never;
     const seen: string[] = [];
@@ -232,7 +232,7 @@ describe("runBoardAgent: card text is untrusted", () => {
       offset = json.data.nextOffset;
     }
     expect(offset).toBeUndefined();
-    expect(seen).toEqual(cards.map((c) => c.id).filter((id) => id !== "c30")); // too big to show at all
+    expect(seen).toEqual(cards.map((c) => c.id));
   });
 
   it("does not let one huge card, or a huge tag list, hide the cards after it", async () => {
@@ -242,16 +242,19 @@ describe("runBoardAgent: card text is untrusted", () => {
         ...((await loadBoardFn()) as object),
         state: { tags: Array.from({ length: 2000 }, (_, i) => ({ id: `t${i}`, name: `Tag ${i}` })) },
         cards: [
-          { ...at, id: "huge", title: "Huge", order: 0, blockedReason: "x".repeat(9000) },
+          { ...at, id: "huge", title: "Huge", order: 0, blockedReason: "x".repeat(15_000) },
           { ...at, id: "odd", title: "Odd notes", order: 1, notes: "\u0001".repeat(5000) },
           { ...at, id: "last", title: "Last", order: 2, notes: "fine" },
         ],
         versions: new Map(),
       }) as never;
-    const { json, text } = await resultOf("list_cards", { include_notes: true }, fakeApp(), board);
-    expect(json.data.items.map((c: { id: string }) => c.id)).toEqual(["odd", "last"]);
-    expect(json.data.notShown).toBe(1);
-    expect(json.data.items[1].notes).toBe("fine");
+    const page = (offset: number) => resultOf("list_cards", { include_notes: true, offset }, fakeApp(), board);
+    const { json, text } = await page(0);
+    expect(json.data.items).toMatchObject([{ id: "huge", title: "Huge", shortened: true }]);
+    expect(json.data.nextOffset).toBe(1);
+    const rest = (await page(1)).json.data;
+    expect(rest.items).toMatchObject([{ id: "odd", hasNotes: true, notesCut: true }, { id: "last", notes: "fine" }]);
+    expect(rest.nextOffset).toBeUndefined();
     expect(json.data.tags.length + json.data.tagsNotShown).toBe(2000);
     expect(text.length).toBeLessThanOrEqual(24_000);
   });
@@ -275,5 +278,91 @@ describe("runBoardAgent: card text is untrusted", () => {
     expect(json.source).toMatch(/untrusted/i);
     expect(json.data.card).toMatchObject({ id: "c1", hasNotes: true, version: 2 });
     expect(text).not.toContain(PLANTED);
+  });
+});
+
+// "Move everything in Backlog" on a busy board: read it all, act on it all, within MAX_STEPS.
+describe("runBoardAgent: large columns", () => {
+  const id = (i: number) => `card-${String(i).padStart(3, "0")}-${"a".repeat(24)}`;
+  const boardOf = (n: number) =>
+    ({
+      state: { tags: [] },
+      cards: Array.from({ length: n }, (_, i) => ({
+        id: id(i), title: `Follow up with client number ${i}`, column: "backlog", order: i, notes: "Some notes", createdAt: "2026-06-01T00:00:00.000Z", updatedAt: "2026-06-01T00:00:00.000Z",
+      })),
+      columns: [{ id: "backlog", title: "Backlog", order: 0, isTerminal: false }],
+      versions: new Map(),
+    }) as never;
+  type Req = { tools: { name: string; description: string; input_schema: { properties: Record<string, { maxItems?: number }> } }[]; system: string; messages: { content: unknown }[] };
+  /** The data in the last tool result the model was sent. */
+  const lastData = (req: Req) => JSON.parse((req.messages.at(-1)!.content as { content: string }[])[0].content).data;
+
+  it("lets the model read 200 cards and still have calls left to move them", async () => {
+    const seen = new Set<string>();
+    let calls = 0;
+    const create = vi.fn(async (req: Req) => {
+      calls++;
+      if (req.messages.length === 1) return asst([toolUse("t", "list_cards", {})], "tool_use");
+      const data = lastData(req);
+      data.items.forEach((c: { id: string }) => seen.add(c.id));
+      return data.nextOffset === undefined
+        ? asst([textBlock("Read it all.")], "end_turn")
+        : asst([toolUse("t", "list_cards", { offset: data.nextOffset })], "tool_use");
+    });
+    const result = await runBoardAgent({ app: fakeApp(), authHeader: "Bearer x", userId: "u1", instruction: "x", client: { messages: { create } } as never, loadBoardFn: async () => boardOf(200) });
+    expect(result.stoppedAtCap).toBe(false);
+    expect(seen.size).toBe(200);
+    expect(calls).toBeLessThanOrEqual(7);
+  });
+
+  it("misses no card when equal-order cards come back in another row order between pages", async () => {
+    const seen: string[] = [];
+    let loads = 0;
+    const loadBoardFn = async () => {
+      const board = boardOf(100) as { cards: { order: number }[] };
+      board.cards.forEach((c) => (c.order = 0));
+      if (loads++ % 2) board.cards.reverse();
+      return board as never;
+    };
+    const create = vi.fn(async (req: Req) => {
+      const data = req.messages.length === 1 ? { items: [], nextOffset: 0 } : lastData(req);
+      seen.push(...data.items.map((c: { id: string }) => c.id));
+      return data.nextOffset === undefined
+        ? asst([textBlock("Done.")], "end_turn")
+        : asst([toolUse("t", "list_cards", { offset: data.nextOffset })], "tool_use");
+    });
+    await runBoardAgent({ app: fakeApp(), authHeader: "Bearer x", userId: "u1", instruction: "x", client: { messages: { create } } as never, loadBoardFn });
+    expect(loads).toBeGreaterThan(1);
+    expect(seen).toHaveLength(100);
+    expect(new Set(seen).size).toBe(100);
+  });
+
+  it("says the run is incomplete when the model's reply is cut off", async () => {
+    const create = vi.fn().mockResolvedValue(asst([toolUse("t", "move_cards", { moves: [] })], "max_tokens"));
+    const app = fakeApp();
+    const result = await runBoardAgent({ app, authHeader: "Bearer x", userId: "u1", instruction: "x", client: { messages: { create } } as never });
+    expect(result.stoppedAtCap).toBe(true);
+    expect(result.summary).toMatch(/before finishing/);
+    expect(result.steps).toEqual([]);
+    expect((app as { fetch: unknown }).fetch).not.toHaveBeenCalled();
+  });
+
+  it("passes on the hint that says how to fix a refused call", async () => {
+    const app = fakeApp(() => new Response(JSON.stringify({ ok: false, error: { code: "VALIDATION", message: "Too many moves (40)", hint: "Max 20 per batch" } }), { status: 400 }));
+    const create = vi.fn()
+      .mockResolvedValueOnce(asst([toolUse("t", "move_cards", { moves: [{ card_id: "a", column: "todo" }] })], "tool_use"))
+      .mockResolvedValueOnce(asst([textBlock("Failed.")], "end_turn"));
+    const result = await runBoardAgent({ app, authHeader: "Bearer x", userId: "u1", instruction: "x", client: { messages: { create } } as never });
+    expect(result.steps[0].error).toContain("Max 20 per batch");
+  });
+
+  it("tells the model about the options and limits it needs", async () => {
+    const create = vi.fn().mockResolvedValue(asst([textBlock("Hi.")], "end_turn"));
+    await runBoardAgent({ app: fakeApp(), authHeader: "Bearer x", userId: "u1", instruction: "x", client: { messages: { create } } as never });
+    const { tools, system } = create.mock.calls[0][0] as Req;
+    const tool = (name: string) => tools.find((t) => t.name === name)!;
+    expect(Object.keys(tool("list_cards").input_schema.properties)).toEqual(expect.arrayContaining(["card_id", "offset", "include_notes"]));
+    expect(tool("move_cards").input_schema.properties.moves.maxItems).toBe(20);
+    expect(system).toMatch(/change only the cards the user's message asks you to change/i);
   });
 });

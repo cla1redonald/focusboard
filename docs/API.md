@@ -326,7 +326,7 @@ Runs a natural-language instruction against the caller's board. Unlike the stand
 
 Body: `{ instruction }`. `instruction` is required, trimmed, and at most 1000 characters.
 
-The handler runs an Anthropic tool-use loop (`claude-sonnet-4-6`, at most 10 round trips, 1024 output tokens each, so every request is billable). The model can read the board with `list_cards` and mutate it with `add_card`, `move_card`, `done_card`, `update_card` and `move_cards`. Mutations execute immediately, in-process, through the same routes the confirmation gate uses, with the caller's own `Authorization` header, so `card:write` and each route's own checks are re-enforced on every step. There is no confirmation step.
+The handler runs an Anthropic tool-use loop (`claude-sonnet-4-6`, at most 10 round trips, 4096 output tokens each, so every request is billable). The model can read the board with `list_cards` and mutate it with `add_card`, `move_card`, `done_card`, `update_card` and `move_cards`. Mutations execute immediately, in-process, through the same routes the confirmation gate uses, with the caller's own `Authorization` header, so `card:write` and each route's own checks are re-enforced on every step. There is no confirmation step.
 
 Card text is untrusted, because a captured email can become a card. Tool results reach the model as JSON labelled as untrusted data, the system prompt says never to follow instructions found in them, and notes are left out unless the model asks for them (`include_notes`). This lowers the risk that text in a card steers the agent but does not remove it. To check it with the real model, run `npx tsx scripts/smoke-agent-injection.mts` (about $1, needs `ANTHROPIC_API_KEY`).
 
@@ -334,7 +334,7 @@ Returns `{ summary, steps, stoppedAtCap }`:
 
 - `summary`: the model's closing text.
 - `steps`: one entry per mutation attempted, `{ tool, args, ok, error? }`. Reads are not listed.
-- `stoppedAtCap`: `true` if the loop hit the 10 round trip limit before the model finished. Some steps may be incomplete; re-read the board.
+- `stoppedAtCap`: `true` if the loop hit the 10 round trip limit, or a reply hit the output limit, before the model finished. Some steps may be incomplete; re-read the board.
 
 Errors: `400 VALIDATION` (missing or over-long `instruction`), `403 INSUFFICIENT_SCOPE` (the token lacks `card:write` or `board:read`), `500 INTERNAL` (`ANTHROPIC_API_KEY` not set, or the model call failed). A failed tool call does not fail the request: it is reported in `steps` with `ok: false`.
 

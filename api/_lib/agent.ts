@@ -26,7 +26,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { Hono } from "hono";
 import type { AuthEnv } from "./auth-middleware.js";
-import { NOTES_MAX_LENGTH } from "./constants.js";
+import { BATCH_MOVE_MAX, NOTES_MAX_LENGTH } from "./constants.js";
 import { executeConfirmedOp } from "./confirm-executor.js";
 import { loadBoard, slimCard, tagNameResolver, type BoardData } from "./board.js";
 import { filterCards, DEFAULT_FILTER } from "../../src/app/filters.js";
@@ -37,12 +37,11 @@ import { getActiveCards } from "../../src/app/today.js";
 // model-agnostic. (Was claude-sonnet-4-20250514, EOL 2026-06-15.)
 const MODEL = "claude-sonnet-4-6";
 const MAX_STEPS = 10; // hard cap on API round-trips (cost + runaway-loop guard)
-const MAX_TOKENS = 1024;
+const MAX_TOKENS = 4096; // room for three full move_cards calls in one reply
 const MAX_LIST_ITEMS = 80; // cap board rows fed back per list_cards call (token guard)
 // Caps on the JSON sent back to the model (token guard). The three parts of a list_cards
 // result have their own, so a long tag list cannot crowd out the cards.
-const MAX_CARDS_CHARS = 4000;
-const MAX_ONE_CARD_CHARS = 12_000; // when a single card matches, so its notes come back whole
+const MAX_CARDS_CHARS = 12_000; // about 40 cards, or one card with its notes whole
 const MAX_COLUMNS_CHARS = 3000;
 const MAX_TAGS_CHARS = 8000;
 const MAX_RESULT_CHARS = 24_000; // any tool result, label included
@@ -166,12 +165,13 @@ const TOOLS: Anthropic.Tool[] = [
   },
   {
     name: "move_cards",
-    description: "Move several cards at once. Prefer this over repeated move_card calls.",
+    description: `Move several cards at once. Prefer this over repeated move_card calls. At most ${BATCH_MOVE_MAX} moves per call: for more, send up to 3 calls in one reply, then carry on in the next.`,
     input_schema: {
       type: "object",
       properties: {
         moves: {
           type: "array",
+          maxItems: BATCH_MOVE_MAX,
           items: {
             type: "object",
             properties: {
@@ -257,8 +257,9 @@ async function runListCards(
   if (input.swimlane) {
     cards = cards.filter((card) => (card.swimlane ?? "work") === input.swimlane);
   }
+  // The id breaks ties, so the order is the same on every page.
   cards.sort((a, b) =>
-    a.column === b.column ? (a.order ?? 0) - (b.order ?? 0) : a.column.localeCompare(b.column)
+    a.column.localeCompare(b.column) || (a.order ?? 0) - (b.order ?? 0) || a.id.localeCompare(b.id)
   );
 
   const resolveTags = tagNameResolver(board.state.tags);
@@ -267,8 +268,7 @@ async function runListCards(
     .sort((a, b) => a.order - b.order)
     .map((col) => ({ id: col.id, title: col.title, isTerminal: col.isTerminal }));
   const tags = (board.state.tags ?? []).map((t) => ({ id: t.id, name: t.name }));
-  const oneCard = cards.length === 1;
-  const noteLimit = oneCard
+  const noteLimit = cards.length === 1
     ? NOTES_MAX_LENGTH
     : Math.max(MIN_NOTE_CHARS, Math.floor(MAX_CARDS_CHARS / 2 / Math.max(cards.length, 1)));
 
@@ -276,25 +276,26 @@ async function runListCards(
     const { notes, ...slim } = slimCard(card, resolveTags);
     const version = board.versions.get(card.id) ?? null;
     const plain = { ...slim, hasNotes: Boolean(notes), version };
-    if (input.include_notes !== true || !notes) return [plain];
+    // Last resort for a card too big to show: enough to find it and act on it.
+    const stub = { id: card.id, title: card.title.slice(0, 100), column: card.column, version, shortened: true };
+    if (input.include_notes !== true || !notes) return [plain, stub];
     // Measured on the stored card: slimCard has already shortened very long notes.
     const cut = (card.notes ?? "").length > noteLimit;
-    // If the notes do not fit, still show the card without them.
     return [
       { ...slim, notes: notes.slice(0, noteLimit), ...(cut ? { notesCut: true } : {}), version },
       { ...plain, notesCut: true },
+      stub,
     ];
   };
 
-  // One page of cards. A full page stops, and nextOffset carries on from there. Only a card
-  // too big for an empty page is skipped, so every other card can be reached.
+  // One page of cards. A card that does not fit whole starts the next page, and is only
+  // shortened if it does not fit an empty page either. So every card can be reached.
   const items: unknown[] = [];
-  let left = oneCard ? MAX_ONE_CARD_CHARS : MAX_CARDS_CHARS;
+  let left = MAX_CARDS_CHARS;
   let next = Math.max(0, Math.floor(Number(input.offset) || 0));
   for (; next < cards.length && items.length < MAX_LIST_ITEMS; next++) {
-    const [fit] = takeWhatFits([cards[next]], left, shapes);
-    if (fit === undefined && items.length > 0) break;
-    if (fit === undefined) continue;
+    const [fit] = takeWhatFits([cards[next]], left, (card) => (items.length > 0 ? shapes(card).slice(0, 1) : shapes(card)));
+    if (fit === undefined) break;
     left -= JSON.stringify(fit).length + 1;
     items.push(fit);
   }
@@ -338,8 +339,8 @@ async function executeTool(
     const result = await executeConfirmedOp(opts.app as Hono<AuthEnv>, name, input, opts.authHeader);
     return { ok: true, result: withoutNotes(result) };
   } catch (err) {
-    const e = err as { code?: string; message?: string };
-    return { ok: false, result: null, error: `${e.code ?? "ERROR"}: ${e.message ?? "tool failed"}` };
+    const e = err as { code?: string; message?: string; hint?: string };
+    return { ok: false, result: null, error: `${e.code ?? "ERROR"}: ${e.message ?? "tool failed"}${e.hint ? ` (${e.hint})` : ""}` };
   }
 }
 
@@ -362,6 +363,10 @@ export async function runBoardAgent(opts: RunBoardAgentOptions): Promise<AgentRe
 
     // Record the assistant turn verbatim so the next request has full context.
     messages.push({ role: "assistant", content: response.content });
+
+    // The reply was cut off, perhaps in the middle of a tool call. Run none of it and
+    // report the run as incomplete.
+    if (response.stop_reason === "max_tokens") break;
 
     if (response.stop_reason !== "tool_use") {
       // Done — collect the final natural-language summary.
