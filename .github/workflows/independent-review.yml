@@ -60,6 +60,7 @@ jobs:
           # The key stays out of the environment of every other command. Working files go outside the
           # checkout: a PR could commit a symlink under one of their names and redirect what is written.
           KEY="$OPENAI_API_KEY"; unset OPENAI_API_KEY
+          REVIEW_MODEL="${REVIEW_MODEL#openai/}"   # GitHub Models wrote its names as openai/<model>
           W="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/review.XXXXXX")" || { echo "::error::No folder for working files."; exit 1; }
           base="origin/$BASE_REF"
           git fetch -q origin "$BASE_REF" || true
@@ -203,7 +204,7 @@ jobs:
             else
               echo "## 🔍 Independent cross-model review (per-file)"
             fi
-            echo "_Reviewer: \`$REVIEW_MODEL\`, an OpenAI model, asked about each changed file in full. The author (Claude) does not review its own work._"
+            echo "_Reviewer: \`$REVIEW_MODEL\`, an OpenAI model, asked about each changed file separately. The author (Claude) does not review its own work._"
             if [ "$STRICT" = "true" ]; then
               echo "_Mode: **STRICT** — any \`[MUST-FIX]\` blocks the merge. Override a false positive with \`[no-review]\` in a commit message._"
             else
