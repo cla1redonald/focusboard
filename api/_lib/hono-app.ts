@@ -41,7 +41,7 @@ import { ok, fail } from "./envelope.js";
 import { TRIAGE_STATUSES } from "../../src/app/captureTypes.js";
 import { loadBoard, slimCard, tagNameResolver } from "./board.js";
 import { loadFocusSessions, loadMetrics, aggregateFocusSessions } from "./focus-data.js";
-import { NOTES_MAX_LENGTH } from "./constants.js";
+import { BATCH_MOVE_MAX, NOTES_MAX_LENGTH } from "./constants.js";
 import { buildTodayPlan, buildTodayDailyPlan, getActiveCards } from "../../src/app/today.js";
 import { buildDailyShutdownSummary, buildWeeklyReviewSummary } from "../../src/app/review.js";
 import { filterCards, DEFAULT_FILTER } from "../../src/app/filters.js";
@@ -892,7 +892,6 @@ app.post("/cards/:id/done", async (c: Context<AuthEnv>) => {
 // report partial success honestly instead of punishing 19 good moves for 1
 // stale one. Versions are read at EXECUTION time (the board load below), so a
 // confirm-gated caller gets fresh CAS at confirm, matching the 4a contract.
-const BATCH_MOVE_MAX = 20;
 
 app.post("/cards/batch-move", async (c: Context<AuthEnv>) => {
   let body: { moves?: unknown };
@@ -1596,6 +1595,12 @@ app.post("/confirmations/confirm", async (c: Context<AuthEnv>) => {
 app.post("/ai/agent", async (c: Context<AuthEnv>) => {
   const principal = c.get("principal");
   const authHeader = c.req.header("authorization") ?? "";
+
+  // ROUTE_SCOPES requires card:write. The agent also reads the whole board, straight
+  // from the database, so it needs the scope GET /api/cards asks for too.
+  if (!principalHasScope(principal, SCOPES.BOARD_READ)) {
+    return fail(c, 403, "INSUFFICIENT_SCOPE", `Requires scope ${SCOPES.BOARD_READ}`);
+  }
 
   let body: { instruction?: unknown };
   try {

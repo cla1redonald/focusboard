@@ -11,6 +11,7 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { app } from "./hono-app.js";
+import { runBoardAgent } from "./agent.js";
 
 let mockResolvedToken: { userId: string; scopes: string[]; tokenId: string } | null = null;
 let mockBoardState: Record<string, unknown> | null = null;
@@ -44,6 +45,10 @@ vi.mock("./token.js", () => ({
   bearerToken: vi.fn((authHeader: string | undefined | null) =>
     typeof authHeader === "string" ? authHeader.replace(/^Bearer\s+/i, "") : undefined
   ),
+}));
+
+vi.mock("./agent.js", () => ({
+  runBoardAgent: vi.fn(async () => ({ summary: "ok", steps: [], stoppedAtCap: false })),
 }));
 
 vi.mock("@vercel/functions", () => ({ waitUntil: vi.fn() }));
@@ -277,5 +282,39 @@ describe("PATCH /api/cards/:id field validation", () => {
     expect(res.status).toBe(400);
     const body = await res.json() as ErrBody;
     expect(body.error.hint).toContain("title");
+  });
+});
+
+// The agent reads the whole board for the model, so writing cards is not enough to use it.
+describe("POST /api/ai/agent scopes", () => {
+  const run = async (scopes: string[]) => {
+    vi.stubEnv("ANTHROPIC_API_KEY", "test");
+    vi.mocked(runBoardAgent).mockClear();
+    mockResolvedToken = { userId: "user-1", scopes, tokenId: "t" };
+    const res = await app.fetch(
+      new Request("https://x.test/api/ai/agent", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: PAT },
+        body: JSON.stringify({ instruction: "what is on my board?" }),
+      })
+    );
+    vi.unstubAllEnvs();
+    return res;
+  };
+
+  it("refuses a token without board:read, before the model runs", async () => {
+    const res = await run(["card:write"]);
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as ErrBody).error).toMatchObject({ code: "INSUFFICIENT_SCOPE", message: "Requires scope board:read" });
+    expect(runBoardAgent).not.toHaveBeenCalled();
+  });
+
+  it("refuses a token without card:write", async () => {
+    expect((await run(["board:read"])).status).toBe(403);
+  });
+
+  it("runs with both scopes", async () => {
+    expect((await run(["board:read", "card:write"])).status).toBe(200);
+    expect(runBoardAgent).toHaveBeenCalledOnce();
   });
 });

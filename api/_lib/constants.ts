@@ -9,3 +9,6 @@
 
 /** Max length of a card's `notes` field, enforced on write and serialization. */
 export const NOTES_MAX_LENGTH = 5000;
+
+/** Max moves in one POST /api/cards/batch-move. The board agent tells its model the same number. */
+export const BATCH_MOVE_MAX = 20;
