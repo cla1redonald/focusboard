@@ -455,9 +455,9 @@ describe("POST /api/mcp — capture tools with an OAuth (fb_oat_) principal", ()
   });
 
   it("focusboard_capture sends the row for AI processing on this deployment's own host", async () => {
-    const res = await app.fetch(new Request("https://fb.example/api/mcp", {
+    const res = await app.fetch(new Request("https://focusboard.roami.help/api/mcp", {
       method: "POST",
-      headers: { "content-type": "application/json", host: "fb.example", authorization: connectorToken() },
+      headers: { "content-type": "application/json", host: "focusboard.roami.help", authorization: connectorToken() },
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 24,
@@ -467,7 +467,7 @@ describe("POST /api/mcp — capture tools with an OAuth (fb_oat_) principal", ()
     }));
     expect(res.status).toBe(200);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
-    expect(fetchSpy.mock.calls[0][0]).toBe("https://fb.example/api/capture/process");
+    expect(fetchSpy.mock.calls[0][0]).toBe("https://focusboard.roami.help/api/capture/process");
   });
 
   it("focusboard_capture_actions accepts plain string items, as its schema declares", async () => {

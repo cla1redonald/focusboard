@@ -14,7 +14,7 @@
  * All Supabase calls and the token resolver are mocked — no network calls made.
  */
 
-import { describe, it, expect, vi, beforeEach, type MockInstance } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from "vitest";
 import { app } from "../_lib/hono-app.js";
 
 // ─── Shared mock state ────────────────────────────────────────────────────────
@@ -173,6 +173,7 @@ async function postCapture(body: Record<string, unknown>, extraHeaders: Record<s
     headers: {
       "Content-Type": "application/json",
       Authorization: PAT_TOKEN,
+      Host: "focusboard.roami.help",
       ...extraHeaders,
     },
     body: JSON.stringify(body),
@@ -228,6 +229,17 @@ function resetState() {
   process.env.WEBHOOK_SECRET = "webhook-secret-value";
   process.env.FOCUSBOARD_USER_ID = "webhook-user-id";
 }
+
+// No test may reach the network: a capture on a real FocusBoard Host would
+// otherwise send its processing call to the live site.
+beforeEach(() => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+    new Response(JSON.stringify({ success: true }), { status: 200 })
+  );
+});
+afterEach(() => {
+  vi.mocked(globalThis.fetch).mockRestore?.();
+});
 
 // ─── GET /api/me tests ────────────────────────────────────────────────────────
 
@@ -556,7 +568,7 @@ describe("Hono /api/capture — POST capture (webhook and session paths)", () =>
   it("a valid webhook secret with no Authorization header still captures, with auto_add on", async () => {
     const res = await app.request("/api/capture", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Host: "focusboard.roami.help" },
       body: JSON.stringify({ content: "From the shortcut", secret: "webhook-secret-value" }),
     });
     expect(res.status).toBe(200);
