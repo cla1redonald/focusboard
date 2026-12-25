@@ -706,18 +706,36 @@ function appReducer(state: AppState, action: Action): AppState {
 
 type RemoteAction = Extract<Action, { type: "APPLY_REMOTE_CARDS" | "APPLY_REMOTE_BOARD" }>;
 
-/** True when a remote change matches what the board already shows. */
-function isRemoteNoOp(state: AppState, action: RemoteAction): boolean {
+/**
+ * JSON with object keys sorted, for comparing values. The server stores cards
+ * as jsonb, which does not keep key order, so a card that comes back from our
+ * own save has the same values in a different order.
+ */
+function stableJson(value: unknown): string {
+  return JSON.stringify(value, (_key, v: unknown) =>
+    v !== null && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : v
+  );
+}
+
+/**
+ * The part of a remote change that differs from what the board already shows,
+ * or null when all of it is an echo of our own save.
+ */
+function genuineRemoteChange(state: AppState, action: RemoteAction): RemoteAction | null {
   if (action.type === "APPLY_REMOTE_BOARD") {
     // JSON.stringify drops the undefined key, leaving the non-card state.
-    return JSON.stringify({ ...state, cards: undefined }) === JSON.stringify(action.board);
+    return stableJson({ ...state, cards: undefined }) === stableJson(action.board) ? null : action;
   }
   const byId = new Map(state.cards.map((c) => [c.id, c]));
-  if (action.removes.some((id) => byId.has(id))) return false;
-  return action.upserts.every((c) => {
+  const upserts = action.upserts.filter((c) => {
     const current = byId.get(c.id);
-    return current !== undefined && JSON.stringify(current) === JSON.stringify(c);
+    return current === undefined || stableJson(current) !== stableJson(c);
   });
+  const removes = action.removes.filter((id) => byId.has(id));
+  if (upserts.length === 0 && removes.length === 0) return null;
+  return { type: "APPLY_REMOTE_CARDS", upserts, removes };
 }
 
 function historyReducer(historyState: HistoryState, action: Action): HistoryState {
@@ -758,11 +776,14 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
   // local step would restore a snapshot from before the remote change, and
   // the save would delete the remote card or revert the remote edit.
   if (action.type === "APPLY_REMOTE_CARDS" || action.type === "APPLY_REMOTE_BOARD") {
-    // An echo of our own save changes nothing: leave the history alone, so
-    // undoing the step that was just saved still works.
-    if (isRemoteNoOp(present, action)) return historyState;
-    const apply = (s: AppState) => appReducer(s, action);
-    return { past: past.map(apply), present: apply(present), future: future.map(apply) };
+    // The present takes the whole change. The history takes only the part
+    // that is not an echo of our own save: an echoed card must not be written
+    // into earlier states, or the step that was just saved could not be undone.
+    const newPresent = appReducer(present, action);
+    const genuine = genuineRemoteChange(present, action);
+    if (!genuine) return { past, present: newPresent, future };
+    const apply = (s: AppState) => appReducer(s, genuine);
+    return { past: past.map(apply), present: newPresent, future: future.map(apply) };
   }
 
   // For all other actions, apply to present and add to history

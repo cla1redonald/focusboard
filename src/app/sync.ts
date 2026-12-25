@@ -50,8 +50,13 @@ function stripCards(state: AppState): NonCardState {
 }
 
 /** Reset module sync state (sign-out / tests). */
+// The account the snapshot was loaded for. A save for any other account must
+// not be diffed against it.
+let snapshotUserId: string | null = null;
+
 export function resetCloudSyncState(): void {
   cardSnapshot = null;
+  snapshotUserId = null;
   lastSyncedNonCardsJson = null;
 }
 
@@ -64,6 +69,10 @@ export async function loadStateFromSupabase(): Promise<AppState | null> {
 
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return null;
+
+  // Forget what an earlier load saw (possibly for another account) before
+  // asking again, so a failed load always leaves writes switched off.
+  resetCloudSyncState();
 
   const [blobRes, cardsRes] = await Promise.all([
     supabase.from("app_state").select("state").eq("user_id", user.id).maybeSingle(),
@@ -82,6 +91,7 @@ export async function loadStateFromSupabase(): Promise<AppState | null> {
   }
 
   const rows = (cardsRes.data ?? []) as CardRow[];
+  snapshotUserId = user.id;
   cardSnapshot = new Map(
     rows.map((r) => [r.id, { json: JSON.stringify(r.card_json), version: Number(r.version) }])
   );
@@ -155,7 +165,8 @@ async function doSaveStateToSupabase(state: AppState): Promise<boolean> {
   // server holds. Write nothing: saving the blob here would replace the
   // server's columns, tags and settings with this browser's copy or the
   // defaults. (A new user with no board yet has an empty snapshot, not null.)
-  if (!cardSnapshot) return false;
+  // The same goes for a snapshot loaded for a different account.
+  if (!cardSnapshot || snapshotUserId !== user.id) return false;
 
   let allOk = true;
 

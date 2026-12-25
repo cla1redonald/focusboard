@@ -284,6 +284,50 @@ describe("loadStateFromSupabase", () => {
   });
 });
 
+describe("the snapshot belongs to one account", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  it("a failed load after an account switch writes nothing, even though an earlier load worked", async () => {
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const opts: Parameters<typeof makeDb>[0] = {
+      blob: nonCardsOf(baseState),
+      rows: [{ id: "a-card", card_json: makeCard("a-card"), version: 1 }],
+    };
+    const db = makeDb(opts);
+    const sync = await importSyncWith(db);
+
+    // Account A loads fine.
+    expect(await sync.loadStateFromSupabase()).not.toBeNull();
+
+    // Account B signs in in the same tab and its load fails.
+    db.supabase.auth.getUser.mockResolvedValue({ data: { user: { id: "user-b" } } });
+    opts!.blobError = true;
+    expect(await sync.loadStateFromSupabase()).toBeNull();
+
+    const bState = { ...baseState, cards: [makeCard("b-card")] };
+    expect(await sync.saveStateToSupabase(bState)).toBe(false);
+    expect(db.calls.blobUpserts).toHaveLength(0);
+    expect(db.calls.cardInserts).toHaveLength(0);
+    expect(db.calls.cardDeletes).toHaveLength(0);
+
+    consoleSpy.mockRestore();
+  });
+
+  it("a save for another account is refused when no load ran for it", async () => {
+    const db = makeDb({ blob: nonCardsOf(baseState), rows: [{ id: "a-card", card_json: makeCard("a-card"), version: 1 }] });
+    const sync = await importSyncWith(db);
+    expect(await sync.loadStateFromSupabase()).not.toBeNull();
+
+    db.supabase.auth.getUser.mockResolvedValue({ data: { user: { id: "user-b" } } });
+
+    expect(await sync.saveStateToSupabase({ ...baseState, cards: [] })).toBe(false);
+    expect(db.calls.blobUpserts).toHaveLength(0);
+    expect(db.calls.cardDeletes).toHaveLength(0);
+  });
+});
+
 describe("saveStateToSupabase (diff + CAS)", () => {
   beforeEach(() => {
     vi.resetModules();

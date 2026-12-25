@@ -231,11 +231,18 @@ describe("useAppState ↔ Supabase sync", () => {
       void _cards;
 
       act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
-      act(() => remote().onBoard({ ...board, columns: board.columns.slice(0, 3) }));
+      act(() =>
+        remote().onBoard({
+          ...board,
+          columns: board.columns.slice(0, 3),
+          settings: { ...board.settings, celebrations: !board.settings.celebrations },
+        })
+      );
 
       pressUndo();
 
       expect(hook.result.current.state.columns).toHaveLength(3);
+      expect(hook.result.current.state.settings.celebrations).toBe(!board.settings.celebrations);
       expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
     });
 
@@ -249,6 +256,39 @@ describe("useAppState ↔ Supabase sync", () => {
       pressUndo();
 
       expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
+    });
+
+    // The server stores cards as jsonb, which returns keys in its own order.
+    const reordered = <T extends object>(value: T): T =>
+      Object.fromEntries(Object.entries(value).reverse()) as T;
+
+    it("an echo with its keys in a different order still leaves the undo step in place", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
+      const mine = hook.result.current.state.cards.find((c) => c.title === "Mine")!;
+      act(() => remote().onCards({ upserts: [reordered(mine)], removes: [] }));
+
+      pressUndo();
+
+      expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
+    });
+
+    it("an echo of a local edit in the same batch as a remote card does not block undoing the edit", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+
+      const original = hook.result.current.state.cards[0]!;
+      act(() => hook.result.current.dispatch({ type: "UPDATE_CARD", card: { ...original, title: "Edited here" } }));
+      const edited = hook.result.current.state.cards.find((c) => c.id === "cloud-card-1")!;
+      expect(edited.title).toBe("Edited here");
+
+      act(() => remote().onCards({ upserts: [reordered(edited), remoteCard], removes: [] }));
+
+      pressUndo();
+
+      const cards = hook.result.current.state.cards;
+      expect(cards.find((c) => c.id === "cloud-card-1")!.title).toBe("Real cloud card");
+      expect(cards.some((c) => c.id === "remote-card")).toBe(true);
     });
 
     it("Cmd+Z in a text box is left to the browser", async () => {
