@@ -104,7 +104,7 @@ jobs:
             printf '%s' "$2" > "$W/prompt.txt"
             jq -n --arg m "$REVIEW_MODEL" --arg s "$1" --rawfile u "$W/prompt.txt" \
               '{model:$m, reasoning_effort:"medium", max_completion_tokens:6000, messages:[{role:"system",content:$s},{role:"user",content:$u}]}' > "$W/body.json"
-            curl -sS --max-time 180 --retry 1 -o "$W/resp.json" -X POST https://api.openai.com/v1/chat/completions \
+            curl -sS --max-time 180 --retry 1 --retry-max-time 200 -o "$W/resp.json" -X POST https://api.openai.com/v1/chat/completions \
               -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" --data-binary "@$W/body.json" 2>/dev/null
             resp="$(cat "$W/resp.json")"
             tokens_in=$((tokens_in + $(jq -r '.usage.prompt_tokens | numbers' "$W/resp.json" 2>/dev/null | grep -E '^[0-9]+$' || echo 0)))
