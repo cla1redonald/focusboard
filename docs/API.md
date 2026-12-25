@@ -42,7 +42,7 @@ Notes:
 | `board:read` | `today`, `cards`, `wip`, `review/*` |
 | `focus:read` | focus status + history |
 | `focus:write` | start / stop focus sessions |
-| `card:write` | create / patch / move / done / batch-move cards; confirmations |
+| `card:write` | create / patch / move / done / archive / batch-move cards; confirmations |
 
 ### Route classes
 
@@ -144,13 +144,13 @@ Per-column WIP counts: `{ columns: [{ id, title, count, limit, atLimit, isTermin
 
 External writes go through the `fb_add_card` / `fb_mutate_card` Postgres functions: one transaction, the `app_state` row locked, a per-card **version** compare-and-swap against the cards mirror. The blob update fires the existing realtime path, so an open web tab reflects the change live.
 
-**Optimistic-concurrency contract.** `PATCH /api/cards/:id`, `POST /api/cards/:id/move`, and `POST /api/cards/:id/done` **require** a `version` field in the body:
+**Optimistic-concurrency contract.** `PATCH /api/cards/:id`, `POST /api/cards/:id/move`, `POST /api/cards/:id/done`, and `POST /api/cards/:id/archive` **require** a `version` field in the body:
 
 - Pass the integer `version` you last read (from `GET /api/cards/:id` or `GET /api/cards`) → CAS check.
 - Pass `version: null` to deliberately skip the conflict check.
 - **Omit `version` entirely → `400 VALIDATION`** (forcing callers to take a position prevents silent clobbers).
 
-A stale version → **`409 STALE_STATE`**: re-read the card and retry with the fresh `version`.
+A stale version → **`409 STALE_STATE`**: re-read the card and retry with the fresh `version`. The one exception is archiving a card that is already archived: nothing changes, so the version is not compared (it must still be sent).
 
 #### `POST /api/cards`
 
@@ -171,7 +171,7 @@ Create a card. `version` is not used (the card is new).
 
 #### `PATCH /api/cards/:id`
 
-Partial update. Body: `version` (required) plus any of `title`, `notes` (string|null), `dueDate` (ISO|null), `blockedReason` (string|null), `tags` (array of names). Empty patch → `400 VALIDATION`. Returns `{ card: { ...slimCard, version } }`.
+Partial update. Body: `version` (required) plus any of `title`, `notes` (string|null), `dueDate` (ISO|null), `blockedReason` (string|null), `tags` (array of names). `tags` replaces the card's whole list: send every tag the card should keep, or `[]` to remove them all. Empty patch → `400 VALIDATION`. Returns `{ card: { ...slimCard, version } }`.
 
 #### `POST /api/cards/:id/move`
 
@@ -180,6 +180,12 @@ Body: `version` (required), `column` (required, valid id). Moving into a termina
 #### `POST /api/cards/:id/done`
 
 Body: `version` (required). Moves the card to the first terminal column and stamps `completedAt`. `400` if the board has no terminal column.
+
+#### `POST /api/cards/:id/archive`
+
+Body: `version` (required). Takes the card off the board by stamping `archivedAt`. The column and other fields stay as they were, apart from `updatedAt`. The card can be restored from the archive in the web app. Returns `{ card: { ...slimCard, archived: true, version } }` with the new version.
+
+A card that is already archived is left unchanged and returned with `200` in the same shape, whatever whole number or `null` is sent as `version`. A missing or malformed `version` is still `400 VALIDATION`. `404 NOT_FOUND` if the card does not exist.
 
 #### `POST /api/cards/batch-move`
 
@@ -491,7 +497,7 @@ Board read/mutation routes project cards to a slim shape:
 }
 ```
 
-Mutation/read responses wrap this as `{ card: { ...slimCard, version } }` (and `archived` on `GET /api/cards/:id`). The full stored `Card` type additionally carries `archivedAt`, `completedAt`, `checklist`, `columnHistory`, `links`, and `attachments`, which the slim projection omits.
+Mutation/read responses wrap this as `{ card: { ...slimCard, version } }` (and `archived` on `GET /api/cards/:id` and `POST /api/cards/:id/archive`). The full stored `Card` type additionally carries `archivedAt`, `completedAt`, `checklist`, `columnHistory`, `links`, and `attachments`, which the slim projection omits.
 
 ---
 
@@ -542,7 +548,7 @@ The remaining standalone functions exist only where the single-router model can'
 You added a Hono route without a `ROUTE_SCOPES` entry. Add `METHOD /api/path` to the table.
 
 ### `400 VALIDATION` "version is required" on a mutation
-`PATCH`/move/done require a `version`. Pass the integer from `GET /api/cards/:id`, or `version: null` to skip the conflict check.
+`PATCH`/move/done/archive require a `version`. Pass the integer from `GET /api/cards/:id`, or `version: null` to skip the conflict check.
 
 ### `409 STALE_STATE`
 The card changed since you read it. Re-read it and retry with the fresh `version`.

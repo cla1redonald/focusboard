@@ -741,9 +741,12 @@ app.get("/cards/:id", async (c: Context<AuthEnv>) => {
 type MutateArgs = {
   patch: Record<string, unknown>;
   moveTo?: string | null;
+  /** Adds archived: true to the answered card (the archive route only). */
+  archived?: boolean;
 };
 
-async function mutateCard(c: Context<AuthEnv>, id: string, expectedVersion: unknown, args: MutateArgs) {
+/** The 400 answer for a missing or malformed version, or null when it is usable. */
+function rejectBadVersion(c: Context<AuthEnv>, expectedVersion: unknown) {
   // The 409 contract: callers MUST take a position on concurrency. Either pass
   // the version they read (CAS) or an explicit null to deliberately skip the
   // check. Omitting it entirely is an error — that's how silent clobbers happen.
@@ -754,6 +757,12 @@ async function mutateCard(c: Context<AuthEnv>, id: string, expectedVersion: unkn
   if (expectedVersion !== null && (typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion))) {
     return fail(c, 400, "VALIDATION", "version must be an integer or null");
   }
+  return null;
+}
+
+async function mutateCard(c: Context<AuthEnv>, id: string, expectedVersion: unknown, args: MutateArgs) {
+  const rejected = rejectBadVersion(c, expectedVersion);
+  if (rejected) return rejected;
   const supabase = getServiceClient();
   const { data, error } = await supabase.rpc("fb_mutate_card", {
     p_user: principalUserId(c),
@@ -769,6 +778,7 @@ async function mutateCard(c: Context<AuthEnv>, id: string, expectedVersion: unkn
   return ok(c, {
     card: {
       ...slimCard(data as never, resolveTags),
+      ...(args.archived ? { archived: true } : {}),
       version: board?.versions.get(id) ?? null,
     },
   });
@@ -881,6 +891,49 @@ app.post("/cards/:id/done", async (c: Context<AuthEnv>) => {
     });
   } catch (err) {
     console.error("Card done unexpected error:", err);
+    return fail(c, 500, "INTERNAL", "Internal server error");
+  }
+});
+
+app.post("/cards/:id/archive", async (c: Context<AuthEnv>) => {
+  const id = c.req.param("id") ?? "";
+  let body: Record<string, unknown>;
+  try {
+    body = (await c.req.json()) as Record<string, unknown>;
+  } catch {
+    body = {};
+  }
+
+  try {
+    // Checked before the card is looked at: an archived card answers without
+    // reaching mutateCard, and a bad version is still a 400 there.
+    const version = body?.version; // a body of JSON null has no version either
+    const rejected = rejectBadVersion(c, version);
+    if (rejected) return rejected;
+
+    const board = await loadBoard(principalUserId(c));
+    if (!board) return fail(c, 404, "NOT_FOUND", "No board found for this user");
+    const card = board.cards.find((cd) => cd.id === id);
+    if (!card) return fail(c, 404, "NOT_FOUND", "Card not found", "Use an id from fb list / focusboard_cards");
+
+    // Already archived: nothing to change, so the version is not compared.
+    if (card.archivedAt) {
+      const resolveTags = tagNameResolver(board.state.tags);
+      return ok(c, {
+        card: {
+          ...slimCard(card, resolveTags),
+          archived: true,
+          version: board.versions.get(id) ?? null,
+        },
+      });
+    }
+
+    return await mutateCard(c, id, version, {
+      patch: { archivedAt: new Date().toISOString() },
+      archived: true,
+    });
+  } catch (err) {
+    console.error("Card archive unexpected error:", err);
     return fail(c, 500, "INTERNAL", "Internal server error");
   }
 });
