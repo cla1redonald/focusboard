@@ -1,0 +1,381 @@
+{
+  "version": 1,
+  "run": "edit-and-archive-cards",
+  "base": "0e063e3774a624af1f51818065e4bd3477b0a332",
+  "criteria": [
+    {
+      "id": "AC1",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC2",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC3",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC4",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC5",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC6",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC7",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC8",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC9",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC10",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC11",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC12",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC13",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC14",
+      "verifier": "manual",
+      "route": null
+    }
+  ],
+  "docs": [],
+  "threads": [
+    {
+      "id": "T1",
+      "files": [
+        "api/_lib/hono-app.ts",
+        "api/_lib/auth-middleware.ts",
+        "docs/API.md"
+      ],
+      "tests": [
+        "api/_lib/card-archive.test.ts"
+      ],
+      "red": "0eea6a12da64d13aab8e4a4686456b76b256b6d9",
+      "proves": [
+        {
+          "criterion": "AC8",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC8",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC8",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC9",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC9",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC9",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC9",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC9",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC10",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC10",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC10",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC10",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC10",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC10",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC10",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC10",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC10",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC10",
+          "file": "api/_lib/card-archive.test.ts"
+        },
+        {
+          "criterion": "AC10",
+          "file": "api/_lib/card-archive.test.ts"
+        }
+      ]
+    },
+    {
+      "id": "T2",
+      "files": [
+        "cli/src/commands/cards.ts",
+        "cli/src/client.ts",
+        "cli/src/index.ts",
+        "README.md"
+      ],
+      "tests": [
+        "cli/src/edit-archive.test.ts"
+      ],
+      "red": "ece4dcb3fa7e86b04107ab7341f680b0b7a15f0c",
+      "proves": [
+        {
+          "criterion": "AC1",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC2",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC2",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC2",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC4",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC4",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC4",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC4",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC7",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC7",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC7",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC11",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC11",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC12",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC12",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC13",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC13",
+          "file": "cli/src/edit-archive.test.ts"
+        },
+        {
+          "criterion": "AC13",
+          "file": "cli/src/edit-archive.test.ts"
+        }
+      ]
+    }
+  ]
+}
