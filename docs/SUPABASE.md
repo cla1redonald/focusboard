@@ -638,13 +638,20 @@ ALTER PUBLICATION supabase_realtime ADD TABLE app_state;
 ### Undo and server state
 The web client saves a diff against what the server last sent, so restoring an old local state deletes whatever that state lacks. Undo must therefore never reach behind server data:
 - The startup cloud load (`LOAD_CLOUD_STATE`) clears the undo history. It is not an undo step.
-- Realtime changes (`APPLY_REMOTE_CARDS`, `APPLY_REMOTE_BOARD`) are folded into every state in the undo history as well as the current one, so undoing a later local step keeps them. Three rules protect the user's own undo steps while doing so:
-  - An echo of the client's own save (the same values as the board shows now, in any key order) is not folded into the history.
-  - A late echo (the same values as an earlier state in the history) is dropped.
-  - A real remote edit is folded in field by field: only the fields it changed are copied into earlier states, and a card the user deleted locally is not put back.
+- Realtime changes (`APPLY_REMOTE_CARDS`, `APPLY_REMOTE_BOARD`) are never undo steps. They are folded into every state in the undo history as well as the current one, so undoing a later local step keeps them.
+- Each change arrives with its base, the version of the card or board this client last saw on the server, and is applied as a three-way merge (`mergeRemoteChange` in `src/app/merge.ts`): only what the server changed is copied in. A local edit to another field survives in the current state and in every undo state, so it can still be saved and still be undone. Where both sides changed the same field, the server's value wins. Plain objects merge key by key; arrays and scalars are replaced whole.
+- A card that no state has held is added to all of them. A card that is missing from an undo state because the user created or deleted it locally is left missing there, so that step stays undoable.
+- Echoes of this client's own writes never reach the reducer. `sync.ts` recognises them at three points:
+  - In flight: every write is recorded until the server answers for it (the content sent for each card, the ids being deleted, the board blob), and an event that matches is dropped. If the answer is an error or never arrives, the write may still have landed, so its record stays until the next save starts. Values are compared with sorted keys, because jsonb returns keys in its own order.
+  - Confirmed: an event whose version is not above the snapshot's is dropped.
+  - Late (after a newer write of ours was confirmed): board saves and card updates carry an `updated_at` this client chose, and an event with the same `updated_at` and content is ours. A confirmed delete whose event has not arrived is remembered for a minute, and the next DELETE event for that id is taken to be it.
+- A delete has no content to compare. If another device deletes the same card while this client's delete is outstanding, the one event counts as this client's, and undoing the local delete puts the card back.
+- A save never diffs a state against server changes the state has not seen. Each change to the snapshot that is not this client's own write (a load, a realtime change, a row fetched after a lost compare-and-swap) takes the next number in a sequence. The reducer keeps the number of the last change it applied (`syncSeq`, held beside the undo history, never stored) and passes it with every save. A card or board with a higher number is left out of that save. Without this, a state queued before an agent added a card would delete that card, and one queued before an agent's edit would overwrite it. A state from before the cloud load is refused outright: nothing of it is written, including cards the server does not have.
+- Changes found through a lost compare-and-swap reach the app one at a time, as each row is fetched, so they arrive in the order of their numbers. The fetched row is accepted whatever its version: a card deleted and created again on another device comes back at a lower version than the one held here.
+- A snapshot entry only moves forward: a write's own response never replaces a newer version that arrived by realtime while the write was in flight.
 - A board imported by hand in Settings (`IMPORT_STATE`) is still an undo step.
 - If a load fails (including finding no signed-in user), the client writes nothing to the server until a later load succeeds: no card rows and no `app_state` blob.
-- The diff snapshot belongs to the account it was loaded for. Each load clears it first, a save for any other account is refused, a save stops before any card write if a load replaced the snapshot while it ran, and an older load that finishes after a newer one is discarded.
+- The diff snapshot belongs to the account it was loaded for. Each load clears it first, a save for any other account is refused, a save stops before any card write if a load replaced the snapshot while it ran, and a load installs its result only if no newer load or reset (`resetCloudSyncState`) happened while it waited.
 
 ### Captures & focus sessions
 - `capture_queue` changes push to the Capture Inbox via realtime.

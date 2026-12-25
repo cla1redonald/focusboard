@@ -5,7 +5,8 @@ import { debouncedSaveState, flushSaveState, loadState, setStorageUserId } from 
 import { DEFAULT_COLUMNS, DEFAULT_SETTINGS, DEFAULT_TAG_CATEGORIES, DEFAULT_TAGS } from "./constants";
 import { nowIso, suggestEmojiForTitle, suggestTagsForTitle } from "./utils";
 import { calculateAutoPriority } from "./urgency";
-import { cancelPendingSaveToSupabase, debouncedSaveToSupabase, flushSaveToSupabase, loadStateFromSupabase, subscribeToBoardChanges, type NonCardState } from "./sync";
+import { mergeRemoteChange } from "./merge";
+import { cancelPendingSaveToSupabase, debouncedSaveToSupabase, flushSaveToSupabase, getSyncSeq, loadStateFromSupabase, subscribeToBoardChanges, type NonCardState } from "./sync";
 import { supabase } from "./supabase";
 import { isDemoMode, hasSeededDemo, markDemoSeeded, getDemoCards } from "./demoMode";
 
@@ -54,9 +55,10 @@ type Action =
   | { type: "DELETE_TAG_CATEGORY"; id: string }
   | { type: "REORDER_TAG_CATEGORIES"; categories: TagCategory[] }
   | { type: "IMPORT_STATE"; state: AppState }
-  | { type: "LOAD_CLOUD_STATE"; state: AppState }
-  | { type: "APPLY_REMOTE_CARDS"; upserts: Card[]; removes: string[] }
-  | { type: "APPLY_REMOTE_BOARD"; board: NonCardState }
+  | { type: "LOAD_CLOUD_STATE"; state: AppState; seq?: number }
+  | { type: "APPLY_REMOTE_CARDS"; upserts: Card[]; removes: string[]; bases?: Record<string, Card>; seq?: number }
+  | { type: "APPLY_REMOTE_BOARD"; board: NonCardState; base?: NonCardState | null; seq?: number }
+  | { type: "CLOUD_LOAD_DONE"; seq: number }
   | { type: "APPLY_AUTO_PRIORITIES" }
   | { type: "ARCHIVE_CARD"; id: string }
   | { type: "UNARCHIVE_CARD"; id: string; toColumn: ColumnId }
@@ -68,6 +70,13 @@ type HistoryState = {
   past: AppState[];
   present: AppState;
   future: AppState[];
+  /**
+   * The number of the last server change these states include (sync.ts,
+   * "Sequence"). It is passed with every save, so a save never diffs a state
+   * against server changes the state has not seen. It is not part of AppState:
+   * it describes this session's view of the server and is never stored.
+   */
+  syncSeq: number;
 };
 
 function appReducer(state: AppState, action: Action): AppState {
@@ -546,33 +555,10 @@ function appReducer(state: AppState, action: Action): AppState {
       return action.state;
     }
 
-    // The board as the server has it, loaded at startup. Same result as
-    // IMPORT_STATE; historyReducer treats it differently (never undoable).
-    case "LOAD_CLOUD_STATE": {
-      return action.state;
-    }
-
-    // External per-card changes (realtime from the cards table, or
-    // accept-theirs conflict resolution after a CAS miss). Replaces matching
-    // local cards wholesale and appends cards we've never seen — board
-    // position is governed by each card's column/order fields, not array
-    // position.
-    case "APPLY_REMOTE_CARDS": {
-      const removeSet = new Set(action.removes);
-      const upsertById = new Map(action.upserts.map((c) => [c.id, c]));
-      const kept = state.cards
-        .filter((c) => !removeSet.has(c.id))
-        .map((c) => upsertById.get(c.id) ?? c);
-      const existingIds = new Set(state.cards.map((c) => c.id));
-      const added = action.upserts.filter((c) => !existingIds.has(c.id));
-      return { ...state, cards: [...added, ...kept] };
-    }
-
-    // External non-card board state (settings, columns, tags, templates,
-    // daily plan) from app_state realtime — local cards are untouched.
-    case "APPLY_REMOTE_BOARD": {
-      return { ...action.board, cards: state.cards };
-    }
+    // LOAD_CLOUD_STATE, CLOUD_LOAD_DONE, APPLY_REMOTE_CARDS and
+    // APPLY_REMOTE_BOARD carry what the server holds. They are handled in
+    // historyReducer, which applies them to every undo state, and never get
+    // here.
 
     case "APPLY_AUTO_PRIORITIES": {
       // Only apply if the setting is enabled
@@ -704,34 +690,6 @@ function appReducer(state: AppState, action: Action): AppState {
   }
 }
 
-/**
- * JSON with object keys sorted, for comparing values. The server stores cards
- * as jsonb, which does not keep key order, so a card that comes back from our
- * own save has the same values in a different order.
- */
-function stableJson(value: unknown): string {
-  return JSON.stringify(value, (_key, v: unknown) =>
-    v !== null && typeof v === "object" && !Array.isArray(v)
-      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-      : v
-  );
-}
-
-const sameValue = (a: unknown, b: unknown): boolean => stableJson(a) === stableJson(b);
-
-/** Copies onto `target` only the top-level fields in which `after` differs from `before`. */
-function applyFieldChanges<T extends object>(target: T, before: T, after: T): T {
-  const out = { ...target } as Record<string, unknown>;
-  const from = before as Record<string, unknown>;
-  const to = after as Record<string, unknown>;
-  for (const key of new Set([...Object.keys(from), ...Object.keys(to)])) {
-    if (sameValue(from[key], to[key])) continue;
-    if (key in to) out[key] = to[key];
-    else delete out[key];
-  }
-  return out as T;
-}
-
 function boardOf(state: AppState): NonCardState {
   const board: Partial<AppState> = { ...state };
   delete board.cards;
@@ -740,88 +698,88 @@ function boardOf(state: AppState): NonCardState {
 
 // Changes from the server (another device, the API, an agent) are not steps
 // the user took, so they never become undo steps. They are folded into every
-// state in the undo history instead. Saving is a diff against the server:
-// without this, undoing a later local step would restore a state from before
-// the remote change, and the save would delete the remote card or revert the
-// remote edit.
+// state in the undo history as well as the present. Saving is a diff against
+// the server: without this, undoing a later local step would restore a state
+// from before the remote change, and the save would delete the remote card or
+// revert the remote edit.
 //
-// Three rules keep the user's own undo steps intact while doing so:
-//   1. An echo of our own save (the same values as the board shows now) is not
-//      folded in, or the step that was just saved could not be undone.
-//   2. A late echo (the same values as an earlier state in the history) is
-//      dropped altogether: the board has moved on since that save.
-//   3. A real remote edit is folded in field by field. Only the fields the
-//      remote edit changed are copied into earlier states, so an unrelated
-//      local edit to the same card can still be undone.
+// sync.ts recognises the echoes of this client's own writes and drops them
+// before they get this far, so nothing in this file guesses whether a change
+// is an echo: what arrives is treated as a change from elsewhere.
+//
+// Each change comes with its base, the server's previous version, and is
+// applied as a three-way merge (mergeRemoteChange): only what the server
+// actually changed is copied in. A local edit to another field of the same
+// card survives, in the present and in every undo state, so it can still be
+// saved and still be undone.
 
 function applyRemoteCards(history: HistoryState, action: Extract<Action, { type: "APPLY_REMOTE_CARDS" }>): HistoryState {
   const { past, present, future } = history;
-  const snapshots = [...past, ...future];
-  const presentById = new Map(present.cards.map((c) => [c.id, c]));
-  const inSnapshots = (id: string) => snapshots.some((s) => s.cards.some((c) => c.id === id));
-
-  const forPresent: Card[] = [];
-  const edits: { before: Card | undefined; after: Card; isNew: boolean }[] = [];
-  for (const card of action.upserts) {
-    const current = presentById.get(card.id);
-    if (current && sameValue(current, card)) {
-      forPresent.push(card); // rule 1
-      continue;
-    }
-    const lateEcho = snapshots.some((s) => {
-      const earlier = s.cards.find((c) => c.id === card.id);
-      return earlier !== undefined && sameValue(earlier, card);
-    });
-    if (lateEcho) continue; // rule 2
-    forPresent.push(card);
-    edits.push({ before: current, after: card, isNew: !current && !inSnapshots(card.id) });
-  }
-
+  const bases = action.bases ?? {};
   const removeSet = new Set(action.removes);
-  const fold = (state: AppState): AppState => {
+  const holds = (state: AppState, id: string) => state.cards.some((c) => c.id === id);
+  // A card that no state in the undo history holds is new to this client and
+  // belongs in all of them. One that some state holds and another lacks is
+  // missing there because of a local step (the user created or deleted it),
+  // which must stay undoable, so history states that lack it are left alone.
+  const everywhere = [...past, present, ...future];
+  const newToClient = new Set(
+    action.upserts.filter((c) => !everywhere.some((s) => holds(s, c.id))).map((c) => c.id)
+  );
+
+  const fold = (state: AppState, isPresent: boolean): AppState => {
     let cards = state.cards.filter((c) => !removeSet.has(c.id));
     let changed = cards.length !== state.cards.length;
-    for (const edit of edits) {
-      const index = cards.findIndex((c) => c.id === edit.after.id);
+    const added: Card[] = [];
+    for (const remote of action.upserts) {
+      const index = cards.findIndex((c) => c.id === remote.id);
       if (index >= 0) {
-        const existing = cards[index]!;
-        cards = [...cards];
-        cards[index] = edit.before ? applyFieldChanges(existing, edit.before, edit.after) : edit.after; // rule 3
-        changed = true;
-      } else if (edit.isNew) {
-        // A card this client has never held: it belongs in every state. A card
-        // that is missing here because the user created or deleted it locally
-        // stays missing, so that step can still be undone.
-        cards = [edit.after, ...cards];
-        changed = true;
+        const local = cards[index]!;
+        const base = bases[remote.id];
+        const merged = base ? mergeRemoteChange(local, base, remote) : remote;
+        if (merged !== local) {
+          if (!changed) cards = [...cards];
+          cards[index] = merged;
+          changed = true;
+        }
+      } else if (isPresent || newToClient.has(remote.id)) {
+        // The present always takes the server's card: if the user deleted it
+        // locally and the server then changed it, the server's version wins.
+        added.push(remote);
       }
     }
+    if (added.length > 0) return { ...state, cards: [...added, ...cards] };
     return changed ? { ...state, cards } : state;
   };
 
-  const touchesPresent = forPresent.length > 0 || action.removes.some((id) => presentById.has(id));
-  const newPresent = touchesPresent
-    ? appReducer(present, { type: "APPLY_REMOTE_CARDS", upserts: forPresent, removes: action.removes })
-    : present;
-  const newPast = past.map(fold);
-  const newFuture = future.map(fold);
-  const historyChanged = newPast.some((s, i) => s !== past[i]) || newFuture.some((s, i) => s !== future[i]);
-  if (!touchesPresent && !historyChanged) return history;
-  return { past: newPast, present: newPresent, future: newFuture };
+  const newPast = past.map((s) => fold(s, false));
+  const newPresent = fold(present, true);
+  const newFuture = future.map((s) => fold(s, false));
+  const unchanged =
+    newPresent === present && newPast.every((s, i) => s === past[i]) && newFuture.every((s, i) => s === future[i]);
+  return unchanged ? history : { ...history, past: newPast, present: newPresent, future: newFuture };
 }
 
 function applyRemoteBoard(history: HistoryState, action: Extract<Action, { type: "APPLY_REMOTE_BOARD" }>): HistoryState {
   const { past, present, future } = history;
-  const current = boardOf(present);
-  if (sameValue(current, action.board)) {
-    return { past, present: appReducer(present, action), future }; // rule 1
-  }
-  if ([...past, ...future].some((s) => sameValue(boardOf(s), action.board))) return history; // rule 2
-  const fold = (state: AppState): AppState => ({
-    ...applyFieldChanges(boardOf(state), current, action.board), // rule 3
-    cards: state.cards,
-  });
-  return { past: past.map(fold), present: appReducer(present, action), future: future.map(fold) };
+  const { board, base } = action;
+  // Without a base there is nothing to merge against: the server's board
+  // replaces the local one in every state.
+  const fold = (state: AppState): AppState => {
+    const local = boardOf(state);
+    const merged = base ? mergeRemoteChange(local, base, board) : board;
+    return merged === local ? state : { ...merged, cards: state.cards };
+  };
+  const newPresent = fold(present);
+  const newPast = past.map(fold);
+  const newFuture = future.map(fold);
+  const unchanged =
+    newPresent === present && newPast.every((s, i) => s === past[i]) && newFuture.every((s, i) => s === future[i]);
+  return unchanged ? history : { ...history, past: newPast, present: newPresent, future: newFuture };
+}
+
+function seenSeq(history: HistoryState, seq: number | undefined): number {
+  return Math.max(history.syncSeq, seq ?? 0);
 }
 
 function historyReducer(historyState: HistoryState, action: Action): HistoryState {
@@ -832,6 +790,7 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
     const previous = past[past.length - 1];
     const newPast = past.slice(0, past.length - 1);
     return {
+      ...historyState,
       past: newPast,
       present: previous,
       future: [present, ...future],
@@ -843,6 +802,7 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
     const next = future[0];
     const newFuture = future.slice(1);
     return {
+      ...historyState,
       past: [...past, present],
       present: next,
       future: newFuture,
@@ -854,11 +814,22 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
   // from before the cloud load would send a delete for every card that state
   // lacks.
   if (action.type === "LOAD_CLOUD_STATE") {
-    return { past: [], present: action.state, future: [] };
+    return { past: [], present: action.state, future: [], syncSeq: seenSeq(historyState, action.seq) };
+  }
+  // The cloud load finished without a board to show (a new account). The
+  // states are unchanged; they are now up to date with what the load saw.
+  if (action.type === "CLOUD_LOAD_DONE") {
+    return { ...historyState, syncSeq: seenSeq(historyState, action.seq) };
   }
 
-  if (action.type === "APPLY_REMOTE_CARDS") return applyRemoteCards(historyState, action);
-  if (action.type === "APPLY_REMOTE_BOARD") return applyRemoteBoard(historyState, action);
+  // Undo and redo keep syncSeq: every state in the history has had every
+  // remote change folded into it, so all of them are equally up to date.
+  if (action.type === "APPLY_REMOTE_CARDS") {
+    return { ...applyRemoteCards(historyState, action), syncSeq: seenSeq(historyState, action.seq) };
+  }
+  if (action.type === "APPLY_REMOTE_BOARD") {
+    return { ...applyRemoteBoard(historyState, action), syncSeq: seenSeq(historyState, action.seq) };
+  }
 
   // For all other actions, apply to present and add to history
   const newPresent = appReducer(present, action);
@@ -867,6 +838,7 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
   if (newPresent === present) return historyState;
 
   return {
+    ...historyState,
     past: [...past, present].slice(-MAX_HISTORY),
     present: newPresent,
     future: [], // Clear future on new action
@@ -878,6 +850,7 @@ function initHistory(initialState: AppState): HistoryState {
     past: [],
     present: initialState,
     future: [],
+    syncSeq: 0,
   };
 }
 
@@ -917,7 +890,7 @@ export function useAppState(userId?: string | null) {
     }
   );
 
-  const { present: state, past, future } = historyState;
+  const { present: state, past, future, syncSeq } = historyState;
 
   // Track if we've loaded from cloud to avoid overwriting
   const hasLoadedFromCloud = React.useRef(false);
@@ -938,9 +911,14 @@ export function useAppState(userId?: string | null) {
       const cloudState = await loadStateFromSupabase();
       // Check isMounted to prevent update after unmount (memory leak fix)
       if (!isMounted) return;
+      // Read straight after the load, before any realtime event can be
+      // handled: the number of the server change the loaded state reflects.
+      const seq = getSyncSeq();
       if (cloudState && !hasLoadedFromCloud.current) {
         hasLoadedFromCloud.current = true;
-        dispatch({ type: "LOAD_CLOUD_STATE", state: cloudState });
+        dispatch({ type: "LOAD_CLOUD_STATE", state: cloudState, seq });
+      } else {
+        dispatch({ type: "CLOUD_LOAD_DONE", seq });
       }
       // Mark the load attempted regardless of outcome. From this point on
       // the save effect is free to queue cloud writes. Anything that was
@@ -958,17 +936,18 @@ export function useAppState(userId?: string | null) {
 
   // Subscribe to real-time changes from Supabase. Cards arrive as per-card
   // upserts/removes from the cards table; non-card board state arrives from
-  // app_state. Echo filtering happens in sync.ts (by card version / blob JSON
-  // comparison), so anything delivered here is a genuine external change.
+  // app_state. Echo filtering happens in sync.ts, so anything delivered here
+  // is a genuine external change, with the server's previous version as its
+  // base for a field-by-field merge.
   React.useEffect(() => {
     if (!supabase || !userId) return;
 
     const unsubscribe = subscribeToBoardChanges(userId, {
-      onCards: ({ upserts, removes }) => {
-        dispatch({ type: "APPLY_REMOTE_CARDS", upserts, removes });
+      onCards: ({ upserts, removes, bases, seq }) => {
+        dispatch({ type: "APPLY_REMOTE_CARDS", upserts, removes, bases, seq });
       },
-      onBoard: (board) => {
-        dispatch({ type: "APPLY_REMOTE_BOARD", board });
+      onBoard: (board, base, seq) => {
+        dispatch({ type: "APPLY_REMOTE_BOARD", board, base, seq });
       },
     });
 
@@ -990,14 +969,19 @@ export function useAppState(userId?: string | null) {
     }
 
     // Save to Supabase (debounced). External updates (LOAD_CLOUD_STATE from the
-    // cloud load, APPLY_REMOTE_*) queue a save too — that's deliberate: the
-    // save is a DIFF against the last-seen server state, so an externally
-    // sourced state diffs to nothing, while re-queueing replaces any stale
-    // pending state that a remote change just superseded.
+    // cloud load, APPLY_REMOTE_*) queue a save too. That is deliberate: it
+    // replaces any older pending state that the remote change superseded, and
+    // it saves whatever local edits were merged with the remote change. The
+    // save is a diff against the last-seen server state, and syncSeq tells it
+    // which server changes this state includes, so anything newer than the
+    // state is left for the next save.
     if (supabase) {
-      debouncedSaveToSupabase(state);
+      debouncedSaveToSupabase(state, syncSeq);
     }
-  }, [state]);
+    // syncSeq is watched as well as state: a server change that leaves this
+    // state as it is can still have made a queued save skip a card, and the
+    // save has to be queued again with the new number to pick it up.
+  }, [state, syncSeq]);
 
   // Flush pending saves on tab close or backgrounding
   React.useEffect(() => {

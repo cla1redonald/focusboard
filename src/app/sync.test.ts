@@ -5,8 +5,10 @@ import type { AppState, Card, MetricsState } from "./types";
  * Tests for the Phase 4b sync engine: cards live in the `cards` table (per-row
  * optimistic-lock versions), non-card state stays in the app_state blob with
  * the cards key STRIPPED. Saves are diffs against the last-seen server state;
- * CAS misses resolve accept-theirs; realtime echoes are filtered by version
- * (cards) / JSON comparison (blob).
+ * CAS misses resolve accept-theirs. Echoes of this client's own writes are
+ * dropped in sync.ts (in flight, confirmed, or late), every other change is
+ * delivered with its base and its place in the sequence of server changes,
+ * and a save leaves out anything newer than the state it was given.
  */
 
 function makeCard(id: string, over: Partial<Card> = {}): Card {
@@ -69,6 +71,16 @@ function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbRow[]; b
   const rows = new Map<string, DbRow>((opts.rows ?? []).map((r) => [r.id, { ...r }]));
   let blob = opts.blob ?? null;
 
+  // Called inside a write, after the server has applied it and before the
+  // write's own response resolves: where a realtime event can overtake it.
+  const hooks: {
+    cardWrite?: (kind: "insert" | "update" | "delete", id: string) => void;
+    blobWrite?: () => void;
+    /** Return true to apply the write on the server but answer with an error (a lost response). */
+    loseResponse?: (kind: "insert" | "update" | "delete" | "board") => boolean;
+  } = {};
+  const lost = { data: null, error: { code: "NETWORK", message: "response lost" } };
+
   const calls = {
     blobUpserts: [] as Record<string, unknown>[],
     cardInserts: [] as Record<string, unknown>[][],
@@ -92,6 +104,8 @@ function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbRow[]; b
           if (row && row.version === filters.version) {
             row.card_json = updatePayload.card_json as Card;
             row.version = updatePayload.version as number;
+            hooks.cardWrite?.("update", row.id);
+            if (hooks.loseResponse?.("update")) return Promise.resolve(lost);
             return Promise.resolve({ data: [{ id: row.id }], error: null });
           }
           return Promise.resolve({ data: [], error: null });
@@ -101,6 +115,8 @@ function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbRow[]; b
           calls.cardDeletes.push({ filters: { ...filters } });
           if (row && row.version === filters.version) {
             rows.delete(row.id);
+            hooks.cardWrite?.("delete", row.id);
+            if (hooks.loseResponse?.("delete")) return Promise.resolve(lost);
             return Promise.resolve({ data: [{ id: row.id }], error: null });
           }
           return Promise.resolve({ data: [], error: null });
@@ -125,7 +141,9 @@ function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbRow[]; b
         for (const r of arr) {
           if (rows.has(r.id as string)) continue;
           rows.set(r.id as string, { id: r.id as string, card_json: r.card_json as Card, version: 1 });
+          hooks.cardWrite?.("insert", r.id as string);
         }
+        if (hooks.loseResponse?.("insert")) return { error: lost.error };
         return { error: null };
       },
       update(payload: Record<string, unknown>) {
@@ -172,6 +190,8 @@ function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbRow[]; b
           upsert: async (row: Record<string, unknown>) => {
             calls.blobUpserts.push(row);
             blob = row.state as Record<string, unknown>;
+            hooks.blobWrite?.();
+            if (hooks.loseResponse?.("board")) return { error: lost.error };
             return { error: null };
           },
         };
@@ -187,6 +207,8 @@ function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbRow[]; b
     supabase,
     calls,
     rows,
+    hooks,
+    currentBlob: () => blob,
     mockChannel,
     fire: (event: string, table: string, payload: unknown) => channelHandlers[`${event}:${table}`]?.(payload),
   };
@@ -384,6 +406,41 @@ describe("the snapshot belongs to one account", () => {
     expect(db.calls.blobUpserts[0]).toMatchObject({ user_id: "user-b" });
   });
 
+  it("a reset during a load (a sign-out, say) stops that load installing its snapshot", async () => {
+    const db = makeDb({ blob: nonCardsOf(baseState), rows: [{ id: "a-card", card_json: makeCard("a-card"), version: 1 }] });
+    const sync = await importSyncWith(db);
+
+    let release: (v: unknown) => void = () => {};
+    db.supabase.auth.getUser.mockReturnValueOnce(new Promise((res) => { release = res; }));
+    const load = sync.loadStateFromSupabase();
+    sync.resetCloudSyncState();
+    release({ data: { user: { id: "user-123" } } });
+
+    expect(await load).toBeNull();
+    expect(await sync.saveStateToSupabase({ ...baseState, cards: [] })).toBe(false);
+    expect(db.calls.blobUpserts).toHaveLength(0);
+    expect(db.calls.cardDeletes).toHaveLength(0);
+  });
+
+  it("a load that lands after the board write commits, but before its response, also stops the save", async () => {
+    const db = makeDb({ blob: nonCardsOf(baseState), rows: [{ id: "a-card", card_json: makeCard("a-card"), version: 1 }] });
+    const sync = await importSyncWith(db);
+    const loaded = await sync.loadStateFromSupabase();
+
+    let reloaded: Promise<unknown> = Promise.resolve();
+    db.hooks.blobWrite = () => { reloaded = sync.loadStateFromSupabase(); };
+
+    const edited = {
+      ...loaded!,
+      cards: [],
+      settings: { ...loaded!.settings, celebrations: !loaded!.settings.celebrations },
+    };
+    expect(await sync.saveStateToSupabase(edited)).toBe(false);
+    await reloaded;
+    expect(db.calls.cardDeletes).toHaveLength(0);
+    expect(db.rows.has("a-card")).toBe(true);
+  });
+
   it("a save for another account is refused when no load ran for it", async () => {
     const db = makeDb({ blob: nonCardsOf(baseState), rows: [{ id: "a-card", card_json: makeCard("a-card"), version: 1 }] });
     const sync = await importSyncWith(db);
@@ -394,6 +451,214 @@ describe("the snapshot belongs to one account", () => {
     expect(await sync.saveStateToSupabase({ ...baseState, cards: [] })).toBe(false);
     expect(db.calls.blobUpserts).toHaveLength(0);
     expect(db.calls.cardDeletes).toHaveLength(0);
+  });
+});
+
+describe("a save never diffs a state against server changes it has not seen", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  async function loadedWith(rows: DbRow[]) {
+    const db = makeDb({ blob: nonCardsOf(baseState), rows });
+    const sync = await importSyncWith(db);
+    const onCards = vi.fn();
+    const onBoard = vi.fn();
+    sync.subscribeToBoardChanges("user-123", { onCards, onBoard });
+    const loaded = (await sync.loadStateFromSupabase())!;
+    return { db, sync, onCards, onBoard, loaded, seq: sync.getSyncSeq() };
+  }
+  const noCardWrites = (db: ReturnType<typeof makeDb>) => {
+    expect(db.calls.cardInserts).toHaveLength(0);
+    expect(db.calls.cardUpdates).toHaveLength(0);
+    expect(db.calls.cardDeletes).toHaveLength(0);
+  };
+
+  it("does not delete a card an agent added after the state was produced", async () => {
+    const card = makeCard("card-1");
+    const { db, sync, loaded, seq } = await loadedWith([{ id: "card-1", card_json: card, version: 1 }]);
+
+    // The app queued this state, then the agent's card arrived.
+    const agentCard = makeCard("agent-1", { title: "Added by an agent" });
+    db.rows.set("agent-1", { id: "agent-1", card_json: agentCard, version: 1 });
+    db.fire("INSERT", "cards", { new: { id: "agent-1", card_json: agentCard, version: 1 } });
+
+    expect(await sync.saveStateToSupabase(loaded, seq)).toBe(true);
+    noCardWrites(db);
+    expect(db.rows.has("agent-1")).toBe(true);
+
+    // The state that includes the agent's card then saves as usual.
+    await sync.saveStateToSupabase({ ...loaded, cards: [agentCard, ...loaded.cards] }, sync.getSyncSeq());
+    noCardWrites(db);
+  });
+
+  it("does not overwrite an agent's edit with the older content at the agent's new version", async () => {
+    const card = makeCard("card-1");
+    const { db, sync, loaded, seq } = await loadedWith([{ id: "card-1", card_json: card, version: 2 }]);
+    const mine = { ...loaded, cards: [{ ...card, title: "Edited here" }] };
+
+    const theirs = { ...card, notes: "Agent note" };
+    db.rows.set("card-1", { id: "card-1", card_json: theirs, version: 3 });
+    db.fire("UPDATE", "cards", { new: { id: "card-1", card_json: theirs, version: 3 } });
+
+    expect(await sync.saveStateToSupabase(mine, seq)).toBe(true);
+    noCardWrites(db);
+    expect(db.rows.get("card-1")).toMatchObject({ card_json: theirs, version: 3 });
+
+    // Once the app has merged the agent's note with the local title, it saves both.
+    const merged = { ...loaded, cards: [{ ...theirs, title: "Edited here" }] };
+    await sync.saveStateToSupabase(merged, sync.getSyncSeq());
+    expect(db.rows.get("card-1")).toMatchObject({ card_json: merged.cards[0], version: 4 });
+  });
+
+  it("does not put back a card that was deleted elsewhere after the state was produced", async () => {
+    const card = makeCard("card-1");
+    const { db, sync, loaded, seq } = await loadedWith([{ id: "card-1", card_json: card, version: 2 }]);
+
+    db.rows.delete("card-1");
+    db.fire("DELETE", "cards", { old: { user_id: "user-123", id: "card-1" } });
+
+    expect(await sync.saveStateToSupabase(loaded, seq)).toBe(true);
+    noCardWrites(db);
+    expect(db.rows.has("card-1")).toBe(false);
+
+    // A later state that still has the card is the user's own choice (an
+    // undo of their delete, say), and is saved.
+    await sync.saveStateToSupabase(loaded, sync.getSyncSeq());
+    expect(db.rows.has("card-1")).toBe(true);
+  });
+
+  it("does not save an older board over another device's board change", async () => {
+    const { db, sync, loaded, seq } = await loadedWith([]);
+    const mine = { ...loaded, settings: { ...loaded.settings, celebrations: !loaded.settings.celebrations } };
+
+    const theirs = { ...nonCardsOf(baseState), settings: { ...baseState.settings, reducedMotionOverride: !baseState.settings.reducedMotionOverride } };
+    db.fire("UPDATE", "app_state", { new: { state: theirs } });
+
+    expect(await sync.saveStateToSupabase(mine, seq)).toBe(true);
+    expect(db.calls.blobUpserts).toHaveLength(0);
+
+    await sync.saveStateToSupabase({ ...mine, settings: { ...mine.settings, reducedMotionOverride: !baseState.settings.reducedMotionOverride } }, sync.getSyncSeq());
+    expect(db.calls.blobUpserts).toHaveLength(1);
+  });
+
+  it("skips only the cards that changed elsewhere and saves the rest of the state", async () => {
+    const a = makeCard("card-a");
+    const b = makeCard("card-b");
+    const { db, sync, loaded, seq } = await loadedWith([
+      { id: "card-a", card_json: a, version: 1 },
+      { id: "card-b", card_json: b, version: 1 },
+    ]);
+    const theirs = { ...a, notes: "Agent note" };
+    db.rows.set("card-a", { id: "card-a", card_json: theirs, version: 2 });
+    db.fire("UPDATE", "cards", { new: { id: "card-a", card_json: theirs, version: 2 } });
+
+    const mine = { ...loaded, cards: [{ ...a, title: "Mine" }, { ...b, title: "Also mine" }] };
+    await sync.saveStateToSupabase(mine, seq);
+
+    expect(db.calls.cardUpdates.map((u) => u.filters.id)).toEqual(["card-b"]);
+    expect(db.rows.get("card-a")!.card_json).toEqual(theirs);
+  });
+
+  it("a state from before the load writes nothing at all, not even a card the server lacks", async () => {
+    const card = makeCard("card-1");
+    const { db, sync } = await loadedWith([{ id: "card-1", card_json: card, version: 2 }]);
+    const stale = {
+      ...baseState,
+      cards: [makeCard("local-only")],
+      settings: { ...baseState.settings, celebrations: !baseState.settings.celebrations },
+    };
+
+    expect(await sync.saveStateToSupabase(stale, 0)).toBe(false);
+
+    noCardWrites(db);
+    expect(db.calls.blobUpserts).toHaveLength(0);
+    expect(db.rows.has("card-1")).toBe(true);
+    expect(db.rows.has("local-only")).toBe(false);
+  });
+
+  it("a state from before the load of a new account writes nothing either", async () => {
+    const db = makeDb({ blob: null, rows: [] });
+    const sync = await importSyncWith(db);
+    expect(await sync.loadStateFromSupabase()).toBeNull();
+
+    expect(await sync.saveStateToSupabase({ ...baseState, cards: [makeCard("local-only")] }, 0)).toBe(false);
+    noCardWrites(db);
+    expect(db.calls.blobUpserts).toHaveLength(0);
+
+    // The same state, once the app has marked it up to date with the load, saves.
+    expect(await sync.saveStateToSupabase({ ...baseState, cards: [makeCard("local-only")] }, sync.getSyncSeq())).toBe(true);
+    expect(db.rows.has("local-only")).toBe(true);
+    expect(db.calls.blobUpserts).toHaveLength(1);
+  });
+
+  it("accepts a card that was deleted and created again elsewhere, at a lower version than the one held here", async () => {
+    const card = makeCard("card-1");
+    const { db, sync, onCards, loaded } = await loadedWith([{ id: "card-1", card_json: card, version: 5 }]);
+
+    // This tab missed the events: the server now has the card at version 1.
+    const theirs = { ...card, notes: "Created again elsewhere" };
+    db.rows.set("card-1", { id: "card-1", card_json: theirs, version: 1 });
+
+    const mine = { ...card, title: "Edited here" };
+    await sync.saveStateToSupabase({ ...loaded, cards: [mine] }, sync.getSyncSeq());
+
+    // The lost compare-and-swap is resolved to theirs, with the old version as base.
+    expect(onCards).toHaveBeenCalledTimes(1);
+    expect(onCards).toHaveBeenCalledWith({ upserts: [theirs], removes: [], bases: { "card-1": card }, seq: expect.any(Number) });
+
+    // The merged card then saves against version 1. Had the lower version
+    // been refused, every save from here on would miss and the edit be lost.
+    const merged = { ...theirs, title: "Edited here" };
+    expect(await sync.saveStateToSupabase({ ...loaded, cards: [merged] }, sync.getSyncSeq())).toBe(true);
+    expect(db.rows.get("card-1")).toMatchObject({ card_json: merged, version: 2 });
+  });
+
+  it("each lost compare-and-swap reaches the app as soon as it is resolved, in sequence order", async () => {
+    const a = makeCard("card-a");
+    const b = makeCard("card-b");
+    const { db, sync, onCards, loaded } = await loadedWith([
+      { id: "card-a", card_json: a, version: 1 },
+      { id: "card-b", card_json: b, version: 1 },
+    ]);
+    db.rows.set("card-a", { id: "card-a", card_json: { ...a, notes: "theirs" }, version: 2 });
+    db.rows.set("card-b", { id: "card-b", card_json: { ...b, notes: "theirs" }, version: 2 });
+
+    await sync.saveStateToSupabase(
+      { ...loaded, cards: [{ ...a, title: "Mine" }, { ...b, title: "Mine" }] },
+      sync.getSyncSeq()
+    );
+
+    const seqs = onCards.mock.calls.map((c) => (c[0] as { seq: number }).seq);
+    expect(seqs).toHaveLength(2);
+    expect(seqs[1]).toBeGreaterThan(seqs[0]!);
+    expect(sync.getSyncSeq()).toBe(seqs[1]);
+  });
+
+  it("the sequence number travels with a debounced save and with a flush", async () => {
+    vi.useFakeTimers();
+    try {
+      const card = makeCard("card-1");
+      const { db, sync, loaded, seq } = await loadedWith([{ id: "card-1", card_json: card, version: 1 }]);
+      const agentCard = makeCard("agent-1");
+
+      sync.debouncedSaveToSupabase(loaded, seq);
+      db.rows.set("agent-1", { id: "agent-1", card_json: agentCard, version: 1 });
+      db.fire("INSERT", "cards", { new: { id: "agent-1", card_json: agentCard, version: 1 } });
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(db.calls.cardDeletes).toHaveLength(0);
+
+      const second = makeCard("agent-2");
+      sync.debouncedSaveToSupabase({ ...loaded, cards: [agentCard, card] }, sync.getSyncSeq());
+      db.rows.set("agent-2", { id: "agent-2", card_json: second, version: 1 });
+      db.fire("INSERT", "cards", { new: { id: "agent-2", card_json: second, version: 1 } });
+      sync.flushSaveToSupabase();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(db.calls.cardDeletes).toHaveLength(0);
+      expect(db.rows.has("agent-2")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -501,7 +766,7 @@ describe("saveStateToSupabase (diff + CAS)", () => {
     // Our CAS (expected 2) missed; theirs survives untouched on the server.
     expect(db.rows.get("card-1")!.card_json.title).toBe("External edit");
     expect(db.rows.get("card-1")!.version).toBe(3);
-    expect(onCards).toHaveBeenCalledWith({ upserts: [theirs], removes: [] });
+    expect(onCards).toHaveBeenCalledWith({ upserts: [theirs], removes: [], bases: { "card-1": card }, seq: expect.any(Number) });
   });
 
   it("CAS miss on a deleted card → reports the removal", async () => {
@@ -518,7 +783,7 @@ describe("saveStateToSupabase (diff + CAS)", () => {
     const edited = { ...loaded!, cards: [{ ...loaded!.cards[0]!, title: "Local edit" }] };
     await sync.saveStateToSupabase(edited);
 
-    expect(onCards).toHaveBeenCalledWith({ upserts: [], removes: ["card-1"] });
+    expect(onCards).toHaveBeenCalledWith({ upserts: [], removes: ["card-1"], seq: expect.any(Number) });
   });
 
   it("realtime echo landing before the insert bookkeeping keeps the server-confirmed entry", async () => {
@@ -567,7 +832,7 @@ describe("saveStateToSupabase (diff + CAS)", () => {
 
     // Version-guarded delete missed → the row survives and comes back to us.
     expect(db.rows.has("card-1")).toBe(true);
-    expect(onCards).toHaveBeenCalledWith({ upserts: [theirs], removes: [] });
+    expect(onCards).toHaveBeenCalledWith({ upserts: [theirs], removes: [], bases: { "card-1": card }, seq: expect.any(Number) });
   });
 });
 
@@ -622,7 +887,8 @@ describe("subscribeToBoardChanges (realtime)", () => {
 
     const theirs = { ...card, title: "From the CLI" };
     fireCard({ id: "card-1", card_json: theirs, version: 3 });
-    expect(onCards).toHaveBeenCalledWith({ upserts: [theirs], removes: [] });
+    // With the version this client last saw, so the app can merge field by field.
+    expect(onCards).toHaveBeenCalledWith({ upserts: [theirs], removes: [], bases: { "card-1": card }, seq: expect.any(Number) });
   });
 
   it("drops echoes of our own card writes (version not newer than snapshot)", async () => {
@@ -638,7 +904,7 @@ describe("subscribeToBoardChanges (realtime)", () => {
     const { db, onCards } = await subscribed([]);
     const fresh = makeCard("ext-1", { title: "Added by fb add" });
     db.fire("INSERT", "cards", { new: { id: "ext-1", card_json: fresh, version: 1 } });
-    expect(onCards).toHaveBeenCalledWith({ upserts: [fresh], removes: [] });
+    expect(onCards).toHaveBeenCalledWith({ upserts: [fresh], removes: [], seq: expect.any(Number) });
   });
 
   it("delivers external DELETEs for known cards, drops echoes of our own", async () => {
@@ -649,7 +915,7 @@ describe("subscribeToBoardChanges (realtime)", () => {
     expect(onCards).not.toHaveBeenCalled();
 
     db.fire("DELETE", "cards", { old: { user_id: "user-123", id: "card-1" } });
-    expect(onCards).toHaveBeenCalledWith({ upserts: [], removes: ["card-1"] });
+    expect(onCards).toHaveBeenCalledWith({ upserts: [], removes: ["card-1"], seq: expect.any(Number) });
   });
 
   it("ignores DELETE events for other users", async () => {
@@ -677,6 +943,280 @@ describe("subscribeToBoardChanges (realtime)", () => {
     const delivered = onBoard.mock.calls[0]![0] as Record<string, unknown>;
     expect(delivered).not.toHaveProperty("cards");
     expect((delivered.settings as Record<string, unknown>).celebrations).toBe(false);
+  });
+
+  // ── Own writes: an echo can overtake the write's own response ──────────────
+  // jsonb returns keys in its own order, so the echoed row is never compared
+  // by key order.
+  const reordered = <T extends object>(value: T): T =>
+    Object.fromEntries(Object.entries(value).reverse()) as T;
+
+  it("drops the echo of our own card update when it arrives before the update's response", async () => {
+    const card = makeCard("card-1");
+    const { db, sync, onCards } = await subscribed([{ id: "card-1", card_json: card, version: 2 }]);
+    const edited = { ...card, title: "Edited here" };
+
+    db.hooks.cardWrite = (_kind, id) => {
+      const row = db.rows.get(id)!;
+      db.fire("UPDATE", "cards", { new: { id, card_json: reordered(row.card_json), version: row.version } });
+    };
+    expect(await sync.saveStateToSupabase({ ...baseState, cards: [edited] })).toBe(true);
+
+    expect(db.calls.cardUpdates).toHaveLength(1);
+    expect(onCards).not.toHaveBeenCalled();
+
+    // The snapshot is at the echoed version: saving again writes nothing.
+    db.hooks.cardWrite = undefined;
+    await sync.saveStateToSupabase({ ...baseState, cards: [edited] });
+    expect(db.calls.cardUpdates).toHaveLength(1);
+  });
+
+  it("drops the echo of our own card insert when it arrives before the insert's response", async () => {
+    const { db, sync, onCards } = await subscribed([]);
+    const fresh = makeCard("card-new");
+
+    db.hooks.cardWrite = (_kind, id) => {
+      const row = db.rows.get(id)!;
+      db.fire("INSERT", "cards", { new: { id, card_json: reordered(row.card_json), version: row.version } });
+    };
+    expect(await sync.saveStateToSupabase({ ...baseState, cards: [fresh] })).toBe(true);
+
+    expect(onCards).not.toHaveBeenCalled();
+  });
+
+  it("drops the echo of our own card delete when it arrives before the delete's response", async () => {
+    const card = makeCard("card-1");
+    const { db, sync, onCards } = await subscribed([{ id: "card-1", card_json: card, version: 2 }]);
+
+    db.hooks.cardWrite = (_kind, id) => db.fire("DELETE", "cards", { old: { user_id: "user-123", id } });
+    expect(await sync.saveStateToSupabase({ ...baseState, cards: [] })).toBe(true);
+
+    expect(db.calls.cardDeletes).toHaveLength(1);
+    // Had this been handed to the app, it would strip the card from the undo
+    // history and the user could not undo their own delete.
+    expect(onCards).not.toHaveBeenCalled();
+  });
+
+  it("another writer's change that beats our in-flight update is delivered once, with its base", async () => {
+    const card = makeCard("card-1");
+    const { db, sync, onCards } = await subscribed([{ id: "card-1", card_json: card, version: 2 }]);
+    const theirs = { ...card, notes: "From the CLI" };
+
+    // Their write wins the race: the row is at version 3 before our
+    // compare-and-swap on version 2 reaches the server.
+    db.rows.set("card-1", { id: "card-1", card_json: theirs, version: 3 });
+    await sync.saveStateToSupabase({ ...baseState, cards: [{ ...card, title: "Edited here" }] });
+
+    expect(onCards).toHaveBeenCalledTimes(1);
+    expect(onCards).toHaveBeenCalledWith({ upserts: [theirs], removes: [], bases: { "card-1": card }, seq: expect.any(Number) });
+    // Nothing of ours overwrote theirs.
+    expect(db.rows.get("card-1")!.card_json).toEqual(theirs);
+
+    // Their realtime event arrives late: already known, not delivered again.
+    db.fire("UPDATE", "cards", { new: { id: "card-1", card_json: reordered(theirs), version: 3 } });
+    expect(onCards).toHaveBeenCalledTimes(1);
+  });
+
+  it("a card another device changes is delivered even when its content equals what we hold but not what we sent", async () => {
+    const card = makeCard("card-1");
+    const { db, onCards } = await subscribed([{ id: "card-1", card_json: card, version: 2 }]);
+
+    // No write of ours is in flight, so a newer version is never an echo.
+    const theirs = { ...card, title: "Changed elsewhere" };
+    db.fire("UPDATE", "cards", { new: { id: "card-1", card_json: theirs, version: 3 } });
+    db.fire("UPDATE", "cards", { new: { id: "card-1", card_json: card, version: 4 } }); // and changed back
+
+    expect(onCards).toHaveBeenCalledTimes(2);
+    expect(onCards.mock.calls[1]![0]).toEqual({ upserts: [card], removes: [], bases: { "card-1": theirs }, seq: expect.any(Number) });
+  });
+
+  it("drops the echo of our own board save, before or after its response, whatever the key order", async () => {
+    const { db, sync, onBoard } = await subscribed();
+    const changed = { ...baseState, settings: { ...baseState.settings, celebrations: !baseState.settings.celebrations } };
+    const echo = () =>
+      db.fire("UPDATE", "app_state", { new: { state: reordered(db.currentBlob() as Record<string, unknown>) } });
+
+    db.hooks.blobWrite = echo; // overtakes the response
+    expect(await sync.saveStateToSupabase(changed)).toBe(true);
+    echo(); // and again once the save is confirmed
+
+    expect(db.calls.blobUpserts).toHaveLength(1);
+    expect(onBoard).not.toHaveBeenCalled();
+  });
+
+  it("delivers another device's board change with the version this client last saw", async () => {
+    const { db, onBoard } = await subscribed();
+    const external = { ...nonCardsOf(baseState), settings: { ...baseState.settings, celebrations: !baseState.settings.celebrations } };
+
+    db.fire("UPDATE", "app_state", { new: { state: external } });
+
+    expect(onBoard).toHaveBeenCalledTimes(1);
+    expect(onBoard.mock.calls[0]![0]).toEqual(external);
+    expect(onBoard.mock.calls[0]![1]).toEqual(nonCardsOf(baseState));
+  });
+
+  // ── An echo that arrives long after its write was confirmed ───────────────
+
+  it("drops the late echo of an older board save once a newer one is confirmed", async () => {
+    const { db, sync, onBoard } = await subscribed();
+    const first = { ...baseState, settings: { ...baseState.settings, celebrations: !baseState.settings.celebrations } };
+    const second = { ...first, settings: { ...first.settings, reducedMotionOverride: !first.settings.reducedMotionOverride } };
+
+    await sync.saveStateToSupabase(first);
+    await sync.saveStateToSupabase(second);
+    const [firstWrite, secondWrite] = db.calls.blobUpserts;
+
+    // The first save's event turns up only now, then the second's.
+    db.fire("UPDATE", "app_state", { new: { state: reordered(firstWrite!.state as object), updated_at: firstWrite!.updated_at } });
+    db.fire("UPDATE", "app_state", { new: { state: secondWrite!.state, updated_at: secondWrite!.updated_at } });
+
+    // Had the first been delivered, the app would revert the second setting.
+    expect(onBoard).not.toHaveBeenCalled();
+  });
+
+  it("still delivers another device's board change that carries the same values as an older save of ours", async () => {
+    const { db, sync, onBoard } = await subscribed();
+    const first = { ...baseState, settings: { ...baseState.settings, celebrations: !baseState.settings.celebrations } };
+    const second = { ...first, settings: { ...first.settings, reducedMotionOverride: !first.settings.reducedMotionOverride } };
+    await sync.saveStateToSupabase(first);
+    await sync.saveStateToSupabase(second);
+
+    // Another device puts the first values back, at its own time.
+    db.fire("UPDATE", "app_state", { new: { state: nonCardsOf(first), updated_at: "2030-01-01T00:00:00.000Z" } });
+
+    expect(onBoard).toHaveBeenCalledTimes(1);
+    expect(onBoard.mock.calls[0]![0]).toEqual(nonCardsOf(first));
+    expect(onBoard.mock.calls[0]![1]).toEqual(nonCardsOf(second));
+  });
+
+  it("drops the late echo of our own delete when the card has been created again since", async () => {
+    const card = makeCard("card-1");
+    const { db, sync, onCards } = await subscribed([{ id: "card-1", card_json: card, version: 2 }]);
+
+    await sync.saveStateToSupabase({ ...baseState, cards: [] }); // delete, confirmed
+    await sync.saveStateToSupabase({ ...baseState, cards: [card] }); // undo: created again
+    expect(db.rows.has("card-1")).toBe(true);
+
+    db.fire("DELETE", "cards", { old: { user_id: "user-123", id: "card-1" } }); // the delete's event, late
+    expect(onCards).not.toHaveBeenCalled();
+
+    // The snapshot still holds the new card: saving again inserts nothing.
+    db.calls.cardInserts.length = 0;
+    await sync.saveStateToSupabase({ ...baseState, cards: [card] });
+    expect(db.calls.cardInserts).toHaveLength(0);
+
+    // Only that one event is taken as ours. The next delete is someone else's.
+    db.fire("DELETE", "cards", { old: { user_id: "user-123", id: "card-1" } });
+    expect(onCards).toHaveBeenCalledTimes(1);
+    expect(onCards.mock.calls[0]![0]).toMatchObject({ upserts: [], removes: ["card-1"] });
+  });
+
+  it("drops the late echo of our own card update after the card was deleted and created again", async () => {
+    const card = makeCard("card-1");
+    const { db, sync, onCards } = await subscribed([{ id: "card-1", card_json: card, version: 2 }]);
+    const edited = { ...card, title: "Edited here" };
+
+    await sync.saveStateToSupabase({ ...baseState, cards: [edited] }); // version 3
+    const sent = db.calls.cardUpdates[0]!.payload;
+    await sync.saveStateToSupabase({ ...baseState, cards: [] }); // deleted
+    db.fire("DELETE", "cards", { old: { user_id: "user-123", id: "card-1" } });
+    await sync.saveStateToSupabase({ ...baseState, cards: [card] }); // created again, version 1
+
+    // The update's event arrives last. Its version (3) is above the new row's.
+    db.fire("UPDATE", "cards", { new: { id: "card-1", card_json: reordered(edited), version: 3, updated_at: sent.updated_at } });
+
+    expect(onCards).not.toHaveBeenCalled();
+  });
+
+  it("knows its own update when the response was lost but the write landed", async () => {
+    const card = makeCard("card-1");
+    const { db, sync, onCards } = await subscribed([{ id: "card-1", card_json: card, version: 2 }]);
+    const edited = { ...card, title: "Edited here" };
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    db.hooks.loseResponse = (kind) => kind === "update";
+    expect(await sync.saveStateToSupabase({ ...baseState, cards: [edited] })).toBe(false);
+    db.hooks.loseResponse = undefined;
+
+    // The write is on the server, and its event arrives.
+    db.fire("UPDATE", "cards", { new: { id: "card-1", card_json: reordered(edited), version: 3 } });
+    expect(onCards).not.toHaveBeenCalled();
+
+    // The snapshot took the event: the retry has nothing left to write.
+    await sync.saveStateToSupabase({ ...baseState, cards: [edited] });
+    expect(db.calls.cardUpdates).toHaveLength(1);
+    consoleSpy.mockRestore();
+  });
+
+  it("knows its own delete when the response was lost but the delete landed", async () => {
+    const card = makeCard("card-1");
+    const { db, sync, onCards } = await subscribed([{ id: "card-1", card_json: card, version: 2 }]);
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    db.hooks.loseResponse = (kind) => kind === "delete";
+    expect(await sync.saveStateToSupabase({ ...baseState, cards: [] })).toBe(false);
+    db.hooks.loseResponse = undefined;
+
+    db.fire("DELETE", "cards", { old: { user_id: "user-123", id: "card-1" } });
+    // Delivered, it would strip the card from the undo history.
+    expect(onCards).not.toHaveBeenCalled();
+
+    await sync.saveStateToSupabase({ ...baseState, cards: [] });
+    expect(db.calls.cardDeletes).toHaveLength(1);
+    consoleSpy.mockRestore();
+  });
+
+  it("a marker left by a lost response ends when the next save starts", async () => {
+    const card = makeCard("card-1");
+    const { db, sync, onCards } = await subscribed([{ id: "card-1", card_json: card, version: 2 }]);
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // The delete fails outright: the card is still on the server.
+    db.hooks.loseResponse = (kind) => kind === "delete";
+    const realDelete = db.rows.get("card-1")!;
+    db.hooks.cardWrite = () => { db.rows.set("card-1", realDelete); };
+    await sync.saveStateToSupabase({ ...baseState, cards: [] });
+    db.hooks.loseResponse = undefined;
+    db.hooks.cardWrite = undefined;
+
+    // The user undoes the delete, and that state saves (nothing to write).
+    await sync.saveStateToSupabase({ ...baseState, cards: [card] });
+
+    // Another device now deletes the card. This one is not ours.
+    db.rows.delete("card-1");
+    db.fire("DELETE", "cards", { old: { user_id: "user-123", id: "card-1" } });
+    expect(onCards).toHaveBeenCalledTimes(1);
+    expect(onCards.mock.calls[0]![0]).toMatchObject({ removes: ["card-1"] });
+    consoleSpy.mockRestore();
+  });
+
+  it("the snapshot never moves backwards when our write's response arrives after a newer version", async () => {
+    const card = makeCard("card-1");
+    const { db, sync, onCards } = await subscribed([{ id: "card-1", card_json: card, version: 2 }]);
+    const ours = { ...card, title: "Edited here" };
+    const theirs = { ...ours, notes: "Agent note" };
+
+    // Before our update's response: its own echo (version 3), then an agent's
+    // edit on top of it (version 4).
+    db.hooks.cardWrite = (_kind, id) => {
+      db.hooks.cardWrite = undefined;
+      db.fire("UPDATE", "cards", { new: { id, card_json: ours, version: 3 } });
+      db.rows.set(id, { id, card_json: theirs, version: 4 });
+      db.fire("UPDATE", "cards", { new: { id, card_json: theirs, version: 4 } });
+    };
+    await sync.saveStateToSupabase({ ...baseState, cards: [ours] });
+
+    expect(onCards).toHaveBeenCalledTimes(1);
+    expect(onCards.mock.calls[0]![0]).toMatchObject({ upserts: [theirs], bases: { "card-1": ours } });
+
+    // The next edit goes out against version 4 and lands. Against a snapshot
+    // dragged back to version 3 it would miss and the agent's note would be
+    // merged from the wrong base.
+    const next = { ...theirs, title: "Edited again" };
+    expect(await sync.saveStateToSupabase({ ...baseState, cards: [next] })).toBe(true);
+    expect(db.calls.cardUpdates.at(-1)!.filters.version).toBe(4);
+    expect(db.rows.get("card-1")).toMatchObject({ card_json: next, version: 5 });
+    expect(onCards).toHaveBeenCalledTimes(1);
   });
 
   it("removes the channel on unsubscribe", async () => {

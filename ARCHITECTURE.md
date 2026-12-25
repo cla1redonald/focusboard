@@ -242,8 +242,10 @@ When Supabase is configured:
    means an external writer (CLI/MCP/another tab) got there first — the app
    accepts THEIRS (re-fetch, reconcile) instead of clobbering. Realtime is
    split the same way: per-card INSERT/UPDATE/DELETE events from `cards`
-   (own-write echoes dropped by version) and `app_state` UPDATE events for
-   non-card state (echoes dropped by JSON comparison)
+   and `app_state` UPDATE events for non-card state. Echoes of this client's
+   own writes are dropped in `sync.ts`; real external changes arrive with the
+   server's previous version and are merged field by field (see "Undo and
+   server state" in `docs/SUPABASE.md`)
 
 ```
 ┌──────────┐     ┌──────────┐     ┌──────────┐

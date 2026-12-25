@@ -56,6 +56,7 @@ describe("useAppState ↔ Supabase sync", () => {
     }));
 
     vi.doMock("./sync", () => ({
+        getSyncSeq: () => 7,
       loadStateFromSupabase: vi.fn(() => cloudLoadPromise),
       saveStateToSupabase: vi.fn(async (state: AppState) => {
         saveStateCalls.push(state);
@@ -106,6 +107,7 @@ describe("useAppState ↔ Supabase sync", () => {
     }));
 
     vi.doMock("./sync", () => ({
+        getSyncSeq: () => 7,
       loadStateFromSupabase: vi.fn(async () => null),
       saveStateToSupabase: vi.fn(async () => true),
       debouncedSaveToSupabase: vi.fn(),
@@ -127,21 +129,29 @@ describe("useAppState ↔ Supabase sync", () => {
   // Saving is a diff against the server, so any undo that restores a state
   // from before a cloud load or a remote change deletes or reverts server data.
   describe("undo never reaches behind what the server sent", () => {
+    type Board = Omit<AppState, "cards">;
     type Handlers = {
-      onCards: (change: { upserts: AppState["cards"]; removes: string[] }) => void;
-      onBoard: (board: Omit<AppState, "cards">) => void;
+      onCards: (change: {
+        upserts: AppState["cards"];
+        removes: string[];
+        bases?: Record<string, AppState["cards"][number]>;
+        seq?: number;
+      }) => void;
+      onBoard: (board: Board, base: Board | null, seq?: number) => void;
     };
 
     async function mountWithCloud(cloud: AppState | null) {
       let handlers: Handlers | null = null;
+      const debouncedSave = vi.fn();
       vi.doMock("./supabase", () => ({
         supabase: { auth: { getUser: vi.fn() }, from: vi.fn() },
         isSupabaseConfigured: () => true,
       }));
       vi.doMock("./sync", () => ({
+        getSyncSeq: () => 7,
         loadStateFromSupabase: vi.fn(async () => cloud),
         saveStateToSupabase: vi.fn(async () => true),
-        debouncedSaveToSupabase: vi.fn(),
+        debouncedSaveToSupabase: debouncedSave,
         flushSaveToSupabase: vi.fn(),
         cancelPendingSaveToSupabase: vi.fn(),
         subscribeToBoardChanges: vi.fn((_userId: string, h: Handlers) => {
@@ -156,7 +166,7 @@ describe("useAppState ↔ Supabase sync", () => {
         await waitFor(() => expect(hook.result.current.state.cards).toHaveLength(cloud.cards.length));
       }
       await waitFor(() => expect(handlers).not.toBeNull());
-      return { hook, remote: () => handlers! };
+      return { hook, remote: () => handlers!, debouncedSave };
     }
 
     const pressUndo = (target: EventTarget = window) =>
@@ -232,11 +242,14 @@ describe("useAppState ↔ Supabase sync", () => {
 
       act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
       act(() =>
-        remote().onBoard({
-          ...board,
-          columns: board.columns.slice(0, 3),
-          settings: { ...board.settings, celebrations: !board.settings.celebrations },
-        })
+        remote().onBoard(
+          {
+            ...board,
+            columns: board.columns.slice(0, 3),
+            settings: { ...board.settings, celebrations: !board.settings.celebrations },
+          },
+          board
+        )
       );
 
       pressUndo();
@@ -246,50 +259,13 @@ describe("useAppState ↔ Supabase sync", () => {
       expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
     });
 
-    it("an echo of our own save leaves the undo step in place", async () => {
-      const { hook, remote } = await mountWithCloud(cloudCardsState);
-
-      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
-      const mine = hook.result.current.state.cards.find((c) => c.title === "Mine")!;
-      act(() => remote().onCards({ upserts: [structuredClone(mine)], removes: [] }));
-
-      pressUndo();
-
-      expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
-    });
-
     // The server stores cards as jsonb, which returns keys in its own order.
     const reordered = <T extends object>(value: T): T =>
       Object.fromEntries(Object.entries(value).reverse()) as T;
 
-    it("an echo with its keys in a different order still leaves the undo step in place", async () => {
-      const { hook, remote } = await mountWithCloud(cloudCardsState);
-
-      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
-      const mine = hook.result.current.state.cards.find((c) => c.title === "Mine")!;
-      act(() => remote().onCards({ upserts: [reordered(mine)], removes: [] }));
-
-      pressUndo();
-
-      expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
-    });
-
-    it("an echo of a local edit in the same batch as a remote card does not block undoing the edit", async () => {
-      const { hook, remote } = await mountWithCloud(cloudCardsState);
-
-      const original = hook.result.current.state.cards[0]!;
-      act(() => hook.result.current.dispatch({ type: "UPDATE_CARD", card: { ...original, title: "Edited here" } }));
-      const edited = hook.result.current.state.cards.find((c) => c.id === "cloud-card-1")!;
-      expect(edited.title).toBe("Edited here");
-
-      act(() => remote().onCards({ upserts: [reordered(edited), remoteCard], removes: [] }));
-
-      pressUndo();
-
-      const cards = hook.result.current.state.cards;
-      expect(cards.find((c) => c.id === "cloud-card-1")!.title).toBe("Real cloud card");
-      expect(cards.some((c) => c.id === "remote-card")).toBe(true);
-    });
+    // sync.ts drops echoes of this client's own saves (see sync.test.ts), so
+    // everything below is a real change from elsewhere, delivered with the
+    // server's previous version of the card as its base.
 
     it("undoing a local step keeps a remote edit to another card", async () => {
       const { hook, remote } = await mountWithCloud(cloudCardsState);
@@ -298,8 +274,9 @@ describe("useAppState ↔ Supabase sync", () => {
       act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
       act(() =>
         remote().onCards({
-          upserts: [{ ...original, title: "Renamed elsewhere", updatedAt: "2026-12-25T10:00:00Z" }],
+          upserts: [reordered({ ...original, title: "Renamed elsewhere" })],
           removes: [],
+          bases: { [original.id]: original },
         })
       );
 
@@ -310,19 +287,24 @@ describe("useAppState ↔ Supabase sync", () => {
       expect(cards[0]!.title).toBe("Renamed elsewhere");
     });
 
-    it("a remote edit to one field leaves a local edit to another field undoable", async () => {
+    it("a remote edit to one field keeps an unsaved local edit to another, and that edit can still be undone", async () => {
       const { hook, remote } = await mountWithCloud(cloudCardsState);
       const original = hook.result.current.state.cards[0]!;
 
+      // Typed here, not saved yet. Elsewhere, notes are added to the card as
+      // the server still has it, with the old title.
       act(() => hook.result.current.dispatch({ type: "UPDATE_CARD", card: { ...original, title: "Title edited here" } }));
-      const edited = hook.result.current.state.cards[0]!;
-      // Elsewhere, someone adds notes to the card as it now stands.
       act(() =>
         remote().onCards({
-          upserts: [reordered({ ...edited, notes: "Notes added elsewhere", updatedAt: "2026-12-25T10:00:00Z" })],
+          upserts: [reordered({ ...original, notes: "Notes added elsewhere" })],
           removes: [],
+          bases: { [original.id]: original },
         })
       );
+
+      const merged = hook.result.current.state.cards[0]!;
+      expect(merged.title).toBe("Title edited here");
+      expect(merged.notes).toBe("Notes added elsewhere");
 
       pressUndo();
 
@@ -331,52 +313,187 @@ describe("useAppState ↔ Supabase sync", () => {
       expect(card.notes).toBe("Notes added elsewhere");
     });
 
-    it("a late echo of an earlier save is dropped, and every local step can still be undone", async () => {
+    it("a remote edit that puts back an earlier value is applied, not mistaken for an old save", async () => {
       const { hook, remote } = await mountWithCloud(cloudCardsState);
       const original = hook.result.current.state.cards[0]!;
 
+      // Renamed here and saved, so the server's version (the base) has the new title.
       act(() => hook.result.current.dispatch({ type: "UPDATE_CARD", card: { ...original, title: "Second" } }));
       const second = hook.result.current.state.cards[0]!;
-      act(() => hook.result.current.dispatch({ type: "UPDATE_CARD", card: { ...second, title: "Third" } }));
+      // Another device renames it back to the first title.
+      act(() =>
+        remote().onCards({ upserts: [{ ...second, title: original.title }], removes: [], bases: { [second.id]: second } })
+      );
 
-      // The echo of the save of "Second" arrives after the edit to "Third".
-      act(() => remote().onCards({ upserts: [reordered(second)], removes: [] }));
-      expect(hook.result.current.state.cards[0]!.title).toBe("Third");
-
-      pressUndo();
-      expect(hook.result.current.state.cards[0]!.title).toBe("Second");
+      expect(hook.result.current.state.cards[0]!.title).toBe("Real cloud card");
       pressUndo();
       expect(hook.result.current.state.cards[0]!.title).toBe("Real cloud card");
     });
 
-    it("a card deleted here and elsewhere does not come back on undo", async () => {
+    it("a card deleted here and then deleted elsewhere does not come back on undo", async () => {
       const { hook, remote } = await mountWithCloud(cloudCardsState);
 
       act(() => hook.result.current.dispatch({ type: "DELETE_CARD", id: "cloud-card-1" }));
       expect(hook.result.current.state.cards).toHaveLength(0);
+      expect(hook.result.current.canUndo).toBe(true);
+      // Not our own delete coming back (sync.ts drops that): another device's.
       act(() => remote().onCards({ upserts: [], removes: ["cloud-card-1"] }));
 
       pressUndo();
 
+      // The server no longer has the card, so undo must not show it again.
       expect(hook.result.current.state.cards).toHaveLength(0);
     });
 
-    it("a remote settings change leaves a local column change undoable", async () => {
+    it("a card created here is not copied into earlier undo states by a remote change to it", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
+      const mine = hook.result.current.state.cards.find((c) => c.title === "Mine")!;
+      // Saved, then tagged by an agent.
+      act(() =>
+        remote().onCards({ upserts: [{ ...mine, notes: "Tagged elsewhere" }], removes: [], bases: { [mine.id]: mine } })
+      );
+      expect(hook.result.current.state.cards.find((c) => c.id === mine.id)!.notes).toBe("Tagged elsewhere");
+
+      pressUndo();
+
+      expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
+    });
+
+    it("a card deleted here comes back when the server changes it, and undo and redo both keep the server's change", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+      const original = hook.result.current.state.cards[0]!;
+
+      act(() => hook.result.current.dispatch({ type: "DELETE_CARD", id: original.id }));
+      act(() =>
+        remote().onCards({
+          upserts: [{ ...original, notes: "Changed elsewhere" }],
+          removes: [],
+          bases: { [original.id]: original },
+        })
+      );
+
+      // The server's version wins over the unsaved local delete.
+      expect(hook.result.current.state.cards.map((c) => c.notes)).toEqual(["Changed elsewhere"]);
+
+      // Undo goes back to before the delete, with the server's change merged in.
+      pressUndo();
+      expect(hook.result.current.state.cards.map((c) => c.notes)).toEqual(["Changed elsewhere"]);
+
+      // Redo returns to the state the user saw: the card is still there.
+      act(() => hook.result.current.dispatch({ type: "REDO" }));
+      expect(hook.result.current.state.cards.map((c) => c.notes)).toEqual(["Changed elsewhere"]);
+    });
+
+    it("every save says which server change its state includes", async () => {
+      const { hook, remote, debouncedSave } = await mountWithCloud(cloudCardsState);
+      const lastSeq = () => debouncedSave.mock.calls.at(-1)![1] as number;
+
+      // After the load: the number the load reported.
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
+      expect(lastSeq()).toBe(7);
+
+      // A remote change moves it on, together with the state that includes it.
+      act(() => remote().onCards({ upserts: [remoteCard], removes: [], seq: 9 }));
+      expect(debouncedSave.mock.calls.at(-1)![0].cards.some((c: { id: string }) => c.id === "remote-card")).toBe(true);
+      expect(lastSeq()).toBe(9);
+
+      // Undo keeps it: the earlier state had the remote change folded in too.
+      pressUndo();
+      expect(lastSeq()).toBe(9);
+
+      // It never goes backwards.
+      const { cards: _cards, ...board } = hook.result.current.state;
+      void _cards;
+      act(() => remote().onBoard({ ...board, columns: board.columns.slice(0, 2) }, board, 8));
+      expect(lastSeq()).toBe(9);
+    });
+
+    it("a server change that leaves the state as it is still queues the save again with the new number", async () => {
+      const { hook, remote, debouncedSave } = await mountWithCloud(cloudCardsState);
+
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
+      const queued = debouncedSave.mock.calls.at(-1)!;
+      expect(queued[1]).toBe(7);
+
+      // The queued save would skip any card this change touched. Nothing in
+      // the state moves, so only the number can trigger the save again.
+      act(() => remote().onCards({ upserts: [], removes: [], seq: 12 }));
+
+      const requeued = debouncedSave.mock.calls.at(-1)!;
+      expect(requeued[1]).toBe(12);
+      expect(requeued[0]).toBe(queued[0]);
+    });
+
+    it("a new account, with nothing to load, still marks its state as up to date with the load", async () => {
+      const { hook, debouncedSave } = await mountWithCloud(null);
+
+      await waitFor(() => expect(hook.result.current.canUndo).toBe(false));
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "First card" }));
+
+      await waitFor(() => expect(debouncedSave.mock.calls.at(-1)?.[1]).toBe(7));
+    });
+
+    it("a remote settings change keeps an unsaved local column change, which can still be undone", async () => {
       const { hook, remote } = await mountWithCloud(cloudCardsState);
       const before = hook.result.current.state;
+      const { cards: _cards, ...serverBoard } = before;
+      void _cards;
 
       act(() => hook.result.current.dispatch({ type: "REORDER_COLUMNS", columns: [...before.columns].reverse() }));
-      const { cards: _cards, ...boardNow } = hook.result.current.state;
-      void _cards;
+      const reversedIds = hook.result.current.state.columns.map((c) => c.id);
       act(() =>
-        remote().onBoard({ ...boardNow, settings: { ...boardNow.settings, celebrations: !boardNow.settings.celebrations } })
+        remote().onBoard(
+          reordered({ ...serverBoard, settings: { ...serverBoard.settings, celebrations: !serverBoard.settings.celebrations } }),
+          serverBoard
+        )
       );
+
+      expect(hook.result.current.state.columns.map((c) => c.id)).toEqual(reversedIds);
+      expect(hook.result.current.state.settings.celebrations).toBe(!before.settings.celebrations);
 
       pressUndo();
 
       const after = hook.result.current.state;
       expect(after.columns.map((c) => c.id)).toEqual(before.columns.map((c) => c.id));
       expect(after.settings.celebrations).toBe(!before.settings.celebrations);
+    });
+
+    it("a remote change to one setting keeps an unsaved local change to another setting", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+      const before = hook.result.current.state;
+      const { cards: _cards, ...serverBoard } = before;
+      void _cards;
+
+      act(() =>
+        hook.result.current.dispatch({
+          type: "SET_SETTINGS",
+          settings: { ...before.settings, celebrations: !before.settings.celebrations },
+        })
+      );
+      act(() =>
+        remote().onBoard(
+          { ...serverBoard, settings: { ...serverBoard.settings, reducedMotionOverride: !serverBoard.settings.reducedMotionOverride } },
+          serverBoard
+        )
+      );
+
+      const settings = hook.result.current.state.settings;
+      expect(settings.celebrations).toBe(!before.settings.celebrations);
+      expect(settings.reducedMotionOverride).toBe(!before.settings.reducedMotionOverride);
+    });
+
+    it("a remote board with no base replaces the board and leaves the cards alone", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+      const { cards: _cards, ...serverBoard } = hook.result.current.state;
+      void _cards;
+
+      act(() => remote().onBoard({ ...serverBoard, columns: serverBoard.columns.slice(0, 2) }, null));
+
+      expect(hook.result.current.state.columns).toHaveLength(2);
+      expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
+      expect(hook.result.current.canUndo).toBe(false);
     });
 
     it("Cmd+Z in a text box is left to the browser", async () => {
