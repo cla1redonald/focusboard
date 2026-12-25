@@ -315,6 +315,39 @@ describe("the snapshot belongs to one account", () => {
     consoleSpy.mockRestore();
   });
 
+  it("a load that lands while a save is in flight stops the save before any card write", async () => {
+    const db = makeDb({ blob: nonCardsOf(baseState), rows: [{ id: "a-card", card_json: makeCard("a-card"), version: 1 }] });
+    const sync = await importSyncWith(db);
+    const loaded = await sync.loadStateFromSupabase();
+
+    // The blob write is the save's first await. Clear the sync state during
+    // it, as a fresh load does.
+    const original = db.supabase.from.getMockImplementation()!;
+    db.supabase.from.mockImplementation((table: string) => {
+      const builder = original(table);
+      if (table !== "app_state") return builder;
+      const blobTable = builder as { upsert: (row: Record<string, unknown>) => Promise<unknown> };
+      return {
+        ...blobTable,
+        upsert: async (row: Record<string, unknown>) => {
+          sync.resetCloudSyncState();
+          return blobTable.upsert(row);
+        },
+      };
+    });
+
+    // This state would delete a-card and changes a setting, so both steps have work.
+    const edited = {
+      ...loaded!,
+      cards: [],
+      settings: { ...loaded!.settings, celebrations: !loaded!.settings.celebrations },
+    };
+    expect(await sync.saveStateToSupabase(edited)).toBe(false);
+    expect(db.calls.blobUpserts).toHaveLength(1);
+    expect(db.calls.cardDeletes).toHaveLength(0);
+    expect(db.rows.has("a-card")).toBe(true);
+  });
+
   it("a save for another account is refused when no load ran for it", async () => {
     const db = makeDb({ blob: nonCardsOf(baseState), rows: [{ id: "a-card", card_json: makeCard("a-card"), version: 1 }] });
     const sync = await importSyncWith(db);

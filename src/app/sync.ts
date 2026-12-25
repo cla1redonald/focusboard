@@ -166,7 +166,8 @@ async function doSaveStateToSupabase(state: AppState): Promise<boolean> {
   // server's columns, tags and settings with this browser's copy or the
   // defaults. (A new user with no board yet has an empty snapshot, not null.)
   // The same goes for a snapshot loaded for a different account.
-  if (!cardSnapshot || snapshotUserId !== user.id) return false;
+  const snap = cardSnapshot;
+  if (!snap || snapshotUserId !== user.id) return false;
 
   let allOk = true;
 
@@ -186,8 +187,10 @@ async function doSaveStateToSupabase(state: AppState): Promise<boolean> {
     }
   }
 
-  // 2. Cards → per-row diff against the snapshot.
-  const snap = cardSnapshot;
+  // 2. Cards → per-row diff against the snapshot. If a load replaced or
+  // cleared it while the blob was saving, this state no longer belongs to
+  // what the server holds: stop before touching any card row.
+  if (cardSnapshot !== snap) return false;
 
   const seen = new Set<string>();
   const inserts: { card: Card; json: string }[] = [];
