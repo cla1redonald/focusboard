@@ -62,6 +62,12 @@ jobs:
           set +e +u +o pipefail   # aggregator: handle every error manually; never spurious-fail (GH defaults to set -e)
           base="origin/$BASE_REF"
           git fetch -q origin "$BASE_REF" || true
+          # If the diff cannot be read, every list below is empty and would look like nothing to review.
+          if ! git diff --name-only "$base...HEAD" >/dev/null 2>&1; then
+            gh pr comment "$PR" --body "## ⚠️ NOT REVIEWED: independent cross-model review: the diff against $BASE_REF could not be read." || true
+            if [ "$REQUIRED" = "true" ]; then echo "::error title=NOT REVIEWED::The diff could not be read."; exit 1; fi
+            echo "::warning title=NOT REVIEWED::The diff could not be read. This is not a pass."; exit 0
+          fi
 
           # Conscious opt-out (like [no-docs]/[no-test]) — for a verified false positive.
           if git log --format='%B' "$base..HEAD" 2>/dev/null | grep -qiF '[no-review]'; then
@@ -77,9 +83,10 @@ jobs:
 
           # Changed files, excluding lockfiles and binaries; capped at MAX_FILES.
           ALL=()
-          while IFS= read -r f; do ALL+=("$f"); done < <(git diff --name-only "$base...HEAD" -- . ':(exclude)**/package-lock.json' ':(exclude)**/*.lock')
+          while IFS= read -r f; do ALL+=("$f"); done < <(git -c core.quotePath=false diff --name-only "$base...HEAD" -- . ':(exclude)**/package-lock.json' ':(exclude)**/*.lock')
           FILES=("${ALL[@]:0:$MAX_FILES}")
-          SKIPPED=$(( ${#ALL[@]} - ${#FILES[@]} ))
+          # Size limits: files past the cap, and files too big to send whole. Always named, never blocking.
+          GAPS=("${ALL[@]:$MAX_FILES}")
 
           SYS="You are an independent, adversarial code reviewer from a different model family than the author (Claude). You review ONE file's diff at a time. The diff you are given is the COMPLETE diff for that file unless a truncation note says otherwise — so do NOT speculate about code you cannot see, and never say a file 'may break' or 'is likely' buggy without pointing to a specific shown line. Reserve [MUST-FIX] for a concrete, demonstrable defect (real bug, security hole, data loss) you can cite a line for; design/style/process opinions are [NIT], never [MUST-FIX]. End with exactly one final line: 'VERDICT: MUST-FIX' if you listed a genuine [MUST-FIX] for this file, otherwise 'VERDICT: OK'."
 
@@ -121,11 +128,12 @@ jobs:
 
           for f in "${FILES[@]}"; do
             [ -n "$f" ] || continue
-            d="$(git diff "$base...HEAD" -- "$f")"
-            [ -z "$d" ] && continue   # no diff for this file (e.g. pure rename) — skip
+            d="$(git --literal-pathspecs diff "$base...HEAD" -- "$f")"
+            if [ -z "$d" ]; then UNREVIEWED+=("$f"); printf '### `%s`\n**NOT REVIEWED**: its diff could not be read\n\n' "$f" >> findings.md; continue; fi
             note=""
             if [ "${#d}" -gt "$PER_FILE_CHARS" ]; then
               d="$(printf '%s' "$d" | head -c "$PER_FILE_CHARS")"
+              GAPS+=("$f (only its first $PER_FILE_CHARS characters were sent)")
               note=" (NOTE: this single file's diff was truncated at ${PER_FILE_CHARS} chars)"
             fi
             user="$(printf 'Review this file diff%s.\nFile: %s\n\n```diff\n%s\n```' "$note" "$f" "$d")"
@@ -171,6 +179,8 @@ jobs:
                 echo "The diff held no files to send."
               fi
               echo
+            elif [ "${#GAPS[@]}" -gt 0 ]; then
+              echo "## ⚠️ PARTLY NOT REVIEWED: independent cross-model review"
             else
               echo "## 🔍 Independent cross-model review (per-file)"
             fi
@@ -180,9 +190,9 @@ jobs:
             else
               echo "_Mode: advisory — blocks only on a \`VERDICT: MUST-FIX\` line._"
             fi
-            if [ "$SKIPPED" -gt 0 ]; then
-              echo; echo "> ⚠️ ${SKIPPED} file(s) beyond the ${MAX_FILES}-file cap were NOT reviewed. Review them by hand:"
-              printf '> - `%s`\n' "${ALL[@]:$MAX_FILES}"
+            if [ "${#GAPS[@]}" -gt 0 ]; then
+              echo; echo "> ⚠️ Over the size limits (${MAX_FILES} files, ${PER_FILE_CHARS} characters a file), so not fully reviewed. Check these by hand:"
+              printf '> - `%s`\n' "${GAPS[@]}"
             fi
             echo
             cat findings.md
@@ -203,5 +213,5 @@ jobs:
           elif [ "$overall_ok" -eq 1 ]; then
             echo "Independent review: OK across $reviewed review(s)."
           fi
-          if [ "$SKIPPED" -gt 0 ]; then echo "::warning title=NOT REVIEWED::$SKIPPED file(s) beyond the ${MAX_FILES}-file cap were not reviewed. The PR comment names them."; fi
+          if [ "${#GAPS[@]}" -gt 0 ]; then echo "::warning title=NOT REVIEWED::${#GAPS[@]} file(s) over the size limits were not fully reviewed. The PR comment names them."; fi
           exit "$rc"
