@@ -84,7 +84,9 @@ jobs:
 
           # Changed files, excluding lockfiles.
           FILES=()
-          while IFS= read -r f; do FILES+=("$f"); done < <(git -c core.quotePath=false diff --name-only "$base...HEAD" -- . ':(exclude,glob)**/package-lock.json' ':(exclude,glob)**/*.lock')
+          while IFS= read -r -d '' f; do FILES+=("$f"); done < <(git diff -z --name-only "$base...HEAD" -- . ':(exclude,glob)**/package-lock.json' ':(exclude,glob)**/*.lock')
+          # Lockfiles are long, machine-written and paid for by the token, so they are left out. The comment says so.
+          locks="$(git diff --name-only "$base...HEAD" -- ':(glob)**/package-lock.json' ':(glob)**/*.lock' | head -20 | tr '\n`' ', ')"
           SYS="You are an independent, adversarial code reviewer from a different model family than the author (Claude). You review ONE file's diff at a time. The diff you are given is the COMPLETE diff for that file unless a note says it is one part of it — so do NOT speculate about code you cannot see, and never say a file 'may break' or 'is likely' buggy without pointing to a specific shown line. Reserve [MUST-FIX] for a concrete, demonstrable defect (real bug, security hole, data loss) you can cite a line for; design/style/process opinions are [NIT], never [MUST-FIX]. End with exactly one final line: 'VERDICT: MUST-FIX' if you listed a genuine [MUST-FIX] for this file, otherwise 'VERDICT: OK'."
 
           overall_ok=1
@@ -132,7 +134,8 @@ jobs:
               reviewed=$((reviewed+1))
               { echo "### $heading"; printf '%s\n' "$content"; echo; } >> "$W/findings.md"
             fi
-            if printf '%s\n' "$verdict" | grep -qi 'MUST-FIX'; then overall_ok=0; fi
+            # A MUST-FIX verdict counts wherever it stands, even in an answer that is cut off or goes on after it.
+            if printf '%s\n' "$content" | tr -d '*`_[]' | grep -qiE '^[[:space:]]*VERDICT:[[:space:]]*MUST-FIX[[:space:].]*$'; then overall_ok=0; fi
             # Strict mode: also trip on a [MUST-FIX] finding that LEADS a line, not a prose mention
             # such as "no [MUST-FIX] issues".
             if [ "$STRICT" = "true" ] && printf '%s\n' "$content" | grep -qiE '^[[:space:]]*[-*#>0-9.)( ]*\[MUST-FIX\]'; then overall_ok=0; fi
@@ -140,10 +143,12 @@ jobs:
 
           for f in "${FILES[@]}"; do
             [ -n "$f" ] || continue
+            # shown: the name as printed. A line break or backtick in it could break the comment or the log.
+            shown="$(printf '%s' "$f" | tr '\n\r`' '   ')"
             d="$(git --literal-pathspecs diff "$base...HEAD" -- "$f")"
-            if [ -z "$d" ]; then UNREVIEWED+=("$f"); printf '### `%s`\n**NOT REVIEWED**: its diff could not be read\n\n' "$f" >> "$W/findings.md"; continue; fi
+            if [ -z "$d" ]; then UNREVIEWED+=("$shown"); printf '### `%s`\n**NOT REVIEWED**: its diff could not be read\n\n' "$shown" >> "$W/findings.md"; continue; fi
             if printf '%s\n' "$d" | grep -qE '^(Binary files .* differ|GIT binary patch)$'; then
-              UNREVIEWED+=("$f"); printf '### `%s`\n**NOT REVIEWED**: a binary file, which the model cannot read\n\n' "$f" >> "$W/findings.md"; continue
+              UNREVIEWED+=("$shown"); printf '### `%s`\n**NOT REVIEWED**: a binary file, which the model cannot read\n\n' "$shown" >> "$W/findings.md"; continue
             fi
             # Split on line ends into parts of at most PART_CHARS; a longer single line is cut across parts.
             rm -rf "$W/parts"; mkdir "$W/parts"
@@ -152,8 +157,8 @@ jobs:
               { while (length($0) > max) { put(substr($0, 1, max)); $0 = substr($0, max + 1) } put($0) }'
             total="$(ls "$W/parts" | wc -l | tr -d ' ')"; i=0
             for part in "$W"/parts/*; do
-              i=$((i+1)); name="$f"; note=""
-              if [ "$total" -gt 1 ]; then name="$f (part $i of $total)"; note=" (NOTE: this is part $i of $total of this file's diff; the other parts are reviewed separately)"; fi
+              i=$((i+1)); name="$shown"; note=""
+              if [ "$total" -gt 1 ]; then name="$shown (part $i of $total)"; note=" (NOTE: this is part $i of $total of this file's diff; the other parts are reviewed separately)"; fi
               if [ "$calls" -ge "$MAX_CALLS" ] || [ "$SECONDS" -ge "$MAX_SECONDS" ]; then
                 UNREVIEWED+=("$name"); printf '### `%s`\n**NOT REVIEWED**: past the limit of %s model calls or %s seconds per run\n\n' "$name" "$MAX_CALLS" "$MAX_SECONDS" >> "$W/findings.md"; continue
               fi
@@ -170,8 +175,12 @@ jobs:
               | head -c 60000)"
             xsys="You are an independent reviewer given a CROSS-FILE summary of one PR (the file-change stat + the added/removed definition & signature lines across files). Identify ONLY concrete cross-file interaction risks: a changed signature/contract in one file that breaks a caller in another, a removed export/function still referenced elsewhere, an interface mismatch. Name the files. Do not repeat single-file style nits and do not speculate. Reserve [MUST-FIX] for a concrete cross-file break. End with exactly 'VERDICT: MUST-FIX' or 'VERDICT: OK'."
             xuser="$(printf 'Change stat:\n%s\n\nDefinition/signature lines changed across files:\n%s' "$stat" "$sigs")"
-            ask "$xsys" "$xuser"
-            record "the cross-file pass" "🔗 Cross-file interactions" "$resp"
+            if [ "$calls" -ge "$MAX_CALLS" ] || [ "$SECONDS" -ge "$MAX_SECONDS" ]; then
+              UNREVIEWED+=("the cross-file pass"); printf '### 🔗 Cross-file interactions\n**NOT REVIEWED**: past the limit of %s model calls or %s seconds per run\n\n' "$MAX_CALLS" "$MAX_SECONDS" >> "$W/findings.md"
+            else
+              ask "$xsys" "$xuser"
+              record "the cross-file pass" "🔗 Cross-file interactions" "$resp"
+            fi
           fi
 
           {
@@ -200,13 +209,17 @@ jobs:
             else
               echo "_Mode: advisory — blocks only on a \`VERDICT: MUST-FIX\` line._"
             fi
+            if [ -n "$locks" ]; then echo; echo "_Lockfiles are not sent to the model. Changed here: ${locks%,}. Check them by hand._"; fi
             echo
-            # GitHub refuses a comment over 65,536 characters. The NOT REVIEWED list above stops at 50 names.
-            if [ "$(wc -c < "$W/findings.md")" -gt 45000 ]; then head -c 45000 "$W/findings.md" | iconv -c -f UTF-8 -t UTF-8; printf '\n\n_Cut to fit a GitHub comment. The rest is in the log of the `review` check._\n'; sed 's/^/| /' "$W/findings.md" >&2
-            else cat "$W/findings.md"; fi
-            echo "_This run: $calls model calls, $tokens_in tokens in, $tokens_out tokens out._"
+            cat "$W/findings.md"
+          } > "$W/full.md"
+          # GitHub refuses a comment over 65,536 characters. The NOT REVIEWED list comes first, so a cut keeps it.
+          {
+            head -c 60000 "$W/full.md" | iconv -c -f UTF-8 -t UTF-8
+            if [ "$(wc -c < "$W/full.md")" -gt 60000 ]; then printf '\n\n_Cut to fit a GitHub comment. The rest is in the log of the `review` check._\n'; sed 's/^/| /' "$W/full.md" >&2; fi
+            printf '\n_This run: %s model calls, %s tokens in, %s tokens out._\n' "$calls" "$tokens_in" "$tokens_out"
           } > "$W/comment.md"
-          gh pr comment "$PR" --body-file "$W/comment.md" || true
+          gh pr comment "$PR" --body-file "$W/comment.md" || { echo "::warning title=Review comment not posted::The review is in this log instead."; sed 's/^/| /' "$W/comment.md"; }
 
           rc=0
           if [ "$overall_ok" -eq 0 ]; then
