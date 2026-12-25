@@ -141,13 +141,13 @@ describe("runBoardAgent: card text is untrusted", () => {
     }) as never;
 
   /** Run one tool call and return the system prompt and the tool result the model was sent. */
-  async function resultOf(name: string, input: Record<string, unknown>, app = fakeApp()) {
+  async function resultOf(name: string, input: Record<string, unknown>, app = fakeApp(), board = loadBoardFn) {
     const create = vi
       .fn()
       .mockResolvedValueOnce(asst([toolUse("t1", name, input)], "tool_use"))
       .mockResolvedValueOnce(asst([textBlock("Done.")], "end_turn"));
     await runBoardAgent({
-      app, authHeader: "Bearer x", userId: "u1", instruction: "tidy up", client: { messages: { create } } as never, loadBoardFn,
+      app, authHeader: "Bearer x", userId: "u1", instruction: "tidy up", client: { messages: { create } } as never, loadBoardFn: board,
     });
     const { system, messages } = create.mock.calls[1][0];
     const block = messages.flatMap((m: { content: unknown }) => (Array.isArray(m.content) ? m.content : []))
@@ -172,6 +172,21 @@ describe("runBoardAgent: card text is untrusted", () => {
     const { json } = await resultOf("list_cards", { include_notes: true });
     expect(json.source).toMatch(/untrusted/i);
     expect(json.data.items[0].notes).toBe(PLANTED);
+  });
+
+  it("never cuts a long board mid-JSON, and always sends the columns", async () => {
+    const many = Array.from({ length: 60 }, (_, i) => ({
+      id: `c${i}`, title: `Card ${i} ${"x".repeat(60)}`, column: "todo", order: i, notes: "n".repeat(3000), createdAt: "2026-06-01", updatedAt: "2026-06-01",
+    }));
+    const board = async () => ({ ...((await loadBoardFn()) as object), cards: many, versions: new Map() }) as never;
+    for (const include_notes of [false, true]) {
+      const { json, text } = await resultOf("list_cards", { include_notes }, fakeApp(), board);
+      expect(json.data.columns).toHaveLength(1);
+      expect(json.data.items.length).toBeGreaterThan(0);
+      expect(json.data.items.length + json.data.notShown).toBe(60);
+      expect(text.length).toBeLessThan(4500);
+      if (include_notes) expect(json.data.items[0].notesCut).toBe(true);
+    }
   });
 
   it("leaves notes out of what a change returns", async () => {
