@@ -96,8 +96,8 @@ jobs:
           # A file is reviewed if its path matches PATHS, or if it is not a document and its diff matches
           # WORDS. A renamed file is reviewed under both names if either one matches, so moving code out
           # of a sensitive path does not hide it. --text scans a file that .gitattributes marks as binary.
-          DOCS='\.(md|mdx|txt|rst)$'
-          INSTRUCTIONS='(^|/)(claude|agents|skill|gemini)(\.local)?\.md$|(^|/)(\.claude|\.cursor|agents?|prompts?|skills)/'
+          DOCS='\.(md|txt|rst)$'
+          INSTRUCTIONS='(^|/)((claude|agents|skill|gemini)(\.local)?|copilot-instructions|[^/]*\.instructions)\.md$|(^|/)(\.claude|\.cursor|\.windsurf|\.clinerules|agents?|prompts?|skills)/'
           PATHS='(^|/)(api|ai|server|functions|supabase|\.github|\.husky)/|auth|token|session|middleware|password|secret|credential|crypto|permission|cors|webhook|agent|prompt|mcp|llm|\.sql$|(^|/)(package\.json|\.npmrc|requirements[^/]*\.txt|pyproject\.toml|dockerfile[^/]*|vercel\.json|\.env[^/]*|[^/]*\.config\.[a-z]+)$'
           WORDS='crypto|jwt|password|passwd|secret|credential|api_?key|cookie|csrf|oauth|service_role|\b(bearer|authorization|cors|redirect|postmessage|localstorage|child_process|eval|execsync|execfile|spawn|anthropic|openai|llm|mcp|prompts?|tool_use|tool_result)\b|innerhtml|process\.env|new Function'
           sensitive() {
