@@ -339,6 +339,26 @@ describe("runBoardAgent: large columns", () => {
     expect(new Set(seen).size).toBe(100);
   });
 
+  it("keeps each search on its own copy of the board", async () => {
+    const board = boardOf(100) as { cards: { id: string }[] };
+    const loadBoardFn = async () => structuredClone(board) as never;
+    const sent: { items: { id: string }[]; nextOffset?: number }[] = [];
+    const create = vi.fn(async (req: Req) => {
+      if (req.messages.length > 1) sent.push(lastData(req));
+      if (sent.length === 0) return asst([toolUse("t", "list_cards", {})], "tool_use");
+      if (sent.length === 1) {
+        board.cards.shift(); // the first card is deleted, then another search reads the board
+        return asst([toolUse("t", "list_cards", { q: "number 5" })], "tool_use");
+      }
+      const next = sent.length === 2 ? sent[0].nextOffset : sent.at(-1)!.nextOffset;
+      return next === undefined ? asst([textBlock("Done.")], "end_turn") : asst([toolUse("t", "list_cards", { offset: next })], "tool_use");
+    });
+    await runBoardAgent({ app: fakeApp(), authHeader: "Bearer x", userId: "u1", instruction: "x", client: { messages: { create } } as never, loadBoardFn });
+    const seen = sent.filter((_, i) => i !== 1).flatMap((d) => d.items.map((c) => c.id));
+    expect(seen).toHaveLength(100);
+    expect(new Set(seen).size).toBe(100);
+  });
+
   it("reads the board again when the model lists from the start", async () => {
     const loadBoardFn = vi.fn(async () => boardOf(1));
     const create = vi.fn()
