@@ -97,7 +97,7 @@ jobs:
           # WORDS. A renamed file is reviewed under both names if either one matches, so moving code out
           # of a sensitive path does not hide it. --text scans a file that .gitattributes marks as binary.
           DOCS='\.(md|txt|rst)$'
-          INSTRUCTIONS='(^|/)((claude|agents|skill|gemini)(\.local)?|copilot-instructions|[^/]*\.instructions)\.md$|(^|/)(\.claude|\.cursor|\.windsurf|\.clinerules|agents?|prompts?|skills)/'
+          INSTRUCTIONS='(^|/)((claude|agents|skill|gemini)(\.local)?|copilot-instructions|[^/]*\.instructions|[^/]*prompt[^/]*)\.(md|txt)$|(^|/)\.(cursor|windsurf|cline)rules$|(^|/)(\.claude|\.cursor|\.windsurf|\.clinerules|agents?|prompts?|skills)/'
           PATHS='(^|/)(api|ai|server|functions|supabase|\.github|\.husky)/|auth|token|session|middleware|password|secret|credential|crypto|permission|cors|webhook|agent|prompt|mcp|llm|\.sql$|(^|/)(package\.json|\.npmrc|requirements[^/]*\.txt|pyproject\.toml|dockerfile[^/]*|vercel\.json|\.env[^/]*|[^/]*\.config\.[a-z]+)$'
           WORDS='crypto|jwt|password|passwd|secret|credential|api_?key|cookie|csrf|oauth|service_role|\b(bearer|authorization|cors|redirect|postmessage|localstorage|child_process|eval|execsync|execfile|spawn|anthropic|openai|llm|mcp|prompts?|tool_use|tool_result)\b|innerhtml|process\.env|new Function'
           sensitive() {
@@ -178,7 +178,7 @@ jobs:
             printf '%s' "$2" > "$W/prompt.txt"
             jq -n --arg m "$REVIEW_MODEL" --arg s "$1" --rawfile u "$W/prompt.txt" \
               '{model:$m, reasoning_effort:"medium", max_completion_tokens:6000, messages:[{role:"system",content:$s},{role:"user",content:$u}]}' > "$W/body.json"
-            curl -sS --max-time 180 --retry 1 -o "$W/resp.json" -X POST https://api.openai.com/v1/chat/completions \
+            curl -sS --max-time 180 --retry 1 --retry-max-time 200 -o "$W/resp.json" -X POST https://api.openai.com/v1/chat/completions \
               -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" --data-binary "@$W/body.json" 2>/dev/null
             resp="$(cat "$W/resp.json")"
             tokens_in=$((tokens_in + $(jq -r '.usage.prompt_tokens | numbers' "$W/resp.json" 2>/dev/null | grep -E '^[0-9]+$' || echo 0)))
