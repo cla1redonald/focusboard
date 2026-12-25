@@ -6,7 +6,7 @@ name: Independent review (cross-model)
 # (Until 2026-07-30 this used GitHub Models, which GitHub retired. The retired URL answered
 # "OK" and this check read that as a pass for months.)
 #
-# Only an answer with a VERDICT line counts as a review. Anything else is NOT REVIEWED, by
+# Only an answer that ends with a VERDICT line counts as a review. Anything else is NOT REVIEWED, by
 # file: a bad or missing key, a spent limit, an outage. Fork PRs get no secrets, so they are
 # NOT REVIEWED too.
 #
@@ -40,7 +40,8 @@ jobs:
       # STRICT=true → fail on ANY [MUST-FIX] tag, not just the final VERDICT line.
       # Default advisory (verdict line only); set repo var SHIPIT_REVIEW_STRICT=true to harden.
       STRICT: ${{ vars.SHIPIT_REVIEW_STRICT || 'false' }}
-      MAX_CALLS: "60"      # spend cap: model calls per run
+      MAX_CALLS: "60"      # spend cap: model calls per run (a failed one is tried once more)
+      MAX_SECONDS: "900"   # start no new file after this, so a slow service still leaves time to report
       PART_CHARS: "60000"  # about 17k tokens; a bigger file is sent in parts
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -56,6 +57,10 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set +e +u +o pipefail   # aggregator: handle every error manually; never spurious-fail (GH defaults to set -e)
+          # The key stays out of the environment of every other command. Working files go outside the
+          # checkout: a PR could commit a symlink under one of their names and redirect what is written.
+          KEY="$OPENAI_API_KEY"; unset OPENAI_API_KEY
+          W="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/review.XXXXXX")" || { echo "::error::No folder for working files."; exit 1; }
           base="origin/$BASE_REF"
           git fetch -q origin "$BASE_REF" || true
           # If the diff cannot be read, every list below is empty and would look like nothing to review.
@@ -79,40 +84,40 @@ jobs:
 
           # Changed files, excluding lockfiles.
           FILES=()
-          while IFS= read -r f; do FILES+=("$f"); done < <(git -c core.quotePath=false diff --name-only "$base...HEAD" -- . ':(exclude)**/package-lock.json' ':(exclude)**/*.lock')
+          while IFS= read -r f; do FILES+=("$f"); done < <(git -c core.quotePath=false diff --name-only "$base...HEAD" -- . ':(exclude,glob)**/package-lock.json' ':(exclude,glob)**/*.lock')
           SYS="You are an independent, adversarial code reviewer from a different model family than the author (Claude). You review ONE file's diff at a time. The diff you are given is the COMPLETE diff for that file unless a note says it is one part of it — so do NOT speculate about code you cannot see, and never say a file 'may break' or 'is likely' buggy without pointing to a specific shown line. Reserve [MUST-FIX] for a concrete, demonstrable defect (real bug, security hole, data loss) you can cite a line for; design/style/process opinions are [NIT], never [MUST-FIX]. End with exactly one final line: 'VERDICT: MUST-FIX' if you listed a genuine [MUST-FIX] for this file, otherwise 'VERDICT: OK'."
 
           overall_ok=1
           reviewed=0; calls=0; tokens_in=0; tokens_out=0
           UNREVIEWED=()
-          : > findings.md
+          : > "$W/findings.md"
           # ask <system prompt> <user prompt>: one model call. The raw answer is left in $resp.
           ask() {
-            calls=$((calls+1)); : > resp.json
-            if [ -z "$OPENAI_API_KEY" ]; then
+            calls=$((calls+1)); : > "$W/resp.json"
+            if [ -z "$KEY" ]; then
               resp='{"error":{"message":"this run has no OPENAI_API_KEY secret, so no model was called"}}'; return
             fi
-            printf '%s' "$2" > prompt.txt
-            jq -n --arg m "$REVIEW_MODEL" --arg s "$1" --rawfile u prompt.txt \
-              '{model:$m, reasoning_effort:"medium", max_completion_tokens:6000, messages:[{role:"system",content:$s},{role:"user",content:$u}]}' > body.json
-            curl -sS --max-time 180 --retry 2 -o resp.json -X POST https://api.openai.com/v1/chat/completions \
-              -H "Authorization: Bearer $OPENAI_API_KEY" -H "Content-Type: application/json" --data-binary @body.json 2>/dev/null
-            resp="$(cat resp.json)"
-            tokens_in=$((tokens_in + $(jq -r '.usage.prompt_tokens | numbers' resp.json 2>/dev/null | grep -E '^[0-9]+$' || echo 0)))
-            tokens_out=$((tokens_out + $(jq -r '.usage.completion_tokens | numbers' resp.json 2>/dev/null | grep -E '^[0-9]+$' || echo 0)))
+            printf '%s' "$2" > "$W/prompt.txt"
+            jq -n --arg m "$REVIEW_MODEL" --arg s "$1" --rawfile u "$W/prompt.txt" \
+              '{model:$m, reasoning_effort:"medium", max_completion_tokens:6000, messages:[{role:"system",content:$s},{role:"user",content:$u}]}' > "$W/body.json"
+            curl -sS --max-time 180 --retry 1 -o "$W/resp.json" -X POST https://api.openai.com/v1/chat/completions \
+              -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" --data-binary "@$W/body.json" 2>/dev/null
+            resp="$(cat "$W/resp.json")"
+            tokens_in=$((tokens_in + $(jq -r '.usage.prompt_tokens | numbers' "$W/resp.json" 2>/dev/null | grep -E '^[0-9]+$' || echo 0)))
+            tokens_out=$((tokens_out + $(jq -r '.usage.completion_tokens | numbers' "$W/resp.json" 2>/dev/null | grep -E '^[0-9]+$' || echo 0)))
           }
           # record <name> <heading> <raw response>: the one place that decides what counts as a review.
-          # It must be model output with a standalone VERDICT line. An error, an empty body or plain
+          # It must be model output that ends with a VERDICT line. An error, an empty body or plain
           # text such as "OK" goes on the UNREVIEWED list and is never a pass.
           record() {
             local name="$1" heading="$2" resp="$3" content verdict why=""
             content="$(printf '%s' "$resp" | jq -r '.choices[0].message.content | strings' 2>/dev/null)"
-            # Standalone line only, not the string mid-prose (reviewing this very workflow would else
+            # The last line only, not the string mid-prose (reviewing this very workflow would else
             # false-trip). Markdown around it, as in **VERDICT: OK**, is ignored.
-            verdict="$(printf '%s\n' "$content" | tr -d '*`_[]' | grep -iE '^[[:space:]]*VERDICT:[[:space:]]*(OK|MUST-FIX)[[:space:].]*$')"
+            verdict="$(printf '%s\n' "$content" | tr -d '*`_[]' | grep '[^[:space:]]' | tail -1 | grep -iE '^[[:space:]]*VERDICT:[[:space:]]*(OK|MUST-FIX)[[:space:].]*$')"
             if [ -z "$verdict" ]; then
               if [ -n "$content" ]; then
-                why="the answer had no VERDICT line, so it may be cut off"
+                why="the answer did not end with a VERDICT line, so it may be cut off"
               elif [ -z "$(printf '%s' "$resp" | tr -d '[:space:]')" ]; then
                 why="the model service sent nothing back"
               else
@@ -122,10 +127,10 @@ jobs:
               fi
               UNREVIEWED+=("$name")
               echo "NOT REVIEWED: $name ($why)"
-              { echo "### $heading"; echo "**NOT REVIEWED**: $why"; [ -n "$content" ] && printf '\n%s\n' "$content"; echo; } >> findings.md
+              { echo "### $heading"; echo "**NOT REVIEWED**: $why"; [ -n "$content" ] && printf '\n%s\n' "$content"; echo; } >> "$W/findings.md"
             else
               reviewed=$((reviewed+1))
-              { echo "### $heading"; printf '%s\n' "$content"; echo; } >> findings.md
+              { echo "### $heading"; printf '%s\n' "$content"; echo; } >> "$W/findings.md"
             fi
             if printf '%s\n' "$verdict" | grep -qi 'MUST-FIX'; then overall_ok=0; fi
             # Strict mode: also trip on a [MUST-FIX] finding that LEADS a line, not a prose mention
@@ -136,18 +141,21 @@ jobs:
           for f in "${FILES[@]}"; do
             [ -n "$f" ] || continue
             d="$(git --literal-pathspecs diff "$base...HEAD" -- "$f")"
-            if [ -z "$d" ]; then UNREVIEWED+=("$f"); printf '### `%s`\n**NOT REVIEWED**: its diff could not be read\n\n' "$f" >> findings.md; continue; fi
+            if [ -z "$d" ]; then UNREVIEWED+=("$f"); printf '### `%s`\n**NOT REVIEWED**: its diff could not be read\n\n' "$f" >> "$W/findings.md"; continue; fi
+            if printf '%s\n' "$d" | grep -qE '^(Binary files .* differ|GIT binary patch)$'; then
+              UNREVIEWED+=("$f"); printf '### `%s`\n**NOT REVIEWED**: a binary file, which the model cannot read\n\n' "$f" >> "$W/findings.md"; continue
+            fi
             # Split on line ends into parts of at most PART_CHARS; a longer single line is cut across parts.
-            rm -rf parts; mkdir parts
-            printf '%s\n' "$d" | awk -v max="$PART_CHARS" '
-              function put(s) { if (len + length(s) + 1 > max && len > 0) { n++; len = 0 } printf "%s\n", s > sprintf("parts/%04d", n); len += length(s) + 1 }
+            rm -rf "$W/parts"; mkdir "$W/parts"
+            printf '%s\n' "$d" | awk -v max="$PART_CHARS" -v dir="$W/parts" '
+              function put(s) { if (len + length(s) + 1 > max && len > 0) { n++; len = 0 } printf "%s\n", s > sprintf("%s/%04d", dir, n); len += length(s) + 1 }
               { while (length($0) > max) { put(substr($0, 1, max)); $0 = substr($0, max + 1) } put($0) }'
-            total="$(ls parts | wc -l | tr -d ' ')"; i=0
-            for part in parts/*; do
+            total="$(ls "$W/parts" | wc -l | tr -d ' ')"; i=0
+            for part in "$W"/parts/*; do
               i=$((i+1)); name="$f"; note=""
               if [ "$total" -gt 1 ]; then name="$f (part $i of $total)"; note=" (NOTE: this is part $i of $total of this file's diff; the other parts are reviewed separately)"; fi
-              if [ "$calls" -ge "$MAX_CALLS" ]; then
-                UNREVIEWED+=("$name"); printf '### `%s`\n**NOT REVIEWED**: past the limit of %s model calls per run\n\n' "$name" "$MAX_CALLS" >> findings.md; continue
+              if [ "$calls" -ge "$MAX_CALLS" ] || [ "$SECONDS" -ge "$MAX_SECONDS" ]; then
+                UNREVIEWED+=("$name"); printf '### `%s`\n**NOT REVIEWED**: past the limit of %s model calls or %s seconds per run\n\n' "$name" "$MAX_CALLS" "$MAX_SECONDS" >> "$W/findings.md"; continue
               fi
               ask "$SYS" "$(printf 'Review this file diff%s.\nFile: %s\n\n```diff\n%s\n```' "$note" "$f" "$(cat "$part")")"
               record "$name" "\`$name\`" "$resp"
@@ -177,7 +185,8 @@ jobs:
               echo
               if [ "${#UNREVIEWED[@]}" -gt 0 ]; then
                 echo "Not reviewed:"
-                printf -- '- `%s`\n' "${UNREVIEWED[@]}"
+                printf -- '- `%s`\n' "${UNREVIEWED[@]:0:50}"
+                if [ "${#UNREVIEWED[@]}" -gt 50 ]; then echo "- and $((${#UNREVIEWED[@]} - 50)) more, named in the log of the \`review\` check"; fi
               else
                 echo "The diff held no files to send."
               fi
@@ -192,12 +201,12 @@ jobs:
               echo "_Mode: advisory — blocks only on a \`VERDICT: MUST-FIX\` line._"
             fi
             echo
-            # GitHub refuses a comment over 65,536 characters. The NOT REVIEWED list is above, so it always fits.
-            if [ "$(wc -c < findings.md)" -gt 55000 ]; then head -c 55000 findings.md | iconv -c -f UTF-8 -t UTF-8; printf '\n\n_Cut to fit a GitHub comment. The rest is in the log of the `review` check._\n'; sed 's/^/| /' findings.md >&2
-            else cat findings.md; fi
+            # GitHub refuses a comment over 65,536 characters. The NOT REVIEWED list above stops at 50 names.
+            if [ "$(wc -c < "$W/findings.md")" -gt 45000 ]; then head -c 45000 "$W/findings.md" | iconv -c -f UTF-8 -t UTF-8; printf '\n\n_Cut to fit a GitHub comment. The rest is in the log of the `review` check._\n'; sed 's/^/| /' "$W/findings.md" >&2
+            else cat "$W/findings.md"; fi
             echo "_This run: $calls model calls, $tokens_in tokens in, $tokens_out tokens out._"
-          } > comment.md
-          gh pr comment "$PR" --body-file comment.md || true
+          } > "$W/comment.md"
+          gh pr comment "$PR" --body-file "$W/comment.md" || true
 
           rc=0
           if [ "$overall_ok" -eq 0 ]; then
@@ -209,7 +218,8 @@ jobs:
             if [ "$REQUIRED" = "true" ]; then level=error; rc=1; else level=warning; fi
             echo "::$level title=NOT REVIEWED::No independent review of: ${list%, }. This is not a pass."
           elif [ "$reviewed" -eq 0 ]; then
-            echo "::warning title=NOT REVIEWED::The diff held no files to send to the reviewer. This is not a pass."
+            if [ "$REQUIRED" = "true" ]; then level=error; rc=1; else level=warning; fi
+            echo "::$level title=NOT REVIEWED::The diff held no files to send to the reviewer. This is not a pass."
           elif [ "$overall_ok" -eq 1 ]; then
             echo "Independent review: OK across $reviewed review(s)."
           fi
