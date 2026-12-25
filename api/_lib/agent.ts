@@ -38,8 +38,14 @@ const MODEL = "claude-sonnet-4-6";
 const MAX_STEPS = 10; // hard cap on API round-trips (cost + runaway-loop guard)
 const MAX_TOKENS = 1024;
 const MAX_LIST_ITEMS = 80; // cap board rows fed back per list_cards call (token guard)
-const MAX_LIST_CHARS = 4000; // cap on the JSON of one list_cards result (token guard)
-const MAX_NOTE_CHARS = 1000; // cap on one card's notes in that result
+// Caps on the JSON sent back to the model (token guard). The three parts of a list_cards
+// result have their own, so a long tag list cannot crowd out the cards.
+const MAX_CARDS_CHARS = 4000;
+const MAX_COLUMNS_CHARS = 2000;
+const MAX_TAGS_CHARS = 2500;
+const MAX_RESULT_CHARS = 10_000; // any tool result, label included
+const MAX_ERROR_CHARS = 500;
+const MIN_NOTE_CHARS = 400; // each card's notes get at least this much, more when few cards match
 
 /** A minimal structural view of the Hono app — just what the executor needs. */
 type AppLike = Pick<Hono<AuthEnv>, "fetch">;
@@ -193,6 +199,30 @@ function buildSystemPrompt(): string {
   ].join("\n");
 }
 
+/**
+ * Take whole entries until the budget is spent. `shapes` lists the forms to try for one
+ * entry, fullest first. An entry too big in every form is skipped, not the ones after it.
+ */
+function takeWhatFits<T>(entries: T[], budget: number, shapes: (entry: T) => unknown[]): unknown[] {
+  const taken: unknown[] = [];
+  let left = budget;
+  for (const entry of entries) {
+    const fit = shapes(entry).find((shape) => JSON.stringify(shape).length + 1 <= left);
+    if (fit === undefined) continue;
+    left -= JSON.stringify(fit).length + 1;
+    taken.push(fit);
+  }
+  return taken;
+}
+
+/** The text of a tool result: labelled as untrusted, always whole JSON, never over the cap. */
+function toolResultText(outcome: { ok: boolean; result?: unknown; error?: string }): string {
+  if (!outcome.ok) return JSON.stringify({ source: UNTRUSTED_SOURCE, error: (outcome.error ?? "").slice(0, MAX_ERROR_CHARS) });
+  const text = JSON.stringify({ source: UNTRUSTED_SOURCE, data: outcome.result });
+  if (text.length <= MAX_RESULT_CHARS) return text;
+  return JSON.stringify({ source: UNTRUSTED_SOURCE, data: { ok: true, hint: "It worked, but the result is too long to show. Call list_cards to see the board." } });
+}
+
 /** Replace each `notes` field with `hasNotes`, at any depth. */
 function withoutNotes(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(withoutNotes);
@@ -224,36 +254,35 @@ async function runListCards(
   );
 
   const resolveTags = tagNameResolver(board.state.tags);
-  const legend = {
-    total: cards.length,
-    columns: board.columns
-      .slice()
-      .sort((a, b) => a.order - b.order)
-      .map((col) => ({ id: col.id, title: col.title, isTerminal: col.isTerminal })),
-    tags: (board.state.tags ?? []).map((t) => ({ id: t.id, name: t.name })),
-  };
+  const columns = board.columns
+    .slice()
+    .sort((a, b) => a.order - b.order)
+    .map((col) => ({ id: col.id, title: col.title, isTerminal: col.isTerminal }));
+  const tags = (board.state.tags ?? []).map((t) => ({ id: t.id, name: t.name }));
+  const noteLimit = Math.max(MIN_NOTE_CHARS, Math.floor(MAX_CARDS_CHARS / 2 / Math.max(cards.length, 1)));
 
-  // Add whole cards until the budget is spent, so the JSON is never cut in the middle
-  // and the model always gets the columns and tags.
-  const items: unknown[] = [];
-  let size = JSON.stringify(legend).length;
-  for (const card of cards.slice(0, MAX_LIST_ITEMS)) {
+  const items = takeWhatFits(cards.slice(0, MAX_LIST_ITEMS), MAX_CARDS_CHARS, (card) => {
     const { notes, ...slim } = slimCard(card, resolveTags);
-    const item = {
-      ...slim,
-      ...(input.include_notes === true && notes
-        ? { notes: notes.slice(0, MAX_NOTE_CHARS), ...(notes.length > MAX_NOTE_CHARS ? { notesCut: true } : {}) }
-        : { hasNotes: Boolean(notes) }),
-      version: board.versions.get(card.id) ?? null,
-    };
-    size += JSON.stringify(item).length + 1;
-    if (size > MAX_LIST_CHARS) break;
-    items.push(item);
-  }
+    const version = board.versions.get(card.id) ?? null;
+    const plain = { ...slim, hasNotes: Boolean(notes), version };
+    if (input.include_notes !== true || !notes) return [plain];
+    const cut = notes.length > noteLimit;
+    // If the notes do not fit, still show the card without them.
+    return [
+      { ...slim, notes: notes.slice(0, noteLimit), ...(cut ? { notesCut: true } : {}), version },
+      { ...plain, notesCut: true },
+    ];
+  });
+  const shownColumns = takeWhatFits(columns, MAX_COLUMNS_CHARS, (col) => [col]);
+  const shownTags = takeWhatFits(tags, MAX_TAGS_CHARS, (tag) => [tag]);
   const notShown = cards.length - items.length;
   return {
-    ...legend,
+    total: cards.length,
+    columns: shownColumns,
+    tags: shownTags,
     items,
+    ...(shownColumns.length < columns.length ? { columnsNotShown: columns.length - shownColumns.length } : {}),
+    ...(shownTags.length < tags.length ? { tagsNotShown: tags.length - shownTags.length } : {}),
     ...(notShown > 0 ? { notShown, hint: "Not every matching card is shown. Narrow the search with column, q or swimlane." } : {}),
   };
 }
@@ -335,9 +364,7 @@ export async function runBoardAgent(opts: RunBoardAgentOptions): Promise<AgentRe
       toolResults.push({
         type: "tool_result",
         tool_use_id: tu.id,
-        content: JSON.stringify(
-          outcome.ok ? { source: UNTRUSTED_SOURCE, data: outcome.result } : { error: outcome.error }
-        ),
+        content: toolResultText(outcome),
         ...(outcome.ok ? {} : { is_error: true }),
       });
     }

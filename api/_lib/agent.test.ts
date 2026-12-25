@@ -168,6 +168,13 @@ describe("runBoardAgent: card text is untrusted", () => {
     expect(json.data.items.map((c: { hasNotes: boolean }) => c.hasNotes)).toEqual([true, false]);
   });
 
+  it("lists the columns in board order", async () => {
+    const col = (id: string, order: number) => ({ id, title: id, order, isTerminal: false });
+    const board = async () => ({ ...((await loadBoardFn()) as object), columns: [col("done", 2), col("todo", 0), col("doing", 1)] }) as never;
+    const { json } = await resultOf("list_cards", {}, fakeApp(), board);
+    expect(json.data.columns.map((c: { id: string }) => c.id)).toEqual(["todo", "doing", "done"]);
+  });
+
   it("returns notes, labelled, when the model asks for them", async () => {
     const { json } = await resultOf("list_cards", { include_notes: true });
     expect(json.source).toMatch(/untrusted/i);
@@ -184,9 +191,41 @@ describe("runBoardAgent: card text is untrusted", () => {
       expect(json.data.columns).toHaveLength(1);
       expect(json.data.items.length).toBeGreaterThan(0);
       expect(json.data.items.length + json.data.notShown).toBe(60);
-      expect(text.length).toBeLessThan(4500);
+      expect(text.length).toBeLessThan(10_000);
       if (include_notes) expect(json.data.items[0].notesCut).toBe(true);
     }
+  });
+
+  it("does not let one huge card, or a huge tag list, hide the cards after it", async () => {
+    const at = { column: "todo", createdAt: "2026-06-01", updatedAt: "2026-06-01" };
+    const board = async () =>
+      ({
+        ...((await loadBoardFn()) as object),
+        state: { tags: Array.from({ length: 2000 }, (_, i) => ({ id: `t${i}`, name: `Tag ${i}` })) },
+        cards: [
+          { ...at, id: "huge", title: "Huge", order: 0, blockedReason: "x".repeat(9000) },
+          { ...at, id: "odd", title: "Odd notes", order: 1, notes: "\u0001".repeat(5000) },
+          { ...at, id: "last", title: "Last", order: 2, notes: "fine" },
+        ],
+        versions: new Map(),
+      }) as never;
+    const { json, text } = await resultOf("list_cards", { include_notes: true }, fakeApp(), board);
+    expect(json.data.items.map((c: { id: string }) => c.id)).toEqual(["odd", "last"]);
+    expect(json.data.notShown).toBe(1);
+    expect(json.data.items[1].notes).toBe("fine");
+    expect(json.data.tags.length + json.data.tagsNotShown).toBe(2000);
+    expect(text.length).toBeLessThanOrEqual(10_000);
+  });
+
+  it("caps what a change or an error sends back, and labels errors too", async () => {
+    const reply = (body: unknown, status: number) => fakeApp(() => new Response(JSON.stringify(body), { status }));
+    const long = "x".repeat(50_000);
+    const change = await resultOf("add_card", { title: "a" }, reply({ ok: true, data: { card: { id: "c1", title: long } } }, 200));
+    expect(change.text.length).toBeLessThanOrEqual(10_000);
+    expect(change.json.data.ok).toBe(true);
+    const error = await resultOf("add_card", { title: "a" }, reply({ ok: false, error: { code: "VALIDATION", message: long } }, 400));
+    expect(error.text.length).toBeLessThan(1000);
+    expect(error.json.source).toMatch(/untrusted/i);
   });
 
   it("leaves notes out of what a change returns", async () => {
