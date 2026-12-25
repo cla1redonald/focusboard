@@ -126,7 +126,16 @@ fb add "Draft proposal" --column doing --due tomorrow --tag roami
 fb move c-3 doing              # read-then-CAS: 409 if the card changed under you
 fb done c-3
 fb block c-4 --reason "waiting on devops"
+fb edit c-3 --title "Draft the proposal" --due 2026-09-30 --tag roami --untag urgent
+fb edit c-3 --notes none --block-reason none   # none clears a field
+fb archive c-3                 # off the board; restore it from the web app's archive
 ```
+
+`fb edit` changes the title, notes, due date, tags or block reason. `--tag` adds a tag to
+the ones the card has and `--untag` removes one (unlike `tags` in the API's
+`PATCH /api/cards/:id`, which replaces the whole list). `none` clears `--due`, `--notes`
+or `--block-reason`; clearing or changing the block reason does not move the card. Cards
+archived with `fb archive` are restored from the web app, not the CLI.
 
 Flags: `--json` (full IDs, machine-readable), `--quiet`, `--no-color` (NO_COLOR respected).
 

@@ -7,7 +7,7 @@ import { snoozeCommand } from "./commands/snooze.js";
 import { loginCommand, statusCommand, logoutCommand } from "./commands/auth.js";
 import { todayCommand, listCommand, searchCommand, wipCommand } from "./commands/board.js";
 import { focusStartCommand, focusStopCommand, focusStatusCommand, focusHistoryCommand } from "./commands/focus.js";
-import { addCommand, moveCommand, doneCommand, blockCommand } from "./commands/cards.js";
+import { addCommand, moveCommand, doneCommand, blockCommand, editCommand, archiveCommand } from "./commands/cards.js";
 import { shutdownCommand, weekCommand } from "./commands/review.js";
 import { mcpCommand } from "./commands/mcp.js";
 
@@ -42,6 +42,9 @@ function run(action: (...args: never[]) => Promise<void> | void) {
     }
   };
 }
+
+/** Collects a repeatable option into a list. */
+const collect = (v: string, prev: string[]) => [...prev, v];
 
 program
   .command("capture")
@@ -103,7 +106,7 @@ program
   .option("--column <column>", "column id (default backlog)")
   .option("--swimlane <lane>", "work | personal (default work)")
   .option("--due <when>", "today | tomorrow | YYYY-MM-DD")
-  .option("--tag <tag>", "tag name (repeatable)", (v: string, prev: string[]) => [...prev, v], [] as string[])
+  .option("--tag <tag>", "tag name (repeatable)", collect, [] as string[])
   .option("--notes <notes>", "card notes")
   .action(run(addCommand));
 
@@ -127,6 +130,24 @@ program
   .argument("<id>", "card id or c-N alias from fb list")
   .option("--reason <reason>", "why it's blocked (required)")
   .action(run(blockCommand));
+
+program
+  .command("edit")
+  .description("change a card's title, notes, due date, tags or block reason (read-then-CAS; 409 if it changed)")
+  .argument("<id>", "card id or c-N alias from fb list")
+  .option("--title <title>", "new title")
+  .option("--notes <notes>", "new notes (none clears)")
+  .option("--due <when>", "today | tomorrow | YYYY-MM-DD | none (clears)")
+  .option("--tag <tag>", "add a tag (repeatable)", collect, [] as string[])
+  .option("--untag <tag>", "remove a tag (repeatable)", collect, [] as string[])
+  .option("--block-reason <reason>", "why it's blocked (none clears; the card stays in its column)")
+  .action(run(editCommand));
+
+program
+  .command("archive")
+  .description("take a card off the board (restore it from the web app's archive)")
+  .argument("<id>", "card id or c-N alias from fb list")
+  .action(run(archiveCommand));
 
 const focus = program.command("focus").description("focus sessions — protect attention, log outcomes");
 

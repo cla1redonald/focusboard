@@ -364,6 +364,10 @@ export class FocusboardClient {
     return this.request("POST", `/api/cards/${encodeURIComponent(id)}/done`, { version });
   }
 
+  cardArchive(id: string, version: number | null): Promise<{ card: SlimCard & { version: number | null; archived: boolean } }> {
+    return this.request("POST", `/api/cards/${encodeURIComponent(id)}/archive`, { version });
+  }
+
   /**
    * Batch move (Phase 5b): up to 20 moves, validated together server-side,
    * executed as sequential per-card CAS with honest partial results.

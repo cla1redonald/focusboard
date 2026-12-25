@@ -1,9 +1,9 @@
-import { FocusboardClient } from "../client.js";
+import { FocusboardClient, type SlimCard } from "../client.js";
 import { resolveId } from "../aliases.js";
 import { info, isJson, isQuiet, printJson, paint } from "../output.js";
 
 /**
- * Phase 4a — card mutation: fb add | move | done | block.
+ * Phase 4a — card mutation: fb add | move | done | block | edit | archive.
  *
  * Mutations follow the read-then-CAS discipline: fetch the card fresh, send its
  * version with the mutation. If something else changed the card in between, the
@@ -53,10 +53,13 @@ export async function addCommand(
   info(`${paint("✓", "green")} Added "${card.title}" to ${card.column} (${card.swimlane})`);
 }
 
-async function freshVersion(client: FocusboardClient, idOrAlias: string): Promise<{ id: string; version: number | null; title: string }> {
+async function freshVersion(
+  client: FocusboardClient,
+  idOrAlias: string
+): Promise<{ id: string; version: number | null; title: string; card: SlimCard & { archived?: boolean } }> {
   const id = resolveId(idOrAlias);
   const { card } = await client.cardGet(id);
-  return { id, version: card.version, title: card.title };
+  return { id, version: card.version, title: card.title, card };
 }
 
 export async function moveCommand(
@@ -148,4 +151,86 @@ export async function blockCommand(idOrAlias: string, opts: { reason?: string })
     return;
   }
   info(`${paint("■", "red")} Blocked "${title}" — ${reason}`);
+}
+
+/** For fb edit: "none" or a blank value clears the field (null). */
+function textOrClear(raw: string): string | null {
+  const value = raw.trim().toLowerCase();
+  return value === "" || value === "none" ? null : raw;
+}
+
+/** For fb edit: parseDue, plus "none" to clear and a refusal of empty or impossible dates. */
+function dueOrClear(raw: string): string | null {
+  if (raw.toLowerCase() === "none") return null;
+  const date = parseDue(raw);
+  // Date rolls 2026-02-30 over into March, so a real date is one that survives the round trip.
+  const parsed = new Date(`${date}T00:00:00Z`);
+  if (!date || Number.isNaN(parsed.getTime()) || !parsed.toISOString().startsWith(date)) {
+    throw new Error(`Bad due date "${raw}" — use today, tomorrow, YYYY-MM-DD, or none`);
+  }
+  return date;
+}
+
+/** The card's tags plus `add`, minus `remove`, each name once whatever its capitals. */
+function editTags(current: string[], add: string[], remove: string[]): string[] {
+  const missing = remove.find((name) => !current.some((t) => t.toLowerCase() === name.toLowerCase()));
+  if (missing !== undefined) {
+    throw new Error(`The card has no tag "${missing}" — its tags: ${current.join(", ") || "(none)"}`);
+  }
+  const skip = new Set(remove.map((name) => name.toLowerCase()));
+  return [...current, ...add].filter((name) => {
+    const key = name.toLowerCase();
+    if (skip.has(key)) return false;
+    skip.add(key);
+    return true;
+  });
+}
+
+export async function editCommand(
+  idOrAlias: string,
+  opts: { title?: string; notes?: string; due?: string; tag?: string[]; untag?: string[]; blockReason?: string }
+) {
+  const { title, notes, due, tag = [], untag = [], blockReason } = opts;
+  const retag = tag.length > 0 || untag.length > 0;
+  if (!retag && [title, notes, due, blockReason].every((v) => v === undefined)) {
+    throw new Error('Nothing to change — usage: fb edit c-3 --title "New title" (see fb edit --help)');
+  }
+  if (title !== undefined && !title.trim()) throw new Error("The title can't be blank");
+  const both = tag.find((name) => untag.some((u) => u.toLowerCase() === name.toLowerCase()));
+  if (both !== undefined) throw new Error(`Tag "${both}" is in both --tag and --untag — use one`);
+
+  const fields: Parameters<FocusboardClient["cardPatch"]>[2] = {
+    ...(title !== undefined ? { title } : {}),
+    ...(notes !== undefined ? { notes: textOrClear(notes) } : {}),
+    ...(due !== undefined ? { dueDate: dueOrClear(due) } : {}),
+    ...(blockReason !== undefined ? { blockedReason: textOrClear(blockReason) } : {}),
+  };
+
+  const client = new FocusboardClient();
+  const { id, version, title: oldTitle, card: current } = await freshVersion(client, idOrAlias);
+  if (retag) fields.tags = editTags(current.tags, tag, untag);
+  const { card } = await client.cardPatch(id, version, fields);
+
+  if (isJson()) {
+    printJson({ card });
+    return;
+  }
+  const names = { title: "title", notes: "notes", dueDate: "due date", tags: "tags", blockedReason: "block reason" };
+  const changed = Object.keys(fields).map((key) => names[key as keyof typeof names]);
+  const renamed = card.title !== oldTitle ? ` → "${card.title}"` : "";
+  info(`${paint("✓", "green")} Edited "${oldTitle}"${renamed} — changed ${changed.join(", ")}`);
+}
+
+export async function archiveCommand(idOrAlias: string) {
+  const client = new FocusboardClient();
+  const { id, version, title, card: current } = await freshVersion(client, idOrAlias);
+  // An archived card needs no request: report it as it was read.
+  const { card } = current.archived ? { card: current } : await client.cardArchive(id, version);
+
+  if (isJson()) {
+    printJson({ card });
+    return;
+  }
+  const done = current.archived ? `"${title}" is already archived` : `${paint("✓", "green")} Archived "${title}"`;
+  info(`${done} — you can restore it from the archive in the web app`);
 }
