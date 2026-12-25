@@ -175,6 +175,7 @@ The app uses React's `useReducer` with a custom wrapper for undo/redo support:
 | Settings | `SET_SETTINGS` |
 | History | `UNDO`, `REDO` |
 | Bulk | `IMPORT_STATE`, `APPLY_AUTO_PRIORITIES` |
+| From the server | `LOAD_CLOUD_STATE`, `APPLY_REMOTE_CARDS`, `APPLY_REMOTE_BOARD` |
 
 ### State Flow
 

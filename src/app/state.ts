@@ -54,6 +54,7 @@ type Action =
   | { type: "DELETE_TAG_CATEGORY"; id: string }
   | { type: "REORDER_TAG_CATEGORIES"; categories: TagCategory[] }
   | { type: "IMPORT_STATE"; state: AppState }
+  | { type: "LOAD_CLOUD_STATE"; state: AppState }
   | { type: "APPLY_REMOTE_CARDS"; upserts: Card[]; removes: string[] }
   | { type: "APPLY_REMOTE_BOARD"; board: NonCardState }
   | { type: "APPLY_AUTO_PRIORITIES" }
@@ -545,6 +546,12 @@ function appReducer(state: AppState, action: Action): AppState {
       return action.state;
     }
 
+    // The board as the server has it, loaded at startup. Same result as
+    // IMPORT_STATE; historyReducer treats it differently (never undoable).
+    case "LOAD_CLOUD_STATE": {
+      return action.state;
+    }
+
     // External per-card changes (realtime from the cards table, or
     // accept-theirs conflict resolution after a CAS miss). Replaces matching
     // local cards wholesale and appends cards we've never seen — board
@@ -697,6 +704,22 @@ function appReducer(state: AppState, action: Action): AppState {
   }
 }
 
+type RemoteAction = Extract<Action, { type: "APPLY_REMOTE_CARDS" | "APPLY_REMOTE_BOARD" }>;
+
+/** True when a remote change matches what the board already shows. */
+function isRemoteNoOp(state: AppState, action: RemoteAction): boolean {
+  if (action.type === "APPLY_REMOTE_BOARD") {
+    // JSON.stringify drops the undefined key, leaving the non-card state.
+    return JSON.stringify({ ...state, cards: undefined }) === JSON.stringify(action.board);
+  }
+  const byId = new Map(state.cards.map((c) => [c.id, c]));
+  if (action.removes.some((id) => byId.has(id))) return false;
+  return action.upserts.every((c) => {
+    const current = byId.get(c.id);
+    return current !== undefined && JSON.stringify(current) === JSON.stringify(c);
+  });
+}
+
 function historyReducer(historyState: HistoryState, action: Action): HistoryState {
   const { past, present, future } = historyState;
 
@@ -720,6 +743,26 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
       present: next,
       future: newFuture,
     };
+  }
+
+  // What the server holds is not a step the user took, so it must never be
+  // undoable. Saving is a diff against the server: undoing back to a state
+  // from before the cloud load would send a delete for every card that state
+  // lacks.
+  if (action.type === "LOAD_CLOUD_STATE") {
+    return { past: [], present: action.state, future: [] };
+  }
+
+  // Remote changes (another device, the API, an agent) are applied to every
+  // state in the history as well as the present. Otherwise undoing a later
+  // local step would restore a snapshot from before the remote change, and
+  // the save would delete the remote card or revert the remote edit.
+  if (action.type === "APPLY_REMOTE_CARDS" || action.type === "APPLY_REMOTE_BOARD") {
+    // An echo of our own save changes nothing: leave the history alone, so
+    // undoing the step that was just saved still works.
+    if (isRemoteNoOp(present, action)) return historyState;
+    const apply = (s: AppState) => appReducer(s, action);
+    return { past: past.map(apply), present: apply(present), future: future.map(apply) };
   }
 
   // For all other actions, apply to present and add to history
@@ -802,12 +845,12 @@ export function useAppState(userId?: string | null) {
       if (!isMounted) return;
       if (cloudState && !hasLoadedFromCloud.current) {
         hasLoadedFromCloud.current = true;
-        dispatch({ type: "IMPORT_STATE", state: cloudState });
+        dispatch({ type: "LOAD_CLOUD_STATE", state: cloudState });
       }
       // Mark the load attempted regardless of outcome. From this point on
       // the save effect is free to queue cloud writes. Anything that was
       // queued before (e.g. the initial empty default state from mount)
-      // is discarded, otherwise it would race ahead of IMPORT_STATE and
+      // is discarded, otherwise it would race ahead of LOAD_CLOUD_STATE and
       // overwrite real cloud data with an empty board on every fresh
       // device sign-in.
       cancelPendingSaveToSupabase();
@@ -851,7 +894,7 @@ export function useAppState(userId?: string | null) {
       return;
     }
 
-    // Save to Supabase (debounced). External updates (IMPORT_STATE from the
+    // Save to Supabase (debounced). External updates (LOAD_CLOUD_STATE from the
     // cloud load, APPLY_REMOTE_*) queue a save too — that's deliberate: the
     // save is a DIFF against the last-seen server state, so an externally
     // sourced state diffs to nothing, while re-queueing replaces any stale
@@ -889,6 +932,16 @@ export function useAppState(userId?: string | null) {
     const handleKeyDown = (e: KeyboardEvent) => {
       const isMod = e.metaKey || e.ctrlKey;
       if (!isMod) return;
+
+      // In a text box, Cmd+Z belongs to the browser: it undoes typing. Taking
+      // it here would undo a board change the user is not looking at.
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+      ) {
+        return;
+      }
 
       if (e.key === "z" && !e.shiftKey) {
         e.preventDefault();

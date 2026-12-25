@@ -151,6 +151,12 @@ async function doSaveStateToSupabase(state: AppState): Promise<boolean> {
   const { data: { user } } = await client.auth.getUser();
   if (!user) return false;
 
+  // No snapshot means the load never succeeded, so we do not know what the
+  // server holds. Write nothing: saving the blob here would replace the
+  // server's columns, tags and settings with this browser's copy or the
+  // defaults. (A new user with no board yet has an empty snapshot, not null.)
+  if (!cardSnapshot) return false;
+
   let allOk = true;
 
   // 1. Non-card state → the blob, cards key stripped, only when it changed.
@@ -169,11 +175,8 @@ async function doSaveStateToSupabase(state: AppState): Promise<boolean> {
     }
   }
 
-  // 2. Cards → per-row diff. No snapshot (load never succeeded) → skip card
-  // writes entirely; we cannot safely diff. Deliberately false even when the
-  // blob saved fine: the cards were NOT synced.
+  // 2. Cards → per-row diff against the snapshot.
   const snap = cardSnapshot;
-  if (!snap) return false;
 
   const seen = new Set<string>();
   const inserts: { card: Card; json: string }[] = [];

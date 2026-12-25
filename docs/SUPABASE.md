@@ -635,6 +635,13 @@ ALTER PUBLICATION supabase_realtime ADD TABLE app_state;
 - Columns, settings, tags, and the daily plan are saved as a blob, debounced (~1 second).
 - Realtime on `app_state` propagates these changes to other devices (functional only since `20260610120000`).
 
+### Undo and server state
+The web client saves a diff against what the server last sent, so restoring an old local state deletes whatever that state lacks. Undo must therefore never reach behind server data:
+- The startup cloud load (`LOAD_CLOUD_STATE`) clears the undo history. It is not an undo step.
+- Realtime changes (`APPLY_REMOTE_CARDS`, `APPLY_REMOTE_BOARD`) are applied to every state in the undo history as well as the current one, so undoing a later local step keeps them. An echo of the client's own save is ignored.
+- A board imported by hand in Settings (`IMPORT_STATE`) is still an undo step.
+- If the startup load fails, the client writes nothing to the server for that session: no card rows and no `app_state` blob.
+
 ### Captures & focus sessions
 - `capture_queue` changes push to the Capture Inbox via realtime.
 - `focus_sessions` is append-only: insert on start, single-row update on stop; `focus_sessions_one_active_idx` enforces one active session per user at the database level.

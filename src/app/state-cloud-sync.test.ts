@@ -123,4 +123,159 @@ describe("useAppState ↔ Supabase sync", () => {
       expect(cancelMock).toHaveBeenCalled();
     });
   });
+
+  // Saving is a diff against the server, so any undo that restores a state
+  // from before a cloud load or a remote change deletes or reverts server data.
+  describe("undo never reaches behind what the server sent", () => {
+    type Handlers = {
+      onCards: (change: { upserts: AppState["cards"]; removes: string[] }) => void;
+      onBoard: (board: Omit<AppState, "cards">) => void;
+    };
+
+    async function mountWithCloud(cloud: AppState | null) {
+      let handlers: Handlers | null = null;
+      vi.doMock("./supabase", () => ({
+        supabase: { auth: { getUser: vi.fn() }, from: vi.fn() },
+        isSupabaseConfigured: () => true,
+      }));
+      vi.doMock("./sync", () => ({
+        loadStateFromSupabase: vi.fn(async () => cloud),
+        saveStateToSupabase: vi.fn(async () => true),
+        debouncedSaveToSupabase: vi.fn(),
+        flushSaveToSupabase: vi.fn(),
+        cancelPendingSaveToSupabase: vi.fn(),
+        subscribeToBoardChanges: vi.fn((_userId: string, h: Handlers) => {
+          handlers = h;
+          return () => {};
+        }),
+        debouncedSaveMetricsToSupabase: vi.fn(),
+      }));
+      const { useAppState } = await import("./state");
+      const hook = renderHook(() => useAppState("user-z"));
+      if (cloud) {
+        await waitFor(() => expect(hook.result.current.state.cards).toHaveLength(cloud.cards.length));
+      }
+      await waitFor(() => expect(handlers).not.toBeNull());
+      return { hook, remote: () => handlers! };
+    }
+
+    const pressUndo = (target: EventTarget = window) =>
+      act(() => {
+        target.dispatchEvent(new KeyboardEvent("keydown", { key: "z", metaKey: true, bubbles: true }));
+      });
+
+    const remoteCard = {
+      id: "remote-card",
+      title: "Added by an agent",
+      column: "todo",
+      order: 5,
+      createdAt: "2026-12-25T00:00:00Z",
+      updatedAt: "2026-12-25T00:00:00Z",
+    };
+
+    it("Cmd+Z right after the cloud load changes nothing", async () => {
+      const { hook } = await mountWithCloud(cloudCardsState);
+      expect(hook.result.current.canUndo).toBe(false);
+
+      pressUndo();
+
+      expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
+    });
+
+    it("the Undo button's action right after the cloud load changes nothing", async () => {
+      const { hook } = await mountWithCloud(cloudCardsState);
+
+      act(() => hook.result.current.dispatch({ type: "UNDO" }));
+
+      expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
+    });
+
+    it("undoing a local step keeps a card that arrived from elsewhere after it", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
+      act(() => remote().onCards({ upserts: [remoteCard], removes: [] }));
+      expect(hook.result.current.state.cards).toHaveLength(3);
+
+      pressUndo();
+
+      // Only the local add is undone.
+      expect(hook.result.current.state.cards.map((c) => c.id).sort()).toEqual(["cloud-card-1", "remote-card"]);
+    });
+
+    it("a card that arrives from elsewhere is not itself an undo step", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+
+      act(() => remote().onCards({ upserts: [remoteCard], removes: [] }));
+      expect(hook.result.current.canUndo).toBe(false);
+
+      pressUndo();
+
+      expect(hook.result.current.state.cards).toHaveLength(2);
+    });
+
+    it("undoing a local step does not bring back a card deleted elsewhere", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
+      act(() => remote().onCards({ upserts: [], removes: ["cloud-card-1"] }));
+
+      pressUndo();
+
+      expect(hook.result.current.state.cards).toHaveLength(0);
+    });
+
+    it("undoing a local step keeps columns and settings changed elsewhere", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+      const { cards: _cards, ...board } = cloudCardsState;
+      void _cards;
+
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
+      act(() => remote().onBoard({ ...board, columns: board.columns.slice(0, 3) }));
+
+      pressUndo();
+
+      expect(hook.result.current.state.columns).toHaveLength(3);
+      expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
+    });
+
+    it("an echo of our own save leaves the undo step in place", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
+      const mine = hook.result.current.state.cards.find((c) => c.title === "Mine")!;
+      act(() => remote().onCards({ upserts: [structuredClone(mine)], removes: [] }));
+
+      pressUndo();
+
+      expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
+    });
+
+    it("Cmd+Z in a text box is left to the browser", async () => {
+      const { hook } = await mountWithCloud(cloudCardsState);
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
+
+      const input = document.createElement("input");
+      document.body.appendChild(input);
+      const event = new KeyboardEvent("keydown", { key: "z", metaKey: true, bubbles: true, cancelable: true });
+      act(() => {
+        input.dispatchEvent(event);
+      });
+      input.remove();
+
+      expect(event.defaultPrevented).toBe(false);
+      expect(hook.result.current.state.cards).toHaveLength(2);
+    });
+
+    it("a board imported by hand from Settings can still be undone", async () => {
+      const { hook } = await mountWithCloud(cloudCardsState);
+
+      act(() => hook.result.current.dispatch({ type: "IMPORT_STATE", state: { ...cloudCardsState, cards: [] } }));
+      expect(hook.result.current.state.cards).toHaveLength(0);
+
+      pressUndo();
+
+      expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
+    });
+  });
 });

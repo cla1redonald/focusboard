@@ -276,6 +276,9 @@ describe("loadStateFromSupabase", () => {
     expect(db.calls.cardInserts).toHaveLength(0);
     expect(db.calls.cardUpdates).toHaveLength(0);
     expect(db.calls.cardDeletes).toHaveLength(0);
+    // Nor the blob: this browser's columns, tags and settings must not
+    // replace the server's when we never saw the server's copy.
+    expect(db.calls.blobUpserts).toHaveLength(0);
 
     consoleSpy.mockRestore();
   });
