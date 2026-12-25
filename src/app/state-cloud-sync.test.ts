@@ -291,6 +291,94 @@ describe("useAppState ↔ Supabase sync", () => {
       expect(cards.some((c) => c.id === "remote-card")).toBe(true);
     });
 
+    it("undoing a local step keeps a remote edit to another card", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+      const original = hook.result.current.state.cards[0]!;
+
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
+      act(() =>
+        remote().onCards({
+          upserts: [{ ...original, title: "Renamed elsewhere", updatedAt: "2026-12-25T10:00:00Z" }],
+          removes: [],
+        })
+      );
+
+      pressUndo();
+
+      const cards = hook.result.current.state.cards;
+      expect(cards.map((c) => c.id)).toEqual(["cloud-card-1"]);
+      expect(cards[0]!.title).toBe("Renamed elsewhere");
+    });
+
+    it("a remote edit to one field leaves a local edit to another field undoable", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+      const original = hook.result.current.state.cards[0]!;
+
+      act(() => hook.result.current.dispatch({ type: "UPDATE_CARD", card: { ...original, title: "Title edited here" } }));
+      const edited = hook.result.current.state.cards[0]!;
+      // Elsewhere, someone adds notes to the card as it now stands.
+      act(() =>
+        remote().onCards({
+          upserts: [reordered({ ...edited, notes: "Notes added elsewhere", updatedAt: "2026-12-25T10:00:00Z" })],
+          removes: [],
+        })
+      );
+
+      pressUndo();
+
+      const card = hook.result.current.state.cards[0]!;
+      expect(card.title).toBe("Real cloud card");
+      expect(card.notes).toBe("Notes added elsewhere");
+    });
+
+    it("a late echo of an earlier save is dropped, and every local step can still be undone", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+      const original = hook.result.current.state.cards[0]!;
+
+      act(() => hook.result.current.dispatch({ type: "UPDATE_CARD", card: { ...original, title: "Second" } }));
+      const second = hook.result.current.state.cards[0]!;
+      act(() => hook.result.current.dispatch({ type: "UPDATE_CARD", card: { ...second, title: "Third" } }));
+
+      // The echo of the save of "Second" arrives after the edit to "Third".
+      act(() => remote().onCards({ upserts: [reordered(second)], removes: [] }));
+      expect(hook.result.current.state.cards[0]!.title).toBe("Third");
+
+      pressUndo();
+      expect(hook.result.current.state.cards[0]!.title).toBe("Second");
+      pressUndo();
+      expect(hook.result.current.state.cards[0]!.title).toBe("Real cloud card");
+    });
+
+    it("a card deleted here and elsewhere does not come back on undo", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+
+      act(() => hook.result.current.dispatch({ type: "DELETE_CARD", id: "cloud-card-1" }));
+      expect(hook.result.current.state.cards).toHaveLength(0);
+      act(() => remote().onCards({ upserts: [], removes: ["cloud-card-1"] }));
+
+      pressUndo();
+
+      expect(hook.result.current.state.cards).toHaveLength(0);
+    });
+
+    it("a remote settings change leaves a local column change undoable", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+      const before = hook.result.current.state;
+
+      act(() => hook.result.current.dispatch({ type: "REORDER_COLUMNS", columns: [...before.columns].reverse() }));
+      const { cards: _cards, ...boardNow } = hook.result.current.state;
+      void _cards;
+      act(() =>
+        remote().onBoard({ ...boardNow, settings: { ...boardNow.settings, celebrations: !boardNow.settings.celebrations } })
+      );
+
+      pressUndo();
+
+      const after = hook.result.current.state;
+      expect(after.columns.map((c) => c.id)).toEqual(before.columns.map((c) => c.id));
+      expect(after.settings.celebrations).toBe(!before.settings.celebrations);
+    });
+
     it("Cmd+Z in a text box is left to the browser", async () => {
       const { hook } = await mountWithCloud(cloudCardsState);
       act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));

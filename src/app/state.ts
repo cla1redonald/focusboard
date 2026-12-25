@@ -704,8 +704,6 @@ function appReducer(state: AppState, action: Action): AppState {
   }
 }
 
-type RemoteAction = Extract<Action, { type: "APPLY_REMOTE_CARDS" | "APPLY_REMOTE_BOARD" }>;
-
 /**
  * JSON with object keys sorted, for comparing values. The server stores cards
  * as jsonb, which does not keep key order, so a card that comes back from our
@@ -719,23 +717,111 @@ function stableJson(value: unknown): string {
   );
 }
 
-/**
- * The part of a remote change that differs from what the board already shows,
- * or null when all of it is an echo of our own save.
- */
-function genuineRemoteChange(state: AppState, action: RemoteAction): RemoteAction | null {
-  if (action.type === "APPLY_REMOTE_BOARD") {
-    // JSON.stringify drops the undefined key, leaving the non-card state.
-    return stableJson({ ...state, cards: undefined }) === stableJson(action.board) ? null : action;
+const sameValue = (a: unknown, b: unknown): boolean => stableJson(a) === stableJson(b);
+
+/** Copies onto `target` only the top-level fields in which `after` differs from `before`. */
+function applyFieldChanges<T extends object>(target: T, before: T, after: T): T {
+  const out = { ...target } as Record<string, unknown>;
+  const from = before as Record<string, unknown>;
+  const to = after as Record<string, unknown>;
+  for (const key of new Set([...Object.keys(from), ...Object.keys(to)])) {
+    if (sameValue(from[key], to[key])) continue;
+    if (key in to) out[key] = to[key];
+    else delete out[key];
   }
-  const byId = new Map(state.cards.map((c) => [c.id, c]));
-  const upserts = action.upserts.filter((c) => {
-    const current = byId.get(c.id);
-    return current === undefined || stableJson(current) !== stableJson(c);
+  return out as T;
+}
+
+function boardOf(state: AppState): NonCardState {
+  const board: Partial<AppState> = { ...state };
+  delete board.cards;
+  return board as NonCardState;
+}
+
+// Changes from the server (another device, the API, an agent) are not steps
+// the user took, so they never become undo steps. They are folded into every
+// state in the undo history instead. Saving is a diff against the server:
+// without this, undoing a later local step would restore a state from before
+// the remote change, and the save would delete the remote card or revert the
+// remote edit.
+//
+// Three rules keep the user's own undo steps intact while doing so:
+//   1. An echo of our own save (the same values as the board shows now) is not
+//      folded in, or the step that was just saved could not be undone.
+//   2. A late echo (the same values as an earlier state in the history) is
+//      dropped altogether: the board has moved on since that save.
+//   3. A real remote edit is folded in field by field. Only the fields the
+//      remote edit changed are copied into earlier states, so an unrelated
+//      local edit to the same card can still be undone.
+
+function applyRemoteCards(history: HistoryState, action: Extract<Action, { type: "APPLY_REMOTE_CARDS" }>): HistoryState {
+  const { past, present, future } = history;
+  const snapshots = [...past, ...future];
+  const presentById = new Map(present.cards.map((c) => [c.id, c]));
+  const inSnapshots = (id: string) => snapshots.some((s) => s.cards.some((c) => c.id === id));
+
+  const forPresent: Card[] = [];
+  const edits: { before: Card | undefined; after: Card; isNew: boolean }[] = [];
+  for (const card of action.upserts) {
+    const current = presentById.get(card.id);
+    if (current && sameValue(current, card)) {
+      forPresent.push(card); // rule 1
+      continue;
+    }
+    const lateEcho = snapshots.some((s) => {
+      const earlier = s.cards.find((c) => c.id === card.id);
+      return earlier !== undefined && sameValue(earlier, card);
+    });
+    if (lateEcho) continue; // rule 2
+    forPresent.push(card);
+    edits.push({ before: current, after: card, isNew: !current && !inSnapshots(card.id) });
+  }
+
+  const removeSet = new Set(action.removes);
+  const fold = (state: AppState): AppState => {
+    let cards = state.cards.filter((c) => !removeSet.has(c.id));
+    let changed = cards.length !== state.cards.length;
+    for (const edit of edits) {
+      const index = cards.findIndex((c) => c.id === edit.after.id);
+      if (index >= 0) {
+        const existing = cards[index]!;
+        cards = [...cards];
+        cards[index] = edit.before ? applyFieldChanges(existing, edit.before, edit.after) : edit.after; // rule 3
+        changed = true;
+      } else if (edit.isNew) {
+        // A card this client has never held: it belongs in every state. A card
+        // that is missing here because the user created or deleted it locally
+        // stays missing, so that step can still be undone.
+        cards = [edit.after, ...cards];
+        changed = true;
+      }
+    }
+    return changed ? { ...state, cards } : state;
+  };
+
+  const touchesPresent = forPresent.length > 0 || action.removes.some((id) => presentById.has(id));
+  const newPresent = touchesPresent
+    ? appReducer(present, { type: "APPLY_REMOTE_CARDS", upserts: forPresent, removes: action.removes })
+    : present;
+  const newPast = past.map(fold);
+  const newFuture = future.map(fold);
+  const historyChanged = newPast.some((s, i) => s !== past[i]) || newFuture.some((s, i) => s !== future[i]);
+  if (!touchesPresent && !historyChanged) return history;
+  return { past: newPast, present: newPresent, future: newFuture };
+}
+
+function applyRemoteBoard(history: HistoryState, action: Extract<Action, { type: "APPLY_REMOTE_BOARD" }>): HistoryState {
+  const { past, present, future } = history;
+  const current = boardOf(present);
+  if (sameValue(current, action.board)) {
+    return { past, present: appReducer(present, action), future }; // rule 1
+  }
+  if ([...past, ...future].some((s) => sameValue(boardOf(s), action.board))) return history; // rule 2
+  const fold = (state: AppState): AppState => ({
+    ...applyFieldChanges(boardOf(state), current, action.board), // rule 3
+    cards: state.cards,
   });
-  const removes = action.removes.filter((id) => byId.has(id));
-  if (upserts.length === 0 && removes.length === 0) return null;
-  return { type: "APPLY_REMOTE_CARDS", upserts, removes };
+  return { past: past.map(fold), present: appReducer(present, action), future: future.map(fold) };
 }
 
 function historyReducer(historyState: HistoryState, action: Action): HistoryState {
@@ -771,20 +857,8 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
     return { past: [], present: action.state, future: [] };
   }
 
-  // Remote changes (another device, the API, an agent) are applied to every
-  // state in the history as well as the present. Otherwise undoing a later
-  // local step would restore a snapshot from before the remote change, and
-  // the save would delete the remote card or revert the remote edit.
-  if (action.type === "APPLY_REMOTE_CARDS" || action.type === "APPLY_REMOTE_BOARD") {
-    // The present takes the whole change. The history takes only the part
-    // that is not an echo of our own save: an echoed card must not be written
-    // into earlier states, or the step that was just saved could not be undone.
-    const newPresent = appReducer(present, action);
-    const genuine = genuineRemoteChange(present, action);
-    if (!genuine) return { past, present: newPresent, future };
-    const apply = (s: AppState) => appReducer(s, genuine);
-    return { past: past.map(apply), present: newPresent, future: future.map(apply) };
-  }
+  if (action.type === "APPLY_REMOTE_CARDS") return applyRemoteCards(historyState, action);
+  if (action.type === "APPLY_REMOTE_BOARD") return applyRemoteBoard(historyState, action);
 
   // For all other actions, apply to present and add to history
   const newPresent = appReducer(present, action);

@@ -638,9 +638,13 @@ ALTER PUBLICATION supabase_realtime ADD TABLE app_state;
 ### Undo and server state
 The web client saves a diff against what the server last sent, so restoring an old local state deletes whatever that state lacks. Undo must therefore never reach behind server data:
 - The startup cloud load (`LOAD_CLOUD_STATE`) clears the undo history. It is not an undo step.
-- Realtime changes (`APPLY_REMOTE_CARDS`, `APPLY_REMOTE_BOARD`) are applied to every state in the undo history as well as the current one, so undoing a later local step keeps them. An echo of the client's own save is ignored.
+- Realtime changes (`APPLY_REMOTE_CARDS`, `APPLY_REMOTE_BOARD`) are folded into every state in the undo history as well as the current one, so undoing a later local step keeps them. Three rules protect the user's own undo steps while doing so:
+  - An echo of the client's own save (the same values as the board shows now, in any key order) is not folded into the history.
+  - A late echo (the same values as an earlier state in the history) is dropped.
+  - A real remote edit is folded in field by field: only the fields it changed are copied into earlier states, and a card the user deleted locally is not put back.
 - A board imported by hand in Settings (`IMPORT_STATE`) is still an undo step.
-- If the startup load fails, the client writes nothing to the server for that session: no card rows and no `app_state` blob.
+- If a load fails (including finding no signed-in user), the client writes nothing to the server until a later load succeeds: no card rows and no `app_state` blob.
+- The diff snapshot belongs to the account it was loaded for. Each load clears it first, a save for any other account is refused, a save stops before any card write if a load replaced the snapshot while it ran, and an older load that finishes after a newer one is discarded.
 
 ### Captures & focus sessions
 - `capture_queue` changes push to the Capture Inbox via realtime.

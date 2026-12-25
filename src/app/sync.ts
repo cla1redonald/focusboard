@@ -64,20 +64,28 @@ export function resetCloudSyncState(): void {
 
 // Load app state from Supabase: non-card state from the app_state blob, cards
 // from the cards table. Initializes the diff snapshot as a side effect.
+let loadGeneration = 0;
+
 export async function loadStateFromSupabase(): Promise<AppState | null> {
   if (!supabase) return null;
 
+  // Forget what an earlier load saw (possibly for another account) before
+  // asking again, so a load that fails at any point, including finding no
+  // signed-in user, leaves writes switched off.
+  const generation = ++loadGeneration;
+  resetCloudSyncState();
+
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return null;
-
-  // Forget what an earlier load saw (possibly for another account) before
-  // asking again, so a failed load always leaves writes switched off.
-  resetCloudSyncState();
 
   const [blobRes, cardsRes] = await Promise.all([
     supabase.from("app_state").select("state").eq("user_id", user.id).maybeSingle(),
     supabase.from("cards").select("id, card_json, version").eq("user_id", user.id),
   ]);
+
+  // A newer load started while this one was waiting. Its result is the one
+  // that counts: do not overwrite its snapshot with this older answer.
+  if (generation !== loadGeneration) return null;
 
   if (blobRes.error || cardsRes.error) {
     // A failed QUERY (vs. a missing row) means we don't know the server state;

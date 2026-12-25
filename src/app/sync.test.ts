@@ -320,8 +320,7 @@ describe("the snapshot belongs to one account", () => {
     const sync = await importSyncWith(db);
     const loaded = await sync.loadStateFromSupabase();
 
-    // The blob write is the save's first await. Clear the sync state during
-    // it, as a fresh load does.
+    // The blob write is the save's first await. Run a fresh load during it.
     const original = db.supabase.from.getMockImplementation()!;
     db.supabase.from.mockImplementation((table: string) => {
       const builder = original(table);
@@ -330,7 +329,7 @@ describe("the snapshot belongs to one account", () => {
       return {
         ...blobTable,
         upsert: async (row: Record<string, unknown>) => {
-          sync.resetCloudSyncState();
+          await sync.loadStateFromSupabase();
           return blobTable.upsert(row);
         },
       };
@@ -346,6 +345,43 @@ describe("the snapshot belongs to one account", () => {
     expect(db.calls.blobUpserts).toHaveLength(1);
     expect(db.calls.cardDeletes).toHaveLength(0);
     expect(db.rows.has("a-card")).toBe(true);
+  });
+
+  it("a load that finds no signed-in user clears the earlier snapshot", async () => {
+    const db = makeDb({ blob: nonCardsOf(baseState), rows: [{ id: "a-card", card_json: makeCard("a-card"), version: 1 }] });
+    const sync = await importSyncWith(db);
+    expect(await sync.loadStateFromSupabase()).not.toBeNull();
+
+    // The session lapses for one load, then the same user is back.
+    db.supabase.auth.getUser.mockResolvedValueOnce({ data: { user: null } });
+    expect(await sync.loadStateFromSupabase()).toBeNull();
+
+    expect(await sync.saveStateToSupabase({ ...baseState, cards: [] })).toBe(false);
+    expect(db.calls.blobUpserts).toHaveLength(0);
+    expect(db.calls.cardDeletes).toHaveLength(0);
+  });
+
+  it("an older load that finishes last does not replace the newer load's snapshot", async () => {
+    const db = makeDb({ blob: nonCardsOf(baseState), rows: [{ id: "b-card", card_json: makeCard("b-card"), version: 1 }] });
+    const sync = await importSyncWith(db);
+
+    // Load for account A starts and waits on getUser.
+    let releaseA: (v: unknown) => void = () => {};
+    db.supabase.auth.getUser.mockReturnValueOnce(new Promise((res) => { releaseA = res; }));
+    const loadA = sync.loadStateFromSupabase();
+
+    // Account B signs in, and its load runs to the end first.
+    db.supabase.auth.getUser.mockResolvedValue({ data: { user: { id: "user-b" } } });
+    expect(await sync.loadStateFromSupabase()).not.toBeNull();
+
+    releaseA({ data: { user: { id: "user-a" } } });
+    expect(await loadA).toBeNull();
+
+    // B can still save: the snapshot is still B's.
+    const edited = { ...baseState, cards: [makeCard("b-card")], settings: { ...baseState.settings, celebrations: !baseState.settings.celebrations } };
+    expect(await sync.saveStateToSupabase(edited)).toBe(true);
+    expect(db.calls.blobUpserts).toHaveLength(1);
+    expect(db.calls.blobUpserts[0]).toMatchObject({ user_id: "user-b" });
   });
 
   it("a save for another account is refused when no load ran for it", async () => {
