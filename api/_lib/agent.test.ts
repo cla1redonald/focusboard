@@ -206,6 +206,18 @@ describe("runBoardAgent: card text is untrusted", () => {
     expect(json.data.items[0].notesCut).toBeUndefined();
   });
 
+  it("reads one card by id, and says so when its notes are over the limit", async () => {
+    const card = (id: string, length: number) => ({ id, title: "Same", column: "todo", order: 0, notes: "n".repeat(length), createdAt: "2026-06-01", updatedAt: "2026-06-01" });
+    const board = async () => ({ ...((await loadBoardFn()) as object), cards: [card("c1", 3000), card("c2", 6000)] }) as never;
+    const read = async (card_id: string) => (await resultOf("list_cards", { card_id, include_notes: true }, fakeApp(), board)).json.data.items;
+    const [whole] = await read("c1");
+    expect(whole).toMatchObject({ id: "c1", notes: "n".repeat(3000) });
+    expect(whole.notesCut).toBeUndefined();
+    const [cut] = await read("c2");
+    expect(cut).toMatchObject({ id: "c2", notesCut: true });
+    expect(cut.notes).toHaveLength(5000);
+  });
+
   it("does not let one huge card, or a huge tag list, hide the cards after it", async () => {
     const at = { column: "todo", createdAt: "2026-06-01", updatedAt: "2026-06-01" };
     const board = async () =>
