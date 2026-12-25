@@ -2,7 +2,7 @@
 // Factory evidence gate (no LLM, no secrets). The CI half of the factory's scope fence and test freeze.
 //
 // On a factory/* branch it checks, from git and by running the tests in a scratch copy, that:
-//   1. every changed file is one this run's plan names, and none is protected
+//   1. every changed file is one this run's plan names, or an existing doc the review found out of date, and none is protected
 //   2. the tests are the ones committed before the code
 //   3. each test file that proves a criterion FAILS without the code and PASSES with it, and for every criterion a test should
 //      prove, a test carrying that criterion's ID really ran and passed
@@ -18,7 +18,7 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { isProtected, names, readJunit, ruleFor, testCommand } from './factory-rules.mjs';
+import { isPlainDoc, isProtected, names, readJunit, ruleFor, testCommand } from './factory-rules.mjs';
 
 const [dir, baseRef, branch] = process.argv.slice(2);
 const git = (...a) => { const r = spawnSync('git', ['-C', dir, '-c', 'core.quotePath=false', ...a], { maxBuffer: 1 << 28 }); return { ok: r.status === 0, out: r.stdout.toString(), err: r.stderr.toString() }; };
@@ -47,12 +47,15 @@ const config = json(run.base, 'factory.config.json');
 const guards = [config, json(baseRef, 'factory.config.json')];
 
 // 1. Scope. Compared with where the base branch and this one last met, so merging main in stays clean.
-const allowed = new Set(run.threads.flatMap((t) => [...t.files, ...t.tests])), evidence = [`.factory/${id}/run.json`, `.factory/${id}/spec.md`];
+const docs = run.docs ?? [];
+if (!Array.isArray(docs) || !docs.every((p) => plain(p) && guards.every((c) => isPlainDoc(p, c)))) fail('run.json: docs may only list plain docs.');
+for (const p of docs) if (!git('cat-file', '-e', `${run.base}:${p}`).ok || !git('cat-file', '-e', `HEAD:${p}`).ok) fail(`run.json: ${p} is listed as a corrected doc, so it must exist before and after.`);
+const allowed = new Set([...run.threads.flatMap((t) => [...t.files, ...t.tests]), ...docs]), evidence = [`.factory/${id}/run.json`, `.factory/${id}/spec.md`];
 const mergeBase = must('merge-base', baseRef, 'HEAD').trim();
 const changed = must('diff', '--name-only', '--no-renames', '-z', mergeBase, 'HEAD').split('\0').filter(Boolean);
 const outside = changed.filter((p) => !evidence.includes(p)).filter((p) => !allowed.has(p) || guards.some((c) => isProtected(p, c)));
 if (outside.length) fail(`Changed outside this run's plan: ${outside.join(', ')}`);
-say(`- Scope: ${changed.length} files changed, all in this run's plan.`);
+say(`- Scope: ${changed.length} files changed, all in this run's plan${docs.length ? ` or docs corrected after review: ${docs.join(', ')}` : ''}.`);
 
 // 2. Freeze.
 const blob = (ref, p) => must('ls-tree', '-z', ref, '--', p).split(/\s+/)[2] ?? null;
