@@ -5,8 +5,6 @@ import type { VercelRequest, VercelResponse } from "@vercel/node";
  * Includes production, preview, and local development
  */
 const ALLOWED_ORIGINS = [
-  "https://focusboard.vercel.app",
-  "https://focusboard-alpha.vercel.app",
   "http://localhost:5173",
   "http://localhost:3000",
 ];
