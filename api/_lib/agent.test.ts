@@ -317,15 +317,15 @@ describe("runBoardAgent: large columns", () => {
     expect(calls).toBeLessThanOrEqual(7);
   });
 
-  it("misses no card when equal-order cards come back in another row order between pages", async () => {
+  it("misses no card when the board changes between pages", async () => {
     const seen: string[] = [];
-    let loads = 0;
-    const loadBoardFn = async () => {
-      const board = boardOf(100) as { cards: { order: number }[] };
-      board.cards.forEach((c) => (c.order = 0));
-      if (loads++ % 2) board.cards.reverse();
-      return board as never;
-    };
+    const board = boardOf(100) as { cards: { order: number }[] };
+    // Every read finds the first card moved to the end, as if someone were dragging cards.
+    const loadBoardFn = vi.fn(async () => {
+      board.cards[0].order = 1000 + loadBoardFn.mock.calls.length;
+      board.cards.sort((x, y) => x.order - y.order);
+      return structuredClone(board) as never;
+    });
     const create = vi.fn(async (req: Req) => {
       const data = req.messages.length === 1 ? { items: [], nextOffset: 0 } : lastData(req);
       seen.push(...data.items.map((c: { id: string }) => c.id));
@@ -334,9 +334,19 @@ describe("runBoardAgent: large columns", () => {
         : asst([toolUse("t", "list_cards", { offset: data.nextOffset })], "tool_use");
     });
     await runBoardAgent({ app: fakeApp(), authHeader: "Bearer x", userId: "u1", instruction: "x", client: { messages: { create } } as never, loadBoardFn });
-    expect(loads).toBeGreaterThan(1);
+    expect(create.mock.calls.length).toBeGreaterThan(3); // several pages
     expect(seen).toHaveLength(100);
     expect(new Set(seen).size).toBe(100);
+  });
+
+  it("reads the board again when the model lists from the start", async () => {
+    const loadBoardFn = vi.fn(async () => boardOf(1));
+    const create = vi.fn()
+      .mockResolvedValueOnce(asst([toolUse("t", "list_cards", {})], "tool_use"))
+      .mockResolvedValueOnce(asst([toolUse("t", "list_cards", {})], "tool_use"))
+      .mockResolvedValueOnce(asst([textBlock("Done.")], "end_turn"));
+    await runBoardAgent({ app: fakeApp(), authHeader: "Bearer x", userId: "u1", instruction: "x", client: { messages: { create } } as never, loadBoardFn });
+    expect(loadBoardFn).toHaveBeenCalledTimes(2);
   });
 
   it("says the run is incomplete when the model's reply is cut off", async () => {
