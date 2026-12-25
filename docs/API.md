@@ -8,7 +8,7 @@ Focusboard exposes a single HTTP API for capturing tasks from any channel, readi
 https://focusboard-claire-donalds-projects.vercel.app
 ```
 
-The `-claire-donalds-projects` segment is the Vercel team slug — preview and prod deploys both live under `focusboard[-<hash>]-claire-donalds-projects.vercel.app`, and CORS trusts only that suffix (plus `focusboard.vercel.app`, `focusboard-alpha.vercel.app`, and localhost).
+The `-claire-donalds-projects` segment is the Vercel team slug — preview and prod deploys both live under `focusboard[-<hash>]-claire-donalds-projects.vercel.app`, and CORS trusts only that suffix (plus `http://localhost:5173` and `http://localhost:3000`).
 
 ---
 
@@ -227,6 +227,14 @@ PAT- and OAuth-authenticated captures (programmatic callers) additionally get:
 
 Success: `{ captureId, source }` (or `{ captureId, duplicate: true }`). After insert, the handler fires `POST /api/capture/process` via `waitUntil` with `internal_secret` and `auto_add`. **`auto_add` is `false` for PAT and OAuth captures** (they always land in the inbox for review) and `true` for session/webhook captures.
 
+The processing call is made only when the request's `Host` header is one of FocusBoard's own addresses (capital letters do not matter):
+
+- `focusboard.roami.help`
+- `focusboardapp.vercel.app`
+- a deployment address that starts with `focusboard` and ends with `-claire-donalds-projects.vercel.app`, with only letters, digits and hyphens (or nothing) in between
+
+The call goes to `https://<that address in lower case>/api/capture/process`. A capture sent to any other address (including one with a port, such as `localhost:3000`) is still saved and gets the same success response, but it is not processed and the server logs an error with its id. **A new domain must be added to the list in `api/_lib/own-address.ts`, or captures on it will not be processed.**
+
 #### `POST /api/capture/:id/snooze` · `capture:write`
 
 Body: `{ minutes }` (default 60, clamped 1–43200). Sets `snoozed_until`. `404 NOT_FOUND` if the capture isn't the principal's. Returns `{ captureId, snoozedUntil }`.
@@ -243,7 +251,7 @@ Items must be objects: a bare string fails with `400 VALIDATION`. The hosted MCP
 
 #### `POST /api/capture/process` (standalone function — internal)
 
-The AI extraction pipeline, fired automatically by `POST /api/capture`. **Not** a Hono route and **not** behind `ROUTE_SCOPES` — it authenticates with a shared `internal_secret` (constant-time compared against `CAPTURE_INTERNAL_SECRET`).
+The AI extraction pipeline, fired by `POST /api/capture` when the request came in on one of FocusBoard's own addresses (see above). **Not** a Hono route and **not** behind `ROUTE_SCOPES` — it authenticates with a shared `internal_secret` (constant-time compared against `CAPTURE_INTERNAL_SECRET`).
 
 | Field | Required | Notes |
 |-------|----------|-------|
@@ -541,6 +549,9 @@ The card changed since you read it. Re-read it and retry with the fresh `version
 
 ### `429 RATE_LIMITED` on capture
 You exceeded 30 captures in 60 s for this user. Retry after the window.
+
+### A capture stays `pending`
+If the server log says `Capture saved but not processed, not a FocusBoard address`, the request came in on a domain that is not on the list (see `POST /api/capture`). Add the new domain to `api/_lib/own-address.ts` and redeploy, or captures on it will not be processed. Captures already saved this way are not processed afterwards.
 
 ### `401` on `POST /api/capture/process`
 That endpoint is internal — it requires `internal_secret` matching `CAPTURE_INTERNAL_SECRET`. It's normally only called by `POST /api/capture`.

@@ -74,8 +74,6 @@ describe("enforceRouteScopes — fail-closed", () => {
 
 describe("isAllowedOrigin — hostname-based CORS check", () => {
   it.each([
-    "https://focusboard.vercel.app",
-    "https://focusboard-alpha.vercel.app",
     "https://focusboard-claire-donalds-projects.vercel.app",
     "https://focusboard-git-some-branch-claire-donalds-projects.vercel.app",
     "http://localhost:5173",
@@ -85,6 +83,8 @@ describe("isAllowedOrigin — hostname-based CORS check", () => {
   });
 
   it.each([
+    "https://focusboard.vercel.app",
+    "https://focusboard-alpha.vercel.app",
     "https://focusboard.vercel.app.evil.com", // substring-check bypass
     "https://evil.com/focusboard.vercel.app",
     "https://notfocusboard.vercel.app",

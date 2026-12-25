@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "run": "trusted-addresses",
+  "base": "82b43e69ed23bb34d7670c95cd5bc88fc9d81592",
+  "criteria": [
+    {
+      "id": "AC1",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC2",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC3",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC4",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC5",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC6",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC7",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC8",
+      "verifier": "manual",
+      "route": null
+    }
+  ],
+  "docs": [],
+  "threads": [
+    {
+      "id": "T1",
+      "files": [
+        "api/_lib/own-address.ts",
+        "api/_lib/hono-app.ts",
+        "api/_lib/cors.ts",
+        "docs/API.md"
+      ],
+      "tests": [
+        "api/capture/capture-address.test.ts",
+        "api/_lib/cors-origins.test.ts",
+        "api/capture/capture-pat.test.ts",
+        "api/_lib/mcp-server.test.ts",
+        "api/_lib/route-scopes.test.ts"
+      ],
+      "red": "d9c74ac4e99b1aeb47bd6db65b0949472788d339",
+      "proves": [
+        {
+          "criterion": "AC1",
+          "file": "api/capture/capture-address.test.ts"
+        },
+        {
+          "criterion": "AC2",
+          "file": "api/capture/capture-address.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "api/capture/capture-address.test.ts"
+        },
+        {
+          "criterion": "AC4",
+          "file": "api/capture/capture-address.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "api/capture/capture-address.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "api/capture/capture-address.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "api/_lib/cors-origins.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "api/_lib/cors-origins.test.ts"
+        },
+        {
+          "criterion": "AC7",
+          "file": "api/_lib/cors-origins.test.ts"
+        },
+        {
+          "criterion": "AC7",
+          "file": "api/_lib/cors-origins.test.ts"
+        }
+      ]
+    }
+  ]
+}

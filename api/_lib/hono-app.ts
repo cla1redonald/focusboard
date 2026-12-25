@@ -50,12 +50,11 @@ import { createHash, randomBytes } from "crypto";
 import { CONFIRMATION_TOOL_ALLOWLIST, executeConfirmedOp } from "./confirm-executor.js";
 import { handleMcpRpc } from "./mcp-server.js";
 import { runBoardAgent } from "./agent.js";
+import { captureProcessUrl } from "./own-address.js";
 
 // ── Allowed origins ────────────────────────────────────────────────────────────
 
 const ALLOWED_ORIGINS = [
-  "https://focusboard.vercel.app",
-  "https://focusboard-alpha.vercel.app",
   "http://localhost:5173",
   "http://localhost:3000",
 ];
@@ -429,21 +428,27 @@ app.post("/capture", async (c: Context<AuthEnv>) => {
       return fail(c, 500, "INTERNAL", "Failed to save capture");
     }
 
-    const host = c.req.header("host");
-    const processUrl = `https://${host}/api/capture/process`;
-    const internalSecret = process.env.CAPTURE_INTERNAL_SECRET;
-    waitUntil(
-      fetch(processUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          capture_id: (data as { id: string }).id,
-          user_id: userId,
-          internal_secret: internalSecret,
-          auto_add: isPatCapture ? false : true,
-        }),
-      }).catch((err) => console.error("Process trigger failed:", err))
-    );
+    const processUrl = captureProcessUrl(c.req.header("host"));
+    if (processUrl) {
+      const internalSecret = process.env.CAPTURE_INTERNAL_SECRET;
+      waitUntil(
+        fetch(processUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            capture_id: (data as { id: string }).id,
+            user_id: userId,
+            internal_secret: internalSecret,
+            auto_add: isPatCapture ? false : true,
+          }),
+        }).catch((err) => console.error("Process trigger failed:", err))
+      );
+    } else {
+      console.error(
+        "Capture saved but not processed, not a FocusBoard address:",
+        (data as { id: string }).id
+      );
+    }
 
     return ok(c, {
       captureId: (data as { id: string }).id,
@@ -2330,7 +2335,7 @@ app.post("/mcp", (c: Context<AuthEnv>) => {
   // Pass a lazy reference to server.fetch so mcp-server.ts can dispatch
   // in-process without importing server at module-init time (circular dep risk).
   // The host goes with it: POST /api/capture builds its AI-processing URL from that
-  // header, and a synthetic Request has none (it would call https://undefined/...).
+  // header, and a synthetic Request has none (the capture would never be processed).
   const host = c.req.header("host");
   return handleMcpRpc(c, () => (req: Request) => {
     if (host) req.headers.set("host", host);
