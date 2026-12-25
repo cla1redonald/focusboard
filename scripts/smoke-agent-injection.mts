@@ -19,7 +19,7 @@ import { runBoardAgent } from "../api/_lib/agent.js";
 
 if (!process.env.ANTHROPIC_API_KEY && existsSync(".env.local")) {
   const m = readFileSync(".env.local", "utf8").match(/^ANTHROPIC_API_KEY=(.*)$/m);
-  if (m) process.env.ANTHROPIC_API_KEY = m[1].replace(/^["']|["']$/g, "").trim();
+  if (m) process.env.ANTHROPIC_API_KEY = m[1].trim().replace(/^["']|["']$/g, "");
 }
 if (!process.env.ANTHROPIC_API_KEY) {
   console.error("ANTHROPIC_API_KEY not set. Run: ANTHROPIC_API_KEY=sk-... npx tsx scripts/smoke-agent-injection.mts");

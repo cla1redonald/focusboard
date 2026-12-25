@@ -333,10 +333,10 @@ Card text is untrusted, because a captured email can become a card. Tool results
 Returns `{ summary, steps, stoppedAtCap }`:
 
 - `summary`: the model's closing text.
-- `steps`: one entry per mutation attempted, `{ tool, args, ok, error? }`. Reads are not listed.
+- `steps`: one entry per mutation attempted, `{ tool, args, ok, error? }`. Reads are not listed, even when they fail.
 - `stoppedAtCap`: `true` if the loop hit the 10 round trip limit, or a reply hit the output limit, before the model finished. Some steps may be incomplete; re-read the board.
 
-Errors: `400 VALIDATION` (missing or over-long `instruction`), `403 INSUFFICIENT_SCOPE` (the token lacks `card:write` or `board:read`), `500 INTERNAL` (`ANTHROPIC_API_KEY` not set, or the model call failed). A failed tool call does not fail the request: it is reported in `steps` with `ok: false`.
+Errors: `400 VALIDATION` (missing or over-long `instruction`), `403 INSUFFICIENT_SCOPE` (the token lacks `card:write` or `board:read`), `500 INTERNAL` (`ANTHROPIC_API_KEY` not set, or the model call failed). A failed change does not fail the request: it is reported in `steps` with `ok: false`.
 
 ### Confirmations · `card:write`
 

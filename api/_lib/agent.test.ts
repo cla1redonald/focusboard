@@ -256,6 +256,8 @@ describe("runBoardAgent: card text is untrusted", () => {
     expect(rest.items).toMatchObject([{ id: "odd", hasNotes: true, notesCut: true }, { id: "last", notes: "fine" }]);
     expect(rest.nextOffset).toBeUndefined();
     expect(json.data.tags.length + json.data.tagsNotShown).toBe(2000);
+    const found = (await resultOf("list_cards", { legend_q: "tag 1999" }, fakeApp(), board)).json.data;
+    expect(found.tags).toEqual([{ id: "t1999", name: "Tag 1999" }]);
     expect(text.length).toBeLessThanOrEqual(24_000);
   });
 
@@ -361,7 +363,7 @@ describe("runBoardAgent: large columns", () => {
     await runBoardAgent({ app: fakeApp(), authHeader: "Bearer x", userId: "u1", instruction: "x", client: { messages: { create } } as never });
     const { tools, system } = create.mock.calls[0][0] as Req;
     const tool = (name: string) => tools.find((t) => t.name === name)!;
-    expect(Object.keys(tool("list_cards").input_schema.properties)).toEqual(expect.arrayContaining(["card_id", "offset", "include_notes"]));
+    expect(Object.keys(tool("list_cards").input_schema.properties)).toEqual(expect.arrayContaining(["card_id", "offset", "include_notes", "legend_q"]));
     expect(tool("move_cards").input_schema.properties.moves.maxItems).toBe(20);
     expect(system).toMatch(/change only the cards the user's message asks you to change/i);
   });
