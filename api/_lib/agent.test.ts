@@ -225,13 +225,17 @@ describe("runBoardAgent: card text is untrusted", () => {
     }));
     const board = async () => ({ ...((await loadBoardFn()) as object), cards, versions: new Map() }) as never;
     const seen: string[] = [];
+    const left: number[] = [];
     let offset: number | undefined = 0;
     for (let page = 0; offset !== undefined && page < 20; page++) {
       const { json } = await resultOf("list_cards", { offset }, fakeApp(), board);
       seen.push(...json.data.items.map((c: { id: string }) => c.id));
       offset = json.data.nextOffset;
+      left.push(json.data.notShown ?? 0);
     }
     expect(offset).toBeUndefined();
+    expect(left).toEqual([...left].sort((a, b) => b - a)); // counts down to nothing left
+    expect(left.at(-1)).toBe(0);
     expect(seen).toEqual(cards.map((c) => c.id));
   });
 

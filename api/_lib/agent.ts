@@ -312,7 +312,6 @@ async function runListCards(
   }
   const shownColumns = takeWhatFits(columns, MAX_COLUMNS_CHARS, (col) => [col]);
   const shownTags = takeWhatFits(tags, MAX_TAGS_CHARS, (tag) => [tag]);
-  const notShown = cards.length - items.length;
   return {
     total: cards.length,
     columns: shownColumns,
@@ -320,9 +319,8 @@ async function runListCards(
     items,
     ...(shownColumns.length < columns.length ? { columnsNotShown: columns.length - shownColumns.length } : {}),
     ...(shownTags.length < tags.length ? { tagsNotShown: tags.length - shownTags.length } : {}),
-    ...(notShown > 0 ? { notShown } : {}),
     ...(next < cards.length
-      ? { nextOffset: next, hint: "There are more matching cards. Call list_cards again with the same filters and offset set to nextOffset." }
+      ? { notShown: cards.length - next, nextOffset: next, hint: "There are more matching cards. Call list_cards again with the same filters and offset set to nextOffset." }
       : {}),
   };
 }
