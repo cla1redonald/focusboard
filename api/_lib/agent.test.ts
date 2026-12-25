@@ -191,9 +191,19 @@ describe("runBoardAgent: card text is untrusted", () => {
       expect(json.data.columns).toHaveLength(1);
       expect(json.data.items.length).toBeGreaterThan(0);
       expect(json.data.items.length + json.data.notShown).toBe(60);
-      expect(text.length).toBeLessThan(10_000);
+      expect(text.length).toBeLessThan(24_000);
       if (include_notes) expect(json.data.items[0].notesCut).toBe(true);
     }
+  });
+
+  it("returns a long note whole when only one card matches", async () => {
+    const notes = "line of notes\n".repeat(357); // 4,998 characters, just under the limit on a card's notes
+    const card = { id: "c1", title: "Long", column: "todo", order: 0, notes, createdAt: "2026-06-01", updatedAt: "2026-06-01" };
+    const board = async () => ({ ...((await loadBoardFn()) as object), cards: [card, { ...card, id: "c2", title: "Other" }] }) as never;
+    const { json } = await resultOf("list_cards", { q: "Long", include_notes: true }, fakeApp(), board);
+    expect(json.data.items).toHaveLength(1);
+    expect(json.data.items[0].notes).toBe(notes);
+    expect(json.data.items[0].notesCut).toBeUndefined();
   });
 
   it("does not let one huge card, or a huge tag list, hide the cards after it", async () => {
@@ -214,14 +224,14 @@ describe("runBoardAgent: card text is untrusted", () => {
     expect(json.data.notShown).toBe(1);
     expect(json.data.items[1].notes).toBe("fine");
     expect(json.data.tags.length + json.data.tagsNotShown).toBe(2000);
-    expect(text.length).toBeLessThanOrEqual(10_000);
+    expect(text.length).toBeLessThanOrEqual(24_000);
   });
 
   it("caps what a change or an error sends back, and labels errors too", async () => {
     const reply = (body: unknown, status: number) => fakeApp(() => new Response(JSON.stringify(body), { status }));
     const long = "x".repeat(50_000);
     const change = await resultOf("add_card", { title: "a" }, reply({ ok: true, data: { card: { id: "c1", title: long } } }, 200));
-    expect(change.text.length).toBeLessThanOrEqual(10_000);
+    expect(change.text.length).toBeLessThanOrEqual(24_000);
     expect(change.json.data.ok).toBe(true);
     const error = await resultOf("add_card", { title: "a" }, reply({ ok: false, error: { code: "VALIDATION", message: long } }, 400));
     expect(error.text.length).toBeLessThan(1000);

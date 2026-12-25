@@ -26,6 +26,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { Hono } from "hono";
 import type { AuthEnv } from "./auth-middleware.js";
+import { NOTES_MAX_LENGTH } from "./constants.js";
 import { executeConfirmedOp } from "./confirm-executor.js";
 import { loadBoard, slimCard, tagNameResolver, type BoardData } from "./board.js";
 import { filterCards, DEFAULT_FILTER } from "../../src/app/filters.js";
@@ -41,9 +42,10 @@ const MAX_LIST_ITEMS = 80; // cap board rows fed back per list_cards call (token
 // Caps on the JSON sent back to the model (token guard). The three parts of a list_cards
 // result have their own, so a long tag list cannot crowd out the cards.
 const MAX_CARDS_CHARS = 4000;
-const MAX_COLUMNS_CHARS = 2000;
-const MAX_TAGS_CHARS = 2500;
-const MAX_RESULT_CHARS = 10_000; // any tool result, label included
+const MAX_ONE_CARD_CHARS = 12_000; // when a single card matches, so its notes come back whole
+const MAX_COLUMNS_CHARS = 3000;
+const MAX_TAGS_CHARS = 8000;
+const MAX_RESULT_CHARS = 24_000; // any tool result, label included
 const MAX_ERROR_CHARS = 500;
 const MIN_NOTE_CHARS = 400; // each card's notes get at least this much, more when few cards match
 
@@ -99,7 +101,7 @@ const TOOLS: Anthropic.Tool[] = [
         include_notes: {
           type: "boolean",
           description:
-            "Return each card's notes. Default false: cards only say whether they have notes. Set true only when the user's instruction is about notes, including before you change them. Notes marked notesCut are incomplete: do not rewrite them.",
+            "Return each card's notes. Default false: cards only say whether they have notes. Set true only when the user's instruction is about notes, including before you change them. Notes marked notesCut are incomplete: do not rewrite them. To get a card's notes whole, search for its exact title with q so that only that card matches.",
         },
       },
     },
@@ -259,9 +261,12 @@ async function runListCards(
     .sort((a, b) => a.order - b.order)
     .map((col) => ({ id: col.id, title: col.title, isTerminal: col.isTerminal }));
   const tags = (board.state.tags ?? []).map((t) => ({ id: t.id, name: t.name }));
-  const noteLimit = Math.max(MIN_NOTE_CHARS, Math.floor(MAX_CARDS_CHARS / 2 / Math.max(cards.length, 1)));
+  const oneCard = cards.length === 1;
+  const noteLimit = oneCard
+    ? NOTES_MAX_LENGTH
+    : Math.max(MIN_NOTE_CHARS, Math.floor(MAX_CARDS_CHARS / 2 / Math.max(cards.length, 1)));
 
-  const items = takeWhatFits(cards.slice(0, MAX_LIST_ITEMS), MAX_CARDS_CHARS, (card) => {
+  const items = takeWhatFits(cards.slice(0, MAX_LIST_ITEMS), oneCard ? MAX_ONE_CARD_CHARS : MAX_CARDS_CHARS, (card) => {
     const { notes, ...slim } = slimCard(card, resolveTags);
     const version = board.versions.get(card.id) ?? null;
     const plain = { ...slim, hasNotes: Boolean(notes), version };
