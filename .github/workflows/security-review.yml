@@ -20,9 +20,12 @@ name: Security review
 # REVIEWED, by file: no key, a spent limit, an outage, a fork PR (forks get no secrets). That
 # passes with a warning unless the repo variable SHIPIT_SECURITY_REQUIRED=true is set.
 #
-# Findings are advisory: they are posted as a PR comment and do not fail the check unless
-# SHIPIT_SECURITY_STRICT=true. [no-security] in a commit message skips it for a false positive,
-# except on factory branches.
+# A must-fix finding FAILS this check. To stop a merge, the check must also be required on the
+# default branch (Settings > Rules). SHIPIT_SECURITY_STRICT=false makes findings advisory.
+#
+# While it blocks, [no-security] in a commit message is refused: the author of a change must not be
+# able to switch off its review. If a finding is wrong, an admin merges past the check. In advisory
+# mode [no-security] skips the review, except on factory branches.
 #
 # This is a copy of gates/ci-templates/security-review.yml in shipit-factory, where it is tested
 # (tests/security-review.sh). Change it there first.
@@ -47,8 +50,8 @@ jobs:
     env:
       REQUIRED: ${{ vars.SHIPIT_SECURITY_REQUIRED || 'false' }}
       REVIEW_MODEL: ${{ vars.SHIPIT_SECURITY_MODEL || 'gpt-6.1-terra' }}
-      # STRICT=true -> fail on any [MUST-FIX] finding or VERDICT: MUST-FIX. Off by default (advisory).
-      STRICT: ${{ vars.SHIPIT_SECURITY_STRICT || 'false' }}
+      # Fail on any [MUST-FIX] finding or VERDICT: MUST-FIX. Only the exact value 'false' turns it off.
+      STRICT: ${{ vars.SHIPIT_SECURITY_STRICT == 'false' && 'false' || 'true' }}
       MAX_CALLS: "60"      # spend cap: model calls per run (a failed one is tried once more)
       MAX_SECONDS: "900"   # start no new file after this, so a slow service still leaves time to report
       PART_CHARS: "60000"  # about 17k tokens; a bigger file is sent in parts
@@ -85,6 +88,8 @@ jobs:
             # Refused on factory branches (factory design D12 / R2): the agent must not switch off its own review.
             if printf '%s\n' "${GITHUB_HEAD_REF:-}" | grep -qE -- "${SHIPIT_FACTORY_BRANCH_RE:-^factory/}"; then
               echo "::warning::[no-security] is refused on factory branch $GITHUB_HEAD_REF; reviewing anyway."
+            elif [ "$STRICT" = "true" ] || [ "$REQUIRED" = "true" ]; then
+              echo "::warning::[no-security] is refused while this check blocks; reviewing anyway."
             else
               echo "[no-security] override present in a commit message -- skipping security review."
               gh pr comment "$PR" --body "Security review **skipped** via the \`[no-security]\` override." || true
@@ -163,6 +168,7 @@ jobs:
           HOW TO REPORT
           For each finding give the line, the category, how it could be exploited in one sentence, and the fix. Do not list categories that are fine.
           Use [MUST-FIX] only for a concrete Critical or High problem visible in this diff, such as an authorisation bypass, a leaked secret, injection, privilege escalation, untrusted content placed in instructions for an agent that has tools, or a destructive or outward-facing agent action with no enforced approval. Hardening ideas are [NIT], never [MUST-FIX].
+          A [MUST-FIX] stops the merge, so name who the attacker is, what they send and what they gain. If that needs code or settings you cannot see, or an attacker who already has admin rights, it is a [NIT]. A CI job that comments on its own pull request is not an outward-facing agent action.
           End with exactly one final line: 'VERDICT: MUST-FIX' if you listed a genuine [MUST-FIX] for this file, otherwise 'VERDICT: OK'."
 
           overall_ok=1
@@ -269,7 +275,7 @@ jobs:
             fi
             echo "_Reviewer: \`$REVIEW_MODEL\`, an OpenAI model, asked about each security-sensitive file separately, covering web security (OWASP) and AI agents (OWASP and Anthropic guidance). The author (Claude) does not review its own work._"
             if [ "$STRICT" = "true" ]; then
-              echo "_Mode: **STRICT** — any \`[MUST-FIX]\` blocks the merge. Override a false positive with \`[no-security]\` in a commit message._"
+              echo "_Mode: **blocking**. Any \`[MUST-FIX]\` fails this check. If a finding is wrong, a repo admin can merge past it._"
             else
               echo "_Mode: **advisory** — findings are informational and do **NOT** block the merge. Set repo var \`SHIPIT_SECURITY_STRICT=true\` to make \`[MUST-FIX]\` block._"
             fi
@@ -288,7 +294,7 @@ jobs:
           rc=0
           if [ "$overall_ok" -eq 0 ]; then
             if [ "$STRICT" = "true" ]; then
-              echo "::error::STRICT: security review found MUST-FIX — see the PR comment."
+              echo "::error::The security review found a MUST-FIX. See the PR comment."
               rc=1
             else
               echo "::warning::Security review flagged MUST-FIX (advisory — NOT blocking). See the PR comment."
