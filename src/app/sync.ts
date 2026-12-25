@@ -83,6 +83,11 @@ let boardHandlers: BoardChangeHandlers | null = null;
 // produces a newer state, and that state's save covers it.
 let syncSeq = 0;
 let boardSeq = 0;
+// Realtime events that arrived while a load was reading (there was no
+// snapshot to apply them to). The read may or may not include what they
+// announce, so the load reads again.
+let eventsDuringLoad = 0;
+const MAX_LOAD_READS = 3;
 // The number the current snapshot was loaded at. A state from before the load
 // has seen none of it and is never saved.
 let loadSeq = 0;
@@ -110,6 +115,8 @@ export function getSyncSeq(): number {
 const pendingCardWrites = new Map<string, string>();
 const pendingCardDeletes = new Set<string>();
 let pendingBoardJson: string | null = null;
+// Whether the in-flight board save's own event has arrived.
+let boardEchoSeen = false;
 
 // An echo can also arrive long AFTER its write was confirmed, when this client
 // has since written something newer. Three records catch those:
@@ -186,8 +193,28 @@ export function resetCloudSyncState(): void {
 
 // Load app state from Supabase: non-card state from the app_state blob, cards
 // from the cards table. Initializes the diff snapshot as a side effect.
+/** What the server holds for the signed-in user, as one cloud load found it. */
+export type CloudLoad =
+  | { kind: "loaded"; state: AppState }
+  // Card rows but no board row (cards added through the API before the web
+  // app first saved, or a board row that was removed). The app must show
+  // these cards: a save of a state without them would delete them.
+  | { kind: "cards-only"; cards: Card[] }
+  // Nothing on the server: a new account.
+  | { kind: "empty" }
+  // Not signed in, a query failed, or a newer load took over. The server
+  // state is unknown and nothing may be written.
+  | { kind: "unavailable" };
+
+/** The loaded state, or null for every other outcome. */
 export async function loadStateFromSupabase(): Promise<AppState | null> {
-  if (!supabase) return null;
+  const load = await loadCloudState();
+  return load.kind === "loaded" ? load.state : null;
+}
+
+export async function loadCloudState(): Promise<CloudLoad> {
+  const unavailable: CloudLoad = { kind: "unavailable" };
+  if (!supabase) return unavailable;
 
   // Forget what an earlier load saw (possibly for another account) before
   // asking again, so a load that fails at any point, including finding no
@@ -196,16 +223,25 @@ export async function loadStateFromSupabase(): Promise<AppState | null> {
   const generation = loadGeneration;
 
   const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return null;
+  if (!user) return unavailable;
 
-  const [blobRes, cardsRes] = await Promise.all([
-    supabase.from("app_state").select("state").eq("user_id", user.id).maybeSingle(),
-    supabase.from("cards").select("id, card_json, version").eq("user_id", user.id),
-  ]);
-
-  // A newer load, or a reset, happened while this one was waiting. Do not
-  // overwrite what it left with this older answer.
-  if (generation !== loadGeneration) return null;
+  // An event that arrives while the read is in flight announces a change the
+  // read may have missed, and with no snapshot yet it cannot be applied. So
+  // read again until a read completes with no event during it. The snapshot
+  // is installed in the same synchronous step as the last read's result, and
+  // every later event is applied to it by version, so nothing falls between.
+  let blobRes, cardsRes;
+  for (let read = 1; ; read++) {
+    eventsDuringLoad = 0;
+    [blobRes, cardsRes] = await Promise.all([
+      supabase.from("app_state").select("state").eq("user_id", user.id).maybeSingle(),
+      supabase.from("cards").select("id, card_json, version").eq("user_id", user.id),
+    ]);
+    // A newer load, or a reset, happened while this one was waiting. Do not
+    // overwrite what it left with this older answer.
+    if (generation !== loadGeneration) return unavailable;
+    if (blobRes.error || cardsRes.error || eventsDuringLoad === 0 || read >= MAX_LOAD_READS) break;
+  }
 
   if (blobRes.error || cardsRes.error) {
     // A failed QUERY (vs. a missing row) means we don't know the server state;
@@ -215,7 +251,7 @@ export async function loadStateFromSupabase(): Promise<AppState | null> {
       "Failed to load state from Supabase:",
       blobRes.error ?? cardsRes.error
     );
-    return null;
+    return unavailable;
   }
 
   const rows = (cardsRes.data ?? []) as CardRow[];
@@ -234,7 +270,7 @@ export async function loadStateFromSupabase(): Promise<AppState | null> {
     // board for a state to be behind on.
     lastSyncedNonCardsJson = null;
     boardSeq = 0;
-    return null;
+    return rows.length > 0 ? { kind: "cards-only", cards: newestFirst(rows) } : { kind: "empty" };
   }
   boardSeq = seq;
 
@@ -243,11 +279,13 @@ export async function loadStateFromSupabase(): Promise<AppState | null> {
   const nonCards = stripCards(blobRes.data.state as AppState);
   lastSyncedNonCardsJson = stableJson(nonCards);
 
-  const cards = rows
+  return { kind: "loaded", state: { ...nonCards, cards: newestFirst(rows) } as AppState };
+}
+
+function newestFirst(rows: CardRow[]): Card[] {
+  return rows
     .map((r) => r.card_json)
     .sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
-
-  return { ...nonCards, cards } as AppState;
 }
 
 // ── Save ───────────────────────────────────────────────────────────────────────
@@ -260,9 +298,9 @@ async function resolveCardConflict(
   snap: NonNullable<typeof cardSnapshot>,
   userId: string,
   cardId: string
-): Promise<void> {
+): Promise<boolean> {
   const before = snap.get(cardId);
-  const { data } = await client
+  const { data, error } = await client
     .from("cards")
     .select("id, card_json, version")
     .eq("user_id", userId)
@@ -270,10 +308,18 @@ async function resolveCardConflict(
     .maybeSingle();
   // After a load or reset this row belongs to a state the app no longer
   // shows (possibly another account's).
-  if (cardSnapshot !== snap) return;
+  if (cardSnapshot !== snap) return true;
+  // The fetch failed, so what the server holds is unknown. "No row" may only
+  // be read as "deleted" when the query succeeded: treating a failure that
+  // way would remove a card the server still has. Nothing changes, and the
+  // save reports failure so it is tried again.
+  if (error) {
+    console.error("Failed to fetch a card after a lost compare-and-swap:", error);
+    return false;
+  }
   // A realtime event replaced the entry while the row was being fetched. It
   // has told the app already; the fetched row has nothing to add.
-  if (snap.get(cardId) !== before) return;
+  if (snap.get(cardId) !== before) return true;
 
   // Otherwise the fetched row is the truth, whatever its version. A card that
   // was deleted and created again elsewhere comes back at a LOWER version than
@@ -290,6 +336,7 @@ async function resolveCardConflict(
     removedSeq.set(cardId, seq);
     boardHandlers?.onCards({ upserts: [], removes: [cardId], seq });
   }
+  return true;
 }
 
 // Saves run strictly one at a time: a flush (pagehide) can otherwise overlap a
@@ -348,6 +395,8 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
   const nonCardsJson = stableJson(nonCards);
   if (nonCardsJson !== lastSyncedNonCardsJson && boardSeq <= stateSeq) {
     const updatedAt = new Date();
+    const boardSeqBefore = boardSeq;
+    boardEchoSeen = false;
     pendingBoardJson = nonCardsJson;
     rememberOwnWrite(ownBoardWrites, `${updatedAt.getTime()}:${nonCardsJson}`);
     const { error } = await client.from("app_state").upsert(
@@ -362,10 +411,18 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
       // one comes, is known as ours.
       console.error("Failed to save board state to Supabase:", error);
       allOk = false;
-    } else {
+    } else if (boardSeq === boardSeqBefore) {
       pendingBoardJson = null;
       lastSyncedNonCardsJson = nonCardsJson;
+    } else if (boardEchoSeen) {
+      // Another writer's board arrived during the write, and so did this
+      // write's own event. The handler took them in commit order and already
+      // holds whichever is newer; this response must not put ours back.
+      pendingBoardJson = null;
     }
+    // Otherwise another writer's board arrived and this write's event has not
+    // yet. Which of the two the server holds is settled when ours arrives (it
+    // is then the newer), so the marker stays for the handler to recognise it.
   }
 
   // 2. Cards → per-row diff against the snapshot. If a load replaced or
@@ -426,8 +483,20 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
     // Upsert + ignoreDuplicates makes a retry idempotent: if an earlier insert
     // landed server-side but the response was lost, the retry no-ops instead
     // of failing the unique key on every subsequent save.
+    // The insert carries an updated_at of this client's choosing, like every
+    // other write, so its event can be told from another writer's even when
+    // it arrives after the card has been deleted again.
+    const insertedAt = new Date();
+    for (const { card, json } of inserts) {
+      rememberOwnWrite(ownCardWrites, `${card.id}:${insertedAt.getTime()}:${json}`);
+    }
     const { error } = await client.from("cards").upsert(
-      inserts.map(({ card }) => ({ user_id: user.id, id: card.id, card_json: card })),
+      inserts.map(({ card }) => ({
+        user_id: user.id,
+        id: card.id,
+        card_json: card,
+        updated_at: insertedAt.toISOString(),
+      })),
       { onConflict: "user_id,id", ignoreDuplicates: true }
     );
     if (error) {
@@ -464,7 +533,7 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
         confirm(card.id, json, expected + 1, seq);
       } else {
         // CAS miss: an external writer changed (or deleted) this card.
-        await resolveCardConflict(client, snap, user.id, card.id);
+        if (!(await resolveCardConflict(client, snap, user.id, card.id))) allOk = false;
       }
     })
   );
@@ -499,7 +568,7 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
       } else {
         // CAS miss: changed externally since we read it (keep theirs), or
         // already deleted (converged) — resolve either way.
-        await resolveCardConflict(client, snap, user.id, id);
+        if (!(await resolveCardConflict(client, snap, user.id, id))) allOk = false;
       }
     })
   );
@@ -613,7 +682,10 @@ export function subscribeToBoardChanges(
     const row = payload.new as unknown as CardRow;
     if (!row?.id || !row.card_json) return;
     const snap = cardSnapshot;
-    if (!snap) return; // No load yet — initial load will pick this up.
+    if (!snap) {
+      eventsDuringLoad++; // A load in progress reads again (see loadCloudState).
+      return;
+    }
     const version = Number(row.version);
     const prev = snap.get(row.id);
     if (prev && prev.version >= version) return; // Already confirmed (our own write) or stale.
@@ -635,12 +707,25 @@ export function subscribeToBoardChanges(
     handlers.onCards({ upserts: [row.card_json], removes: [], bases, seq });
   };
 
+  // Events arrive in the order the server committed them, and a card can only
+  // be inserted again after it was deleted. So once an INSERT for an id is
+  // here, every earlier delete's event has either arrived or been lost, and
+  // none is still awaited: the next DELETE for that id is a new one.
+  const onCardInsert = (payload: { new: Record<string, unknown> }) => {
+    const id = (payload.new as { id?: string } | null)?.id;
+    if (id && cardSnapshot) awaitedDeleteEchoes.delete(id);
+    onCardUpsert(payload);
+  };
+
   const onCardDelete = (payload: { old: Record<string, unknown> }) => {
     const old = payload.old as { user_id?: string; id?: string };
     if (!old?.id) return;
     if (old.user_id && old.user_id !== userId) return;
     const snap = cardSnapshot;
-    if (!snap) return;
+    if (!snap) {
+      eventsDuringLoad++;
+      return;
+    }
     if (pendingCardDeletes.has(old.id)) {
       // Our own delete, seen before its response.
       deleteEchoSeenInFlight.add(old.id);
@@ -681,7 +766,7 @@ export function subscribeToBoardChanges(
     .on(
       "postgres_changes",
       { event: "INSERT", schema: "public", table: "cards", filter: `user_id=eq.${userId}` },
-      onCardUpsert
+      onCardInsert
     )
     .on(
       "postgres_changes",
@@ -705,14 +790,23 @@ export function subscribeToBoardChanges(
       (payload) => {
         const newState = (payload.new as { state?: AppState })?.state;
         if (!newState) return;
+        // No load has finished, so there is no board to compare this with or
+        // merge it into. The load in progress reads again and brings it.
+        if (!cardSnapshot) {
+          eventsDuringLoad++;
+          return;
+        }
         // Strip any legacy cards array (pre-cleanup blobs) — cards arrive
         // through the cards-table events, never through the blob.
         const nonCards = stripCards(newState);
         const json = stableJson(nonCards);
         if (json === lastSyncedNonCardsJson) return; // Echo of our own confirmed save.
         if (json === pendingBoardJson) {
-          // Our own save, seen before its response.
+          // Our own save, seen before its response (or, when another writer's
+          // board arrived first, after it: see the save). Events come in
+          // commit order, so this is the newest board the server holds.
           lastSyncedNonCardsJson = json;
+          boardEchoSeen = true;
           return;
         }
         // Our own older save, seen after a newer one was confirmed.

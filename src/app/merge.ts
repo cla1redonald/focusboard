@@ -39,13 +39,31 @@ export function mergeRemoteChange<T>(local: T, base: T, remote: T): T {
 
   let out: Record<string, unknown> | null = null;
   for (const key of new Set([...Object.keys(base), ...Object.keys(remote)])) {
-    if (sameValue(base[key], remote[key])) continue;
+    if (sameValue(own(base, key), own(remote, key))) continue;
     const copy: Record<string, unknown> = out ?? (out = { ...local });
-    if (key in remote) {
-      copy[key] = key in local && key in base ? mergeRemoteChange(local[key], base[key], remote[key]) : remote[key];
+    if (hasOwn(remote, key)) {
+      const value =
+        hasOwn(local, key) && hasOwn(base, key) ? mergeRemoteChange(local[key], base[key], remote[key]) : remote[key];
+      setOwn(copy, key, value);
     } else {
       delete copy[key];
     }
   }
   return (out ?? local) as T;
+}
+
+// Keys come from stored JSON, so any string can be one, including names that
+// every object inherits ("toString") and "__proto__". Only an object's own
+// keys count, and a value is always stored as an own data property: plain
+// assignment to "__proto__" would change the prototype and lose the field.
+function hasOwn(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function own(obj: Record<string, unknown>, key: string): unknown {
+  return hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+function setOwn(obj: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
 }

@@ -57,7 +57,9 @@ describe("useAppState ↔ Supabase sync", () => {
 
     vi.doMock("./sync", () => ({
         getSyncSeq: () => 7,
-      loadStateFromSupabase: vi.fn(() => cloudLoadPromise),
+      loadCloudState: vi.fn(() =>
+        cloudLoadPromise.then((s) => (s ? { kind: "loaded", state: s } : { kind: "empty" }))
+      ),
       saveStateToSupabase: vi.fn(async (state: AppState) => {
         saveStateCalls.push(state);
         return true;
@@ -108,7 +110,7 @@ describe("useAppState ↔ Supabase sync", () => {
 
     vi.doMock("./sync", () => ({
         getSyncSeq: () => 7,
-      loadStateFromSupabase: vi.fn(async () => null),
+      loadCloudState: vi.fn(async () => ({ kind: "empty" })),
       saveStateToSupabase: vi.fn(async () => true),
       debouncedSaveToSupabase: vi.fn(),
       flushSaveToSupabase: vi.fn(),
@@ -140,7 +142,13 @@ describe("useAppState ↔ Supabase sync", () => {
       onBoard: (board: Board, base: Board | null, seq?: number) => void;
     };
 
-    async function mountWithCloud(cloud: AppState | null) {
+    type Load =
+      | { kind: "loaded"; state: AppState }
+      | { kind: "cards-only"; cards: AppState["cards"] }
+      | { kind: "empty" }
+      | { kind: "unavailable" };
+
+    async function mountWithCloud(cloud: AppState | Load | null) {
       let handlers: Handlers | null = null;
       const debouncedSave = vi.fn();
       vi.doMock("./supabase", () => ({
@@ -149,7 +157,9 @@ describe("useAppState ↔ Supabase sync", () => {
       }));
       vi.doMock("./sync", () => ({
         getSyncSeq: () => 7,
-        loadStateFromSupabase: vi.fn(async () => cloud),
+        loadCloudState: vi.fn(async () =>
+          cloud && "kind" in cloud ? cloud : cloud ? { kind: "loaded", state: cloud } : { kind: "empty" }
+        ),
         saveStateToSupabase: vi.fn(async () => true),
         debouncedSaveToSupabase: debouncedSave,
         flushSaveToSupabase: vi.fn(),
@@ -162,8 +172,14 @@ describe("useAppState ↔ Supabase sync", () => {
       }));
       const { useAppState } = await import("./state");
       const hook = renderHook(() => useAppState("user-z"));
-      if (cloud) {
-        await waitFor(() => expect(hook.result.current.state.cards).toHaveLength(cloud.cards.length));
+      const expected =
+        cloud === null ? null
+        : !("kind" in cloud) ? cloud.cards
+        : cloud.kind === "loaded" ? cloud.state.cards
+        : cloud.kind === "cards-only" ? cloud.cards
+        : null;
+      if (expected) {
+        await waitFor(() => expect(hook.result.current.state.cards).toHaveLength(expected.length));
       }
       await waitFor(() => expect(handlers).not.toBeNull());
       return { hook, remote: () => handlers!, debouncedSave };
@@ -424,6 +440,35 @@ describe("useAppState ↔ Supabase sync", () => {
       const requeued = debouncedSave.mock.calls.at(-1)!;
       expect(requeued[1]).toBe(12);
       expect(requeued[0]).toBe(queued[0]);
+    });
+
+    it("cards on the server with no board row are shown, not undoable, and kept by the next save", async () => {
+      const serverCards = cloudCardsState.cards;
+      const { hook, debouncedSave } = await mountWithCloud({ kind: "cards-only", cards: serverCards });
+
+      await waitFor(() => expect(hook.result.current.state.cards).toEqual(serverCards));
+      expect(hook.result.current.canUndo).toBe(false);
+      pressUndo();
+      expect(hook.result.current.state.cards).toEqual(serverCards);
+
+      // Every state handed to a save holds the server's cards. A state without
+      // them, marked up to date, would delete them.
+      await waitFor(() => expect(debouncedSave).toHaveBeenCalled());
+      for (const [saved, seq] of debouncedSave.mock.calls) {
+        expect(saved.cards).toEqual(serverCards);
+        expect(seq).toBe(7);
+      }
+    });
+
+    it("a load with no answer leaves the state marked as never having seen the server", async () => {
+      const { hook, debouncedSave } = await mountWithCloud({ kind: "unavailable" });
+
+      await waitFor(() => expect(hook.result.current.canUndo).toBe(false));
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Typed while offline" }));
+
+      // sync.ts refuses a save whose number is below the load's.
+      await waitFor(() => expect(debouncedSave).toHaveBeenCalled());
+      for (const call of debouncedSave.mock.calls) expect(call[1]).toBe(0);
     });
 
     it("a new account, with nothing to load, still marks its state as up to date with the load", async () => {

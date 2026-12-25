@@ -6,7 +6,7 @@ import { DEFAULT_COLUMNS, DEFAULT_SETTINGS, DEFAULT_TAG_CATEGORIES, DEFAULT_TAGS
 import { nowIso, suggestEmojiForTitle, suggestTagsForTitle } from "./utils";
 import { calculateAutoPriority } from "./urgency";
 import { mergeRemoteChange } from "./merge";
-import { cancelPendingSaveToSupabase, debouncedSaveToSupabase, flushSaveToSupabase, getSyncSeq, loadStateFromSupabase, subscribeToBoardChanges, type NonCardState } from "./sync";
+import { cancelPendingSaveToSupabase, debouncedSaveToSupabase, flushSaveToSupabase, getSyncSeq, loadCloudState, subscribeToBoardChanges, type NonCardState } from "./sync";
 import { supabase } from "./supabase";
 import { isDemoMode, hasSeededDemo, markDemoSeeded, getDemoCards } from "./demoMode";
 
@@ -58,6 +58,7 @@ type Action =
   | { type: "LOAD_CLOUD_STATE"; state: AppState; seq?: number }
   | { type: "APPLY_REMOTE_CARDS"; upserts: Card[]; removes: string[]; bases?: Record<string, Card>; seq?: number }
   | { type: "APPLY_REMOTE_BOARD"; board: NonCardState; base?: NonCardState | null; seq?: number }
+  | { type: "LOAD_CLOUD_CARDS"; cards: Card[]; seq: number }
   | { type: "CLOUD_LOAD_DONE"; seq: number }
   | { type: "APPLY_AUTO_PRIORITIES" }
   | { type: "ARCHIVE_CARD"; id: string }
@@ -555,7 +556,7 @@ function appReducer(state: AppState, action: Action): AppState {
       return action.state;
     }
 
-    // LOAD_CLOUD_STATE, CLOUD_LOAD_DONE, APPLY_REMOTE_CARDS and
+    // LOAD_CLOUD_STATE, LOAD_CLOUD_CARDS, CLOUD_LOAD_DONE, APPLY_REMOTE_CARDS and
     // APPLY_REMOTE_BOARD carry what the server holds. They are handled in
     // historyReducer, which applies them to every undo state, and never get
     // here.
@@ -816,8 +817,19 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
   if (action.type === "LOAD_CLOUD_STATE") {
     return { past: [], present: action.state, future: [], syncSeq: seenSeq(historyState, action.seq) };
   }
-  // The cloud load finished without a board to show (a new account). The
-  // states are unchanged; they are now up to date with what the load saw.
+  // The server has cards but no board (cards added through the API before the
+  // web app first saved). They replace the local cards, as a full load would,
+  // and the local board settings stay and are saved as the first board.
+  if (action.type === "LOAD_CLOUD_CARDS") {
+    return {
+      past: [],
+      present: { ...historyState.present, cards: action.cards },
+      future: [],
+      syncSeq: seenSeq(historyState, action.seq),
+    };
+  }
+  // The cloud load found nothing on the server (a new account). The states
+  // are unchanged; they are now up to date with what the load saw.
   if (action.type === "CLOUD_LOAD_DONE") {
     return { ...historyState, syncSeq: seenSeq(historyState, action.seq) };
   }
@@ -908,18 +920,27 @@ export function useAppState(userId?: string | null) {
     let isMounted = true;
 
     const loadFromCloud = async () => {
-      const cloudState = await loadStateFromSupabase();
+      const load = await loadCloudState();
       // Check isMounted to prevent update after unmount (memory leak fix)
       if (!isMounted) return;
       // Read straight after the load, before any realtime event can be
       // handled: the number of the server change the loaded state reflects.
+      // No realtime change can have reached the reducer ahead of this load
+      // and be overwritten by it: while a load is reading, sync.ts delivers
+      // nothing (it has no snapshot) and makes the load read again instead,
+      // and it installs the snapshot in the same step as the final read.
       const seq = getSyncSeq();
-      if (cloudState && !hasLoadedFromCloud.current) {
+      if (load.kind === "loaded" && !hasLoadedFromCloud.current) {
         hasLoadedFromCloud.current = true;
-        dispatch({ type: "LOAD_CLOUD_STATE", state: cloudState, seq });
-      } else {
+        dispatch({ type: "LOAD_CLOUD_STATE", state: load.state, seq });
+      } else if (load.kind === "cards-only" && !hasLoadedFromCloud.current) {
+        hasLoadedFromCloud.current = true;
+        dispatch({ type: "LOAD_CLOUD_CARDS", cards: load.cards, seq });
+      } else if (load.kind === "empty") {
         dispatch({ type: "CLOUD_LOAD_DONE", seq });
       }
+      // "unavailable": the server state is unknown. The local state stays
+      // marked as never having seen it, and sync.ts refuses to save it.
       // Mark the load attempted regardless of outcome. From this point on
       // the save effect is free to queue cloud writes. Anything that was
       // queued before (e.g. the initial empty default state from mount)

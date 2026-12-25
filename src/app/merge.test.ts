@@ -38,8 +38,29 @@ describe("mergeRemoteChange", () => {
   it("applies a server change that restores a value the local copy has since moved away from", () => {
     // Server went Old -> New earlier (base is New); now it goes back to Old.
     const newBase = { ...base, title: "New" };
-    const local = { ...newBase };
-    expect(mergeRemoteChange(local, newBase, { ...base }).title).toBe("Old");
+    expect(mergeRemoteChange({ ...newBase }, newBase, { ...base }).title).toBe("Old");
+    // The same when the local copy has an edit of its own to that field.
+    expect(mergeRemoteChange({ ...newBase, title: "Mine" }, newBase, { ...base }).title).toBe("Old");
+  });
+
+  it("counts only an object's own keys, so a key named like an inherited method can be removed", () => {
+    const withKey = { toString: "old", title: "T" } as Record<string, unknown>;
+    const merged = mergeRemoteChange({ ...withKey }, withKey, { title: "T" });
+    expect(Object.prototype.hasOwnProperty.call(merged, "toString")).toBe(false);
+    expect(JSON.stringify(merged)).toBe('{"title":"T"}');
+  });
+
+  it("keeps a server field named __proto__ as data", () => {
+    const remote = JSON.parse('{"__proto__":{"x":1},"title":"T"}') as Record<string, unknown>;
+    const merged = mergeRemoteChange({ title: "T" } as Record<string, unknown>, { title: "T" }, remote);
+    expect(JSON.stringify(merged)).toBe('{"title":"T","__proto__":{"x":1}}');
+    expect(Object.getPrototypeOf(merged)).toBe(Object.prototype);
+
+    // And merges into one the local copy already has, keeping the local addition.
+    const local = JSON.parse('{"__proto__":{"x":1,"mine":true}}') as Record<string, unknown>;
+    const base = JSON.parse('{"__proto__":{"x":1}}') as Record<string, unknown>;
+    const next = JSON.parse('{"__proto__":{"x":2}}') as Record<string, unknown>;
+    expect(JSON.stringify(mergeRemoteChange(local, base, next))).toBe('{"__proto__":{"x":2,"mine":true}}');
   });
 
   it("merges nested objects key by key and replaces arrays whole", () => {
