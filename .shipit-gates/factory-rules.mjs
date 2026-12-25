@@ -6,13 +6,23 @@
 export const PROTECTED = [
   /^\.github\//, /^\.shipit-gates\//, /^\.claude(-plugin)?\//, /^\.factory\//, /^\.vscode\//, /^\.husky\//,
   /(^|\/)\.git(\/|$)/, /(^|\/)\.git(attributes|modules|ignore)$/, /(^|\/)\.(npmrc|yarnrc(\.yml)?|nvmrc|mcp\.json)$/,
-  /(^|\/)(claude|agents)(\.local)?\.md$/, /^(hooks|agents|gates)\//, /(^|\/)codeowners$/,
+  /(^|\/)(claude|agents|gemini|skill|mandatory)(\.local)?\.md$/, /^\.cursor\//, /(^|\/)\.cursorrules$/, /^(hooks|agents|gates)\//, /(^|\/)codeowners$/,
   /(^|\/)\.env(\.|$)/, /(^|\/)(package|package-lock|npm-shrinkwrap)\.json$/, /(^|\/)(yarn|pnpm-lock|bun)\.(lock|lockb|yaml)$/,
   /(^|\/)(vitest|vite|jest|playwright|eslint|babel|postcss|tailwind)[^/]*\.(config|setup|workspace)\.[a-z]+$/,
   /(^|\/)(tsconfig[^/]*\.json|vercel\.(json|ts)|factory\.config\.json|makefile|dockerfile)$/,
 ].map((re) => new RegExp(re.source, 'i'));
 export const isProtected = (path, config) =>
   PROTECTED.some((re) => re.test(path)) || (config.protected ?? []).some((p) => new RegExp(p, 'i').test(path));
+
+export const DOCS_RE = '^(README\\.md|HISTORY\\.md|CHANGELOG\\.md|docs/)';
+export const TEST_RE = '(\\.(test|spec)\\.[A-Za-z0-9]+$|(^|/)(__tests__|__mocks__|__snapshots__)/)';
+// Records of the past. They were true when written, so nothing later makes them stale.
+export const isRecord = (path) => /(^|\/)(history|changelog)\.mdx?$|^docs\/(plans|specs|gameplans|pilot)\//i.test(path);
+// Docs a fix round may correct when the review shows the change made them untrue, even if the plan did not name
+// them. A fixed list, whatever docs_re says: Markdown anywhere else may be a prompt or a fixture, which is code.
+const PLAIN_DOCS = /^docs\/|(^|\/)readme\.md$|^(architecture|contributing|deployment|development|faq|install|roadmap|security|setup|testing|troubleshooting|usage)\.md$/i;
+export const isPlainDoc = (path, config) =>
+  /\.md$/i.test(path) && PLAIN_DOCS.test(path) && !isRecord(path) && !isProtected(path, config) && !new RegExp(config.test_re ?? TEST_RE).test(path);
 
 // test_files is one command, or a list of {match, command} tried in order against each test's path.
 export const testRules = (config) => (typeof config.test_files === 'string' ? [{ match: '', command: config.test_files }] : config.test_files);
