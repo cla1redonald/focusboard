@@ -317,6 +317,74 @@ describe("tags that share a name", () => {
       expect(reply.isError).toBe(false);
       expect(stored("a").card.tags).toEqual(["medium"]);
     });
+
+    it.each([
+      ["id:medium", "medium", "medium-effort"],
+      ["id:medium-effort", "medium-effort", "medium"],
+    ])("the same swap sent again (add %s) changes nothing", async (add, added, removed) => {
+      const swap = { add_tags: [add], remove_tags: ["Medium"] };
+      board(TAGS, { tags: ["high", removed] });
+      const first = await tool("focusboard_update_card", { card_id: "a", ...swap });
+      expect(first.body.changed).toBe(true);
+      expect(stored("a").card.tags).toEqual(["high", added]);
+      const version = stored("a").version;
+
+      const again = await tool("focusboard_update_card", { card_id: "a", ...swap });
+      expect(again.isError).toBe(false);
+      expect(again.body).toMatchObject({ ok: true, changed: false, undo_token: null });
+      expect(stored("a").card.tags).toEqual(["high", added]);
+      expect(stored("a").version).toBe(version);
+    });
+
+    it("a card holding both keeps the one being added and loses the other", async () => {
+      const reply = await remove(["medium", "medium-effort"], { add_tags: ["id:medium"] });
+      expect(reply.isError).toBe(false);
+      expect(stored("a").card.tags).toEqual(["medium"]);
+    });
+
+    it.each([
+      [["id:medium"], ["id:medium"]],
+      [["High"], ["high"]],
+    ])("adding %j and removing %j, which is one tag, is still refused", async (add, removeNames) => {
+      board(TAGS, { tags: ["medium", "high"] });
+      const reply = await tool("focusboard_update_card", { card_id: "a", add_tags: add, remove_tags: removeNames });
+      expect(reply.body.error.code).toBe("VALIDATION");
+      expect(reply.body.error.message).toContain("same tag");
+      expect(stored("a").card.tags).toEqual(["medium", "high"]);
+    });
+  });
+
+  it("a tag saved with a space on the end of its name is still found by name", async () => {
+    board([{ id: "t-1", name: "Ops ", color: "#1", categoryId: "priority" }]);
+    for (const name of ["Ops", "Ops "]) {
+      const added = await tool("focusboard_add_card", { title: `Tagged ${JSON.stringify(name)}`, tags: [name] });
+      expect(added.isError).toBe(false);
+      expect(stored(added.body.card.id).card.tags).toEqual(["t-1"]);
+      const res = await app.request("/api/cards/a", {
+        method: "PATCH",
+        headers: { "content-type": "application/json", authorization: auth },
+        body: JSON.stringify({ version: stored("a").version, blockedReason: name, tags: [name] }),
+      });
+      expect(res.status).toBe(200);
+      expect(stored("a").card.tags).toEqual(["t-1"]);
+    }
+  });
+
+  it("the REST routes trim a tag name, and an unknown one lists the ids of tags that share a name", async () => {
+    const send = (path: string, method: string, tags: string[]) =>
+      app.request(path, {
+        method,
+        headers: { "content-type": "application/json", authorization: auth },
+        body: JSON.stringify({ title: "From the API", version: 1, tags }),
+      });
+    for (const [path, method] of [["/api/cards", "POST"], ["/api/cards/a", "PATCH"]] as const) {
+      const unknown = await send(path, method, ["ghost"]);
+      expect(unknown.status).toBe(400);
+      expect(JSON.stringify(await unknown.json())).toContain("High, Medium (id:medium), Medium (id:medium-effort)");
+      expect((await send(path, method, ["  high "])).status).toBeLessThan(300);
+    }
+    expect(stored("a").card.tags).toEqual(["high"]);
+    expect(fakeDb.cardsOf(USER_A).map((c) => c.tags)).toEqual([["high"], ["high"]]);
   });
 });
 

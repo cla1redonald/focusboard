@@ -629,8 +629,16 @@ export const HOSTED_TOOLS: HostedToolDef[] = [
             "Names of existing tags (or id:<tag id>, when two tags share a name). Replaces the card's whole tag set; " +
             "an empty array removes all tags.",
         },
-        add_tags: { type: "array", items: { type: "string" }, description: "Tag names to add, keeping the others" },
-        remove_tags: { type: "array", items: { type: "string" }, description: "Tag names to remove, keeping the others" },
+        add_tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "Tag names to add (or id:<tag id>, when two tags share a name), keeping the others",
+        },
+        remove_tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "Tag names to remove (or id:<tag id>, when two tags share a name), keeping the others",
+        },
         blocked_reason: {
           type: ["string", "null"],
           maxLength: 500,

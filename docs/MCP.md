@@ -196,11 +196,11 @@ Five attempts are there because assistants send several tool calls at once. Four
 
 Arguments are checked before anything is written. An unknown column, an unknown tag name, a tag name that two tags share, notes over 5000 characters, a title over 300 and a date that does not exist are all `VALIDATION` errors. The REST routes cut over-long notes and titles to fit without saying so. These tools refuse them, so the caller finds out and can shorten the text itself.
 
-Tag arguments take a tag's name, in any letter case. Two tags can share a name: the default board has a priority tag and an effort tag both called Medium. A shared name is refused however it is typed (`Medium`, `medium`, `MEDIUM`), and the hint lists both tags in the form to pass back: `id:medium (Priority)`, `id:medium-effort (Effort)`. Pass `id:medium` for the first and `id:medium-effort` for the second, without the category in brackets.
+Tag arguments take a tag's name, in any letter case; spaces at either end are ignored. Two tags can share a name: the default board has a priority tag and an effort tag both called Medium. A shared name is refused however it is typed (`Medium`, `medium`, `MEDIUM`), and the hint lists both tags in the form to pass back: `id:medium (Priority)`, `id:medium-effort (Effort)`. Pass `id:medium` for the first and `id:medium-effort` for the second, without the category in brackets.
 
 `id:` followed by a tag's id always means that one tag. An id on its own works too, unless it is also a tag's name, in which case it is read as the name. That is why `medium` on its own is refused.
 
-`remove_tags` looks at the card. If the card holds only one of the tags that share the name, that one is removed. If it holds none of them, nothing changes. If it holds more than one, the call is refused with the same hint.
+`remove_tags` looks at the card. If the card holds only one of the tags that share the name, that one is removed. If it holds none of them, nothing changes. If it holds more than one, the call is refused with the same hint. A tag that the same call adds is left out of this, so `add_tags: ["id:medium"]` with `remove_tags: ["Medium"]` swaps the effort tag for the priority tag, and sending it again changes nothing.
 
 Replies and list rows show tag names, so two tags with one name look the same there. `POST /api/cards` and `PATCH /api/cards/:id` follow the same naming rule.
 

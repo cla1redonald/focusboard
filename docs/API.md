@@ -161,7 +161,7 @@ Create a card. `version` is not used (the card is new).
 | `title` | yes | trimmed, ≤300 chars |
 | `column` | no | default `backlog`; must be a valid column id |
 | `swimlane` | no | `work` (default) or `personal` |
-| `tags` | no | array of tag **names**, any letter case, or `id:<tag id>` (resolved to ids; unknown name → `400`; a name that two tags share → `400` listing each as `id:<tag id>`) |
+| `tags` | no | array of tag **names**, any letter case, spaces at either end ignored, or `id:<tag id>` (resolved to ids; unknown name → `400`; a name that two tags share → `400` listing each as `id:<tag id>`) |
 | `dueDate` | no | ISO date `YYYY-MM-DD` |
 | `notes` | no | ≤5000 chars |
 

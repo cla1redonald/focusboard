@@ -134,12 +134,25 @@ async function loadCardRows(
  * A name wins over an id, because the default board has a tag whose id is
  * "medium" and two tags named "Medium": with the id first, letter case alone
  * decided which one was stored. "id:<tag id>" always means that one tag.
+ * Spaces at either end do not count, in the text or in the tag's name, because
+ * the web app's settings can save a name with a space on the end.
  */
-export function matchTags(tags: Tag[], wanted: string): Tag[] {
+export function matchTags(tags: Tag[], text: string): Tag[] {
+  const wanted = text.trim();
   const byId = wanted.startsWith("id:") ? tags.filter((t) => t.id === wanted.slice(3)) : [];
   if (byId.length > 0) return byId;
-  const named = tags.filter((t) => t.name.toLowerCase() === wanted.toLowerCase());
+  const named = tags.filter((t) => tagNameKey(t) === wanted.toLowerCase());
   return named.length > 0 ? named : tags.filter((t) => t.id === wanted);
+}
+
+const tagNameKey = (tag: Tag): string => tag.name.trim().toLowerCase();
+
+/** The board's tags for an error. A name that several tags share is shown with each tag's id. */
+export function tagList(tags: Tag[]): string {
+  if (tags.length === 0) return "(none)";
+  const counts = new Map<string, number>();
+  for (const t of tags) counts.set(tagNameKey(t), (counts.get(tagNameKey(t)) ?? 0) + 1);
+  return tags.map((t) => ((counts.get(tagNameKey(t)) ?? 0) > 1 ? `${t.name} (id:${t.id})` : t.name)).join(", ");
 }
 
 /** Tags that share a name, each written the way a caller can pass it: "id:medium (Priority)". */

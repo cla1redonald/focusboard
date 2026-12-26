@@ -39,7 +39,7 @@ import {
 } from "./token.js";
 import { ok, fail } from "./envelope.js";
 import { TRIAGE_STATUSES } from "../../src/app/captureTypes.js";
-import { loadBoard, matchTags, slimCard, tagChoices, tagNameResolver, withCardCompletions, type BoardData } from "./board.js";
+import { loadBoard, matchTags, slimCard, tagChoices, tagList, tagNameResolver, withCardCompletions, type BoardData } from "./board.js";
 import { loadFocusSessions, loadMetrics, aggregateFocusSessions } from "./focus-data.js";
 import { BATCH_MOVE_MAX, NOTES_MAX_LENGTH } from "./constants.js";
 import { buildTodayPlan, buildTodayDailyPlan, getActiveCards } from "../../src/app/today.js";
@@ -642,7 +642,7 @@ function tagIdsFromNames(
     }
     const match = matches[0];
     if (!match) {
-      return { error: `Unknown tag "${n}" — existing tags: ${tags.map((t) => t.name).join(", ") || "(none)"}` };
+      return { error: `Unknown tag "${n}". Existing tags: ${tagList(tags)}` };
     }
     ids.push(match.id);
   }

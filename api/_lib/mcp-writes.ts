@@ -32,6 +32,7 @@ import {
   sameJson,
   stableJson,
   tagChoices,
+  tagList,
   type BoardData,
 } from "./board.js";
 import {
@@ -114,15 +115,6 @@ function columnTitle(board: BoardData, id: string): string {
   return board.columns.find((col) => col.id === id)?.title ?? id;
 }
 
-/** The board's tags for a hint. A name that several tags share is shown with each tag's id. */
-function tagList(board: BoardData): string {
-  const tags = board.state.tags ?? [];
-  if (tags.length === 0) return "(none)";
-  const counts = new Map<string, number>();
-  for (const t of tags) counts.set(t.name.toLowerCase(), (counts.get(t.name.toLowerCase()) ?? 0) + 1);
-  return tags.map((t) => ((counts.get(t.name.toLowerCase()) ?? 0) > 1 ? `${t.name} (id:${t.id})` : t.name)).join(", ");
-}
-
 /**
  * Map tag names to the board's tag ids. An unknown name is an error, never
  * dropped.
@@ -133,10 +125,10 @@ function tagList(board: BoardData): string {
  * could not be set at all. A name that several tags share, in any letter case,
  * is refused with "id:<tag id>" for each, which is how a caller picks one.
  *
- * `onCard` is for removal: a shared name means the tag of that name the card
- * holds. It is refused only when the card holds more than one of them.
+ * `removable` is for removal: a shared name means the tag of that name among
+ * these ids. It is refused only when they hold more than one of them.
  */
-export function tagIds(board: BoardData, names: unknown, label = "tags", onCard?: string[]): string[] {
+export function tagIds(board: BoardData, names: unknown, label = "tags", removable?: string[]): string[] {
   if (!Array.isArray(names)) throw new ToolFailure("VALIDATION", `${label} must be an array of tag names`);
   const tags = board.state.tags ?? [];
   const ids: string[] = [];
@@ -144,9 +136,9 @@ export function tagIds(board: BoardData, names: unknown, label = "tags", onCard?
     if (typeof name !== "string") throw new ToolFailure("VALIDATION", `${label} must be an array of tag names`);
     const wanted = name.trim();
     let matches = matchTags(tags, wanted);
-    if (matches.length > 1 && onCard) {
-      matches = matches.filter((t) => onCard.includes(t.id));
-      if (matches.length === 0) continue; // none of them is on the card: already removed
+    if (matches.length > 1 && removable) {
+      matches = matches.filter((t) => removable.includes(t.id));
+      if (matches.length === 0) continue; // none of them is there to remove: already done
     }
     if (matches.length > 1) {
       throw new ToolFailure(
@@ -160,7 +152,7 @@ export function tagIds(board: BoardData, names: unknown, label = "tags", onCard?
       throw new ToolFailure(
         "VALIDATION",
         `Unknown tag "${name}"`,
-        `Existing tags: ${tagList(board)}. Tags are created in the web app.`
+        `Existing tags: ${tagList(tags)}. Tags are created in the web app.`
       );
     }
     if (!ids.includes(match.id)) ids.push(match.id);
@@ -743,7 +735,11 @@ export async function updateCard(userId: string, args: Args, now: Date = new Dat
     if (args.tags !== undefined) nextTags = tagIds(board, args.tags);
     if (args.add_tags !== undefined || args.remove_tags !== undefined) {
       const add = args.add_tags === undefined ? [] : tagIds(board, args.add_tags, "add_tags");
-      const remove = args.remove_tags === undefined ? [] : tagIds(board, args.remove_tags, "remove_tags", oldTags);
+      // A shared name in remove_tags never means the tag this call adds. Without
+      // that, a swap sent again finds the added tag on the card and reads the
+      // name as that one.
+      const removable = oldTags.filter((id) => !add.includes(id));
+      const remove = args.remove_tags === undefined ? [] : tagIds(board, args.remove_tags, "remove_tags", removable);
       const both = add.filter((id) => remove.includes(id));
       if (both.length > 0) throw new ToolFailure("VALIDATION", "The same tag is in add_tags and remove_tags");
       nextTags = [...oldTags.filter((id) => !remove.includes(id)), ...add.filter((id) => !oldTags.includes(id))];
