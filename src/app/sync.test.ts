@@ -449,6 +449,23 @@ describe("the snapshot belongs to one account", () => {
     expect(db.rows.has("a-card")).toBe(true);
   });
 
+  it("a load asked for one account while another is signed in reads nothing and leaves writes off", async () => {
+    const db = makeDb({ blob: nonCardsOf(baseState), rows: [{ id: "b-card", card_json: makeCard("b-card"), version: 1 }] });
+    const sync = await importSyncWith(db);
+    // The board was mounted for account A; account B (user-123) is signed in now.
+    expect(await sync.loadCloudState("account-a")).toEqual({ kind: "unavailable" });
+    expect(db.calls.cardReads).toBe(0);
+
+    const aState = { ...baseState, cards: [makeCard("typed-by-a")] };
+    expect(await sync.saveStateToSupabase(aState, Infinity)).toBe(false);
+    expect(db.calls.blobUpserts).toHaveLength(0);
+    expect(db.calls.cardInserts).toHaveLength(0);
+    expect(db.calls.cardDeletes).toHaveLength(0);
+
+    // Asked for the account that is signed in, the load answers.
+    expect((await sync.loadCloudState("user-123")).kind).toBe("loaded");
+  });
+
   it("a load that finds no signed-in user clears the earlier snapshot", async () => {
     const db = makeDb({ blob: nonCardsOf(baseState), rows: [{ id: "a-card", card_json: makeCard("a-card"), version: 1 }] });
     const sync = await importSyncWith(db);
@@ -1436,6 +1453,53 @@ describe("subscribeToBoardChanges (realtime)", () => {
     db.fire("DELETE", "cards", { old: { user_id: "user-123", id: "card-1" } });
     expect(onCards).toHaveBeenCalledTimes(1);
     expect(onCards.mock.calls[0]![0]).toMatchObject({ upserts: [], removes: ["card-1"] });
+  });
+
+  it("the event of our own delete is still known as ours when it arrives long after the card was created again", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const card = makeCard("card-1");
+      const { db, sync, onCards } = await subscribed([{ id: "card-1", card_json: card, version: 2 }]);
+
+      await sync.saveStateToSupabase({ ...baseState, cards: [] }, Infinity); // delete, confirmed
+      vi.setSystemTime(Date.now() + 5_000);
+      await sync.saveStateToSupabase({ ...baseState, cards: [card] }, Infinity); // undo: created again
+      // The delete's event is very late: well past the usual wait for it.
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+      db.fire("DELETE", "cards", { old: { user_id: "user-123", id: "card-1" } });
+
+      // It does not remove the new card, here or in the snapshot.
+      expect(onCards).not.toHaveBeenCalled();
+      db.calls.cardInserts.length = 0;
+      await sync.saveStateToSupabase({ ...baseState, cards: [card] }, Infinity);
+      expect(db.calls.cardInserts).toHaveLength(0);
+
+      // Only that one event is owed. The next delete is someone else's.
+      db.fire("DELETE", "cards", { old: { user_id: "user-123", id: "card-1" } });
+      expect(onCards).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("without the card being created again, the wait for our delete's event still runs out", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const card = makeCard("card-1");
+      const { db, sync, onCards } = await subscribed([{ id: "card-1", card_json: card, version: 2 }]);
+      await sync.saveStateToSupabase({ ...baseState, cards: [] }, Infinity); // delete, confirmed; its event is lost
+      vi.setSystemTime(Date.now() + 2 * 60_000);
+
+      // Another device creates the card again and later deletes it. That
+      // delete is not taken for our lost event.
+      db.fire("INSERT", "cards", { new: { user_id: "user-123", id: "card-1", card_json: card, version: 1, updated_at: "2030-01-01T00:00:00.000Z" } });
+      onCards.mockClear();
+      db.fire("DELETE", "cards", { old: { user_id: "user-123", id: "card-1" } });
+      expect(onCards).toHaveBeenCalledTimes(1);
+      expect(onCards.mock.calls[0]![0]).toMatchObject({ removes: ["card-1"] });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("drops the late echo of our own card update after the card was deleted and created again", async () => {

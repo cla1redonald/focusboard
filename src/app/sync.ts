@@ -278,10 +278,10 @@ export async function loadStateFromSupabase(): Promise<AppState | null> {
   return load.kind === "loaded" ? load.state : null;
 }
 
-export async function loadCloudState(): Promise<CloudLoad> {
+export async function loadCloudState(expectedUserId?: string): Promise<CloudLoad> {
   const generationBefore = loadGeneration;
   try {
-    return await readCloudState();
+    return await readCloudState(expectedUserId);
   } catch (error) {
     // A request that throws is a load that failed: the server state is
     // unknown. If no newer load or reset has taken over, stop keeping events
@@ -292,7 +292,7 @@ export async function loadCloudState(): Promise<CloudLoad> {
   }
 }
 
-async function readCloudState(): Promise<CloudLoad> {
+async function readCloudState(expectedUserId?: string): Promise<CloudLoad> {
   const unavailable: CloudLoad = { kind: "unavailable" };
   if (!supabase) return unavailable;
 
@@ -304,7 +304,10 @@ async function readCloudState(): Promise<CloudLoad> {
   loadEvents = [];
 
   const { data: { user } } = await supabase.auth.getUser();
-  if (!user) {
+  // No signed-in user, or not the one the caller holds a state for (the
+  // account changed under a mounted board): nothing is read and no snapshot
+  // is installed, so nothing of that state can be saved to this account.
+  if (!user || (expectedUserId !== undefined && user.id !== expectedUserId)) {
     if (generation === loadGeneration) loadEvents = null;
     return unavailable;
   }
@@ -596,6 +599,11 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
   // 1. Non-card state → the blob, cards key stripped, only when it changed.
   // Skipped when another writer changed the board after this state was
   // produced: saving it would put the old board back over theirs.
+  // The blob has no version column, so this guard rests on that writer's
+  // event having arrived. That is true of every board save, including the
+  // repeat of one whose outcome is unknown: a board saved elsewhere whose
+  // event was missed is overwritten. Closing that needs a compare-and-swap
+  // on app_state (see "Known limits" in docs/SUPABASE.md).
   const nonCards = stripCards(state);
   const nonCardsJson = stableJson(nonCards);
   if ((nonCardsJson !== lastSyncedNonCardsJson || boardOutcomeUnknown) && boardSeq <= stateSeq) {
@@ -709,6 +717,12 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
     // it arrives after the card has been deleted again.
     const insertedAt = new Date();
     for (const { card, json } of inserts) {
+      // A card this client deleted is being created again (an undo) while the
+      // event of that delete is still owed. From here on a DELETE event taken
+      // for another writer's would remove the new card, so the wait no longer
+      // runs out: the next DELETE event for the id is the owed one, however
+      // late it is (events come in commit order).
+      for (const wait of awaitedDeleteEchoes.get(card.id) ?? []) wait.until = Infinity;
       pendingCardStamps.set(card.id, insertedAt.getTime());
       rememberOwnWrite(ownCardWrites, `${card.id}:${insertedAt.getTime()}:${json}`);
     }

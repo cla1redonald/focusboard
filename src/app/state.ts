@@ -839,10 +839,14 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
   // The load replaces the local copy, which is a cache of unknown age. What
   // the user has done since this session started (while the load was reading,
   // or after an earlier attempt failed) is carried across: see carryLocalEdits.
+  // What was carried across is one undo step, back to the board exactly as
+  // the server sent it (never to anything older). With nothing carried there
+  // is no step.
   if (action.type === "LOAD_CLOUD_STATE") {
+    const carried = carryLocalEdits(historyState.beforeLoad, present, action.state);
     return {
-      past: [],
-      present: carryLocalEdits(historyState.beforeLoad, present, action.state),
+      past: carried === action.state || sameValue(carried, action.state) ? [] : [action.state],
+      present: carried,
       future: [],
       syncSeq: seenSeq(historyState, action.seq),
       beforeLoad: null,
@@ -854,9 +858,13 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
   // session carried across in the same way), and the local board settings
   // stay and are saved as the first board.
   if (action.type === "LOAD_CLOUD_CARDS") {
+    const carried = { ...present, cards: carryCardEdits(historyState.beforeLoad?.cards, present.cards, action.cards) };
+    // The same single undo step: the local board as it was before the user
+    // touched it, with the server's cards.
+    const asLoaded = { ...(historyState.beforeLoad ?? present), cards: action.cards };
     return {
-      past: [],
-      present: { ...present, cards: carryCardEdits(historyState.beforeLoad?.cards, present.cards, action.cards) },
+      past: sameValue(carried, asLoaded) ? [] : [asLoaded],
+      present: carried,
       future: [],
       syncSeq: seenSeq(historyState, action.seq),
       beforeLoad: null,
@@ -1049,7 +1057,11 @@ export function useAppState(userId?: string | null) {
     let failedAttempts = 0;
 
     const loadFromCloud = async () => {
-      const load = await loadCloudState();
+      // The load is for the account this hook was mounted for. If another
+      // account has signed in since (in another tab, say), it answers
+      // "unavailable": this state, and what was typed into it, belongs to
+      // the first account and must not be carried into the second one's board.
+      const load = await loadCloudState(userId ?? undefined);
       // Check isMounted to prevent update after unmount (memory leak fix)
       if (!isMounted) return;
       // Read straight after the load, before any realtime event can be

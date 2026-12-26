@@ -34,7 +34,14 @@ const cloudCardsState: AppState = {
 describe("useAppState ↔ Supabase sync", () => {
   beforeEach(() => {
     vi.resetModules();
-    vi.doUnmock("./storage");
+    // The real storage module, minus its one-second debounced write: a write
+    // left pending by one test would otherwise land in localStorage while a
+    // later test is mounting, and be read back as that test's stored board.
+    vi.doMock("./storage", async () => ({
+      ...(await vi.importActual<typeof import("./storage")>("./storage")),
+      debouncedSaveState: vi.fn(),
+      flushSaveState: vi.fn(),
+    }));
     localStorage.clear();
   });
 
@@ -602,12 +609,35 @@ describe("useAppState ↔ Supabase sync", () => {
 
         expect(titles(hook)).toEqual(["Card a", "Card b", "Typed while loading"]);
         expect(hook.result.current.state.cards[0]!.notes).toBe("From the server");
-        // The load itself is still not a step that can be undone.
-        expect(hook.result.current.canUndo).toBe(false);
         // The state with the new card is saved as having seen the load.
         const [saved, seq] = debouncedSave.mock.calls.at(-1) as [AppState, number];
         expect(saved.cards.map((c) => c.title)).toContain("Typed while loading");
         expect(seq).toBe(7);
+
+        // What was carried across is one undo step, back to the board exactly
+        // as the server sent it. Nothing older can be reached.
+        expect(hook.result.current.canUndo).toBe(true);
+        pressUndo();
+        expect(titles(hook)).toEqual(["Card a", "Card b"]);
+        expect(hook.result.current.state.cards[0]!.notes).toBe("From the server");
+        expect(hook.result.current.canUndo).toBe(false);
+        pressUndo();
+        expect(titles(hook)).toEqual(["Card a", "Card b"]);
+      });
+
+      it("a load with nothing to carry leaves no undo step", async () => {
+        const stored = { ...board, cards: [card("a"), card("gone-elsewhere")] };
+        const { pending, answer } = held();
+        const { hook } = await mountWithCloud(pending, stored);
+        await answer({ kind: "loaded", state: { ...board, cards: [card("a", { notes: "From the server" }), card("b")] } });
+        expect(titles(hook)).toEqual(["Card a", "Card b"]);
+        expect(hook.result.current.canUndo).toBe(false);
+      });
+
+      it("the load is asked for the account the board was mounted for", async () => {
+        await mountWithCloud({ ...board, cards: [card("a")] });
+        const sync = await import("./sync");
+        expect(sync.loadCloudState).toHaveBeenCalledWith("user-z");
       });
 
       it("a card changed while loading keeps the change on top of the server's copy; where both changed a field, the server's wins", async () => {
@@ -698,6 +728,19 @@ describe("useAppState ↔ Supabase sync", () => {
         act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Typed while loading" }));
         await answer({ kind: "cards-only", cards: [card("a"), card("b")] });
         expect(titles(hook)).toEqual(["Card a", "Card b", "Typed while loading"]);
+        // One undo step, back to the server's cards.
+        expect(hook.result.current.canUndo).toBe(true);
+        pressUndo();
+        expect(titles(hook)).toEqual(["Card a", "Card b"]);
+        expect(hook.result.current.canUndo).toBe(false);
+      });
+
+      it("cards and no board, with nothing to carry, leaves no undo step", async () => {
+        const stored = { ...board, cards: [card("a"), card("gone-elsewhere")] };
+        const { pending, answer } = held();
+        const { hook } = await mountWithCloud(pending, stored);
+        await answer({ kind: "cards-only", cards: [card("a"), card("b")] });
+        expect(titles(hook)).toEqual(["Card a", "Card b"]);
         expect(hook.result.current.canUndo).toBe(false);
       });
 
