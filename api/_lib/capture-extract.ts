@@ -241,12 +241,37 @@ const SHIFTS_WEEK = wholeWord(
 );
 
 /**
+ * Signs that a weekday comes with a date, a count or a month: "Tuesday 5/1",
+ * "the 2nd Tuesday in January", "in 2 Tuesdays". An ordinal, a month or a date
+ * in figures counts anywhere in the text. A plain number, "first" and "may" are
+ * too common for that ("send 3 copies", "first thing", "you may"), so a number
+ * and "first" count only beside the weekday, and "may" only where a month goes.
+ * A time of day ("Tuesday 3pm", "10:30 Tuesday") is not a date.
+ */
+const ANY_WEEKDAY = "(?:sun|mon|tues?|wed(?:nes|s)?|thu(?:rs?)?|fri|sat(?:ur)?)(?:days?)?";
+const COUNT = "\\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|couple(?:\\s{1,3}of)?|few|several|first";
+const TIME = "\\d{1,2}(?:[:.]\\d{2})?(?:\\s?[-\u2013]\\s?\\d{1,2}(?:[:.]\\d{2})?)?\\s{0,3}(?:[ap]\\.?m|h|o.?clock)(?!\\p{L})|\\d{1,2}:\\d{2}";
+const PLACES_WEEKDAY = [
+  wholeWord("\\d{1,3}(?:st|nd|rd|th)|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|\\p{L}{3,6}teenth|twentieth|thirtieth"),
+  wholeWord(
+    "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+  ),
+  wholeWord("(?:in|of|by|on|for|this|early|mid|late|until|\\d)[\\s-]{1,3}may|may\\s{1,3}\\d{1,2}"),
+  /(?<![\d/])\d{1,2}\/\d{1,2}(?!\d)/,
+  new RegExp(`(?<![\\p{L}\\d:])(?:${COUNT})[\\s*_~(-]{1,5}${ANY_WEEKDAY}(?!\\p{L})`, "iu"),
+  new RegExp(
+    `(?<!\\p{L})${ANY_WEEKDAY}[\\s,.*_~()-]{0,6}(?:the\\s{1,3})?(?!${TIME})(?:\\d|first(?!\\p{L}|\\s{1,3}thing))`,
+    "iu"
+  ),
+];
+
+/**
  * A check in code on dates the model worked out from a weekday name. When the
  * text holds a word that may be a weekday, a due date stays clear only if:
  *   - the text gives that date itself ("27 December", "2026-12-27"), or
- *   - no word anywhere in the text can move the week (SHIFTS_WEEK), and it is
- *     the "today" or "tomorrow" the text names, or falls on a weekday the text
- *     names.
+ *   - the text writes out no other date, nothing in it can move the week
+ *     (SHIFTS_WEEK) or place the weekday (PLACES_WEEKDAY), and it is the "today" or
+ *     "tomorrow" the text names, or falls on a weekday the text names.
  * "sat", "sun" and "wed" may not be days, so one of them vouches for a date only
  * when the text names no other weekday: in "we sat down, send it by Friday" a
  * Saturday is a wrong sum. Everything else is marked unsure with its date kept
@@ -257,10 +282,10 @@ export function doubtWeekdayDates(suggestions: ParsedCaptureCard[], text: string
   const named = [0, 1, 2, 3, 4, 5, 6].filter((day) => WEEKDAY_WORDS[day].test(text));
   if (named.length === 0) return suggestions;
   const vouched = named.length === 1 ? named : named.filter((day) => MAY_NOT_BE_A_DAY[day]?.test(text) ?? true);
-  const otherWeek = SHIFTS_WEEK.test(text);
   const start = promptDate(today).getTime();
   // Month and day only: a date written without a year has none to compare.
   const written = new Set(statedDates(text, start).map((ms) => new Date(ms).toISOString().slice(5, 10)));
+  const otherWeek = written.size > 0 || SHIFTS_WEEK.test(text) || PLACES_WEEKDAY.some((sign) => sign.test(text));
   const relative: number[] = [];
   if (/\b(?:today|tonight)\b/i.test(text)) relative.push(start);
   if (/\btomorrow\b/i.test(text)) relative.push(start + 86_400_000);

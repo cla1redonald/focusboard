@@ -215,7 +215,11 @@ stored or sent, and the removed text is not kept. That covers:
   `xoxb-` or `whsec_`), private key blocks and long signed tokens,
 - a value written after a label such as "password", "passcode", "token",
   "secret" or "api key", whether the label is followed by a colon, an equals
-  sign, or the words "is" or "was". A value in quotes may hold spaces,
+  sign, the words "is" or "was" (with or without a colon after them), or one
+  of the forms code uses (`:=`, `=>`, `: string =`). Bold, italic, strike and
+  code marks and closing HTML tags around the label are passed over, so
+  "*password:* ..." and "<b>password:</b> ..." count. A value in quotes may
+  hold spaces,
 - a value given to a setting whose name ends in one of those words, as in
   `DB_PASSWORD=...`, `"clientSecret": "..."` or `stripe.api_key = ...`. It is
   found wherever it stands: after another label ("Note: DB_PASSWORD=..."),
@@ -230,7 +234,8 @@ stored or sent, and the removed text is not kept. That covers:
 It is a set of patterns, not a guarantee. Left alone on purpose: a PIN or door
 code (they look like any other short number and are often the task itself), a
 booking or order confirmation code, and a secret written with no label and no
-known shape. The same removal is applied to every string in the metadata, at
+known shape. Some labelled forms are missed too: see "Known limits". The same
+removal is applied to every string in the metadata, at
 any depth, and to an item a caller has already split.
 
 Secrets are removed before text is cut to its length limit, on every route. Cut
@@ -267,6 +272,16 @@ plurals). That covers "next Tuesday", "Friday week", "a week on Friday" and "the
 Friday after next" without a rule for each. It also holds "send it after lunch
 on Friday", on purpose: that costs one tap.
 
+The same happens when the text writes out a date and the chosen one is not it,
+and when something in the text places the weekday:
+
+- a month name, a date in figures ("5/1") or an ordinal ("2nd", "5th",
+  "twelfth"), anywhere in the text,
+- a plain number or "first" beside the weekday ("Tuesday 5", "in 2 Tuesdays",
+  "the first Tuesday"). A time ("Tuesday 3pm"), "first thing" and a number
+  elsewhere in the text do not count,
+- "may" where a month would go ("in May", "5 May"), but not "you may".
+
 "Sat", "sun" and "wed" always count as possible weekdays, in capitals or not.
 That means a text with "we sat down" or "sun cream" in it can be held for
 review when its date was right. This is on purpose: a suggestion held by
@@ -296,10 +311,23 @@ Friday.
 - A one-time code that reads like a year is still removed, so "The security code
   was 2024 last year" loses "2024". A real code can be any four digits, and
   keeping the ones that look like years would keep some real codes.
+- These forms of a labelled secret are not caught: `<password>...</password>` as
+  an XML element, `--password ...` with a space, a Kubernetes `name:` and
+  `value:` pair, a list (`"password": ["..."]`), triple quotes, "password for
+  staging: ...", "pw: ...", "passwords: ...", "password - ...", and a table row
+  with the label in one cell and the value in the next. A value with a known
+  key shape is still removed in any of them.
+- Formatting that closes after the colon ("password:* ...") is passed over only
+  when it was opened on the same line, within 200 characters before the label.
+- A quoted password that holds the other kind of quote or an escaped quote, and
+  a password holding "/" or "@" inside an address, can be missed or only partly
+  removed. A setting name longer than 81 characters is not recognised. When a
+  value runs straight into another label with no space between them, as in
+  `token=...&password: ...`, the second value can be missed.
 - The weekday check cannot tell this Friday from the Friday after when the text
   says only "Friday". It reads a written date only when the month is a word or
-  the date is in the form 2026-12-27, so "Sat 27/12" is held if the date chosen
-  is not a Saturday.
+  the date is in the form 2026-12-27. So "Tuesday 5/1", "Tuesday the 5th" and
+  "Tuesday 5th of January" are always held, even when the date chosen is right.
 - A browser tab still running the version from before this change keeps its
   old behaviour until it is reloaded.
 

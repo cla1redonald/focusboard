@@ -301,17 +301,76 @@ const VALUE =
 // harmless label cannot hide a secret named inside its own value, as in
 // "Note: DB_PASSWORD=..." or a web address with several parameters.
 
+// Formatting that may end between a label and its separator: "*password*:",
+// "**password**:", "`password`:", "<b>password</b>:".
+const CLOSE_TAG = String.raw`<\/[A-Za-z][A-Za-z0-9]{0,9}>`;
+const LABEL_END = String.raw`[*_~\x60]{0,6}(?:${CLOSE_TAG}){0,3}`;
+// ":" and "=", and the forms code uses: ":=", "=>" and ": string =".
+const OPERATOR = String.raw`(?::\s{0,5}(?:string|String|str)\s{0,5}=|:=|=>|[:=])`;
+
 // "password: hunter2" and "the password is hunter2" keep the label and lose the
 // value. The value must look like a credential (a digit, or long) so "token:
 // please resend" and "the password is changing" are left alone.
-const LABEL =
-  /\b(?<name>pass(?:word|wd|code|phrase)?|pwd|secret|api[ _-]?key|(?:access|auth|bearer|refresh)[ _-]?token|token)\b(?:\s{0,40}[:=]\s{0,40}|\s{1,5}(?:is|was)\s{1,5})/gi;
+const LABEL = new RegExp(
+  String.raw`\b(?<name>pass(?:word|wd|code|phrase)?|pwd|secret|api[ _-]?key|(?:access|auth|bearer|refresh)[ _-]?token|token)\b${LABEL_END}` +
+    String.raw`(?:\s{0,40}${OPERATOR}\s{0,40}|\s{1,5}(?:is|was)(?:\s{0,5}[:=]\s{0,40}|\s{1,5}|(?=[*~\x60]|<\/)))`,
+  "gi"
+);
 
 // The same for a label written as a name in a config file, an environment
 // variable or JSON: DB_PASSWORD=..., client_secret: ..., "apiKey": "...".
 // A word edge is no use here, because an underscore is not one.
-const CONFIG_NAME =
-  /(?<kq>\\{0,4}["'])?(?<![A-Za-z0-9_.-])(?<name>[A-Za-z0-9_.-]{2,81})\k<kq>(?<sep>\s{0,40}[:=]\s{0,40})/g;
+const CONFIG_NAME = new RegExp(
+  String.raw`(?<kq>\\{0,4}["'])?(?<![A-Za-z0-9_.-])(?<name>[A-Za-z0-9_.-]{2,81})\k<kq>${LABEL_END}` +
+    String.raw`(?<sep>(?:\s{1,5}(?:is|was))?\s{0,40}${OPERATOR}\s{0,40})`,
+  "g"
+);
+
+// The same formatting when it ends after the separator: "*password:* ...",
+// "<b>password:</b> ...". Read from one fixed position only.
+const MARKS = /[*_~`]{1,6}/y;
+const CLOSE_TAGS = new RegExp(`(?:${CLOSE_TAG}){1,3}`, "y");
+const GAP = /\s{0,40}/y;
+
+/**
+ * Where the value starts, once formatting that closes after the separator is
+ * passed over. Marks count only when the same marks were opened earlier on the
+ * line. Without that, the *** a build log prints for a hidden value would be
+ * skipped, and the name on the next line taken for the value.
+ */
+function skipClosing(text: string, nameAt: number, name: string, at: number): number {
+  const read = (pattern: RegExp, from: number): string => {
+    pattern.lastIndex = from;
+    return pattern.exec(text)?.[0] ?? "";
+  };
+  let end = at;
+  const marks = read(MARKS, at);
+  if (marks) {
+    // A name may itself start with the mark, as in "_password:_".
+    const before = text.slice(Math.max(0, nameAt - 200), nameAt) + (/^_{0,6}/.exec(name)?.[0] ?? "");
+    const line = before.slice(before.lastIndexOf("\n") + 1);
+    const opening = [...marks].reverse().join("");
+    for (let i = line.indexOf(opening); i >= 0; i = line.indexOf(opening, i + 1)) {
+      if (i > 0 && /[A-Za-z0-9]/.test(line[i - 1])) continue; // inside a word, as in DB_PASSWORD
+      end += marks.length;
+      break;
+    }
+  }
+  end += read(CLOSE_TAGS, end).length;
+  return end === at ? at : end + read(GAP, end).length;
+}
+
+// A setting name with its own separator and value, as in "OAUTH2_TOKEN = ...".
+// A gap must follow the name or the separator: "NAME=value" with none is one
+// unbroken run, and goes whole. "==" is how some keys end, not a separator.
+const SETTING = /(?<setting>[A-Za-z0-9][A-Za-z0-9_.-]{1,80})(?:\s{1,40}[:=]|[:=]\s)\s{0,40}[^\s=]/y;
+
+/** Whether what follows a label is not its value but the name of a secret setting. */
+function startsSetting(text: string, at: number): boolean {
+  SETTING.lastIndex = at;
+  const name = SETTING.exec(text)?.groups?.setting;
+  return name !== undefined && namesSecret(name);
+}
 
 type LabelGroups = { name: string; kq?: string; sep?: string };
 
@@ -333,13 +392,15 @@ function removeLabelled(
   for (let found = label.exec(text); found; found = label.exec(text)) {
     const names = found.groups as LabelGroups;
     if (!mayHold(names.name)) continue;
-    const at = label.lastIndex;
+    const at = skipClosing(text, found.index + (names.kq ?? "").length, names.name, label.lastIndex);
     VALUE.lastIndex = at;
     const value = VALUE.exec(text)?.groups;
     if (!value) continue;
     const start = at + (value.q ?? "").length;
     if (NOTES.some((note) => text.startsWith(note, start))) continue;
     if (!isSecret(names, value.quoted ?? value.bare)) continue;
+    // The search goes on from here, and finds the setting by its own name.
+    if (value.bare !== undefined && startsSetting(text, start)) continue;
     out += text.slice(copied, at) + SECRET_NOTE;
     copied = VALUE.lastIndex;
     label.lastIndex = copied;
@@ -462,7 +523,7 @@ export function redactSecrets(input: string): { text: string; removed: number } 
     if (/^[{[(]{1,20}$/.test(value)) return false;
     // Written the way a machine reads it (NAME=value, an all-capitals name, or
     // a quoted key), the value is a credential whatever it looks like.
-    const machine = Boolean(kq) || sep === "=" || (/^[A-Z0-9_]+$/.test(name) && name.includes("_"));
+    const machine = Boolean(kq) || /^(?::=|=>?)$/.test(sep ?? "") || (/^[A-Z0-9_]+$/.test(name) && name.includes("_"));
     return machine || looksSecret(value);
   });
   removed += labelled.removed + named.removed;

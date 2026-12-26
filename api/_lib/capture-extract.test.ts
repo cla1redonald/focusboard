@@ -489,6 +489,78 @@ describe("words that move a weekday to another week", () => {
   });
 });
 
+// From the last review. 2026-12-29 is the Tuesday after the day of capture.
+describe("a date, an ordinal, a number or a month beside a weekday", () => {
+  const confidence = (text: string, dueDate: string) =>
+    doubtWeekdayDates([{ id: "s1", title: "Call the plumber", confidence: 0.9, parsed: true, dueDate }], text, TODAY)[0].confidence;
+  const NEAREST = "2026-12-29";
+
+  it.each([
+    "Send it Tuesday 5th Jan",
+    "Send it Tuesday 5 January",
+    "Send it Tuesday 5/1",
+    "Send it Tuesday 05/01/2027",
+    "Send it Tuesday 5.1",
+    "Send it 5/1, a Tuesday",
+    "Send it Tuesday the 5th",
+    "Send it Tuesday (5th)",
+    "Send it Tuesday 5",
+    "Send it on the 5th, Tuesday",
+    "Send it on the 2nd Tuesday in January",
+    "Send it on the 3rd Tuesday of January",
+    "Send it on the first Tuesday in February",
+    "Send it on the first Tuesday in May",
+    "Send it on the fifth Tuesday",
+    "Send it Tuesday the twelfth",
+    "Send it on a Tuesday in January",
+    "Send it one Tuesday in May",
+    "Send it in 2 Tuesdays",
+    "Send it two Tuesdays from now",
+    "Send it in a couple of Tuesdays",
+    "Send it in *2* Tuesdays",
+    "Send it Tuesday w/c 4 Jan",
+    "Send it Tuesday, 2027-01-05",
+  ])("holds the nearest Tuesday for: %s", (text) => {
+    expect(confidence(text, NEAREST)).toBe(0.5);
+  });
+
+  it("keeps the date that is written out", () => {
+    expect(confidence("Send it Tuesday 5th Jan", "2027-01-05")).toBe(0.9);
+    expect(confidence("Send it Tuesday, 2027-01-05", "2027-01-05")).toBe(0.9);
+    expect(confidence("Send it Tuesday 29 December", NEAREST)).toBe(0.9);
+  });
+
+  it.each([
+    "Send it by Tuesday",
+    "Dentist Tuesday 3pm",
+    "Dentist Tuesday 3 pm",
+    "Dentist Tuesday 10:30",
+    "Dentist Tuesday 10.30am",
+    "Dentist Tuesday 5-6pm",
+    "Dentist Tuesday at 3",
+    "Dentist 10:30 Tuesday",
+    "Dentist 3pm Tuesday",
+    "First thing Tuesday, call Sam",
+    "Call Sam Tuesday first thing",
+    "Send 3 copies to Sam by Tuesday",
+    "1. Tuesday: call Sam",
+    "You may send it on Tuesday",
+    "Decide by Tuesday",
+  ])("stays clear for: %s", (text) => {
+    expect(confidence(text, NEAREST)).toBe(0.9);
+  });
+
+  it("reads 10,000 crafted characters quickly", () => {
+    for (const piece of ["1", "1/", "1 ", "12 tue", "tue ", `tue${" ".repeat(6)}`, "tue the ", "first ", "two ", "couple of ", "5-6", "tue 10:30-", "tue 1 - 1 ", "aaaaaaaat", "in may", "5th", "jan"]) {
+      const text = `tue ${piece.repeat(Math.ceil(10_000 / piece.length))}`;
+      const start = process.cpuUsage();
+      confidence(text, NEAREST);
+      const used = process.cpuUsage(start);
+      expect((used.user + used.system) / 1000).toBeLessThan(250);
+    }
+  });
+});
+
 describe("cuts after secrets are removed", () => {
   it("never cuts a title or a note through the words left for a secret", () => {
     const key = "AK" + "IA" + "ABCDEFGHIJKLMNOP";

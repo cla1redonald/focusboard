@@ -69,6 +69,88 @@ describe("a secret name inside the value of a harmless one", () => {
   });
 });
 
+// From the last review: formatting between a label and its value kept the value.
+describe("a label with formatting around it", () => {
+  it.each<[string, string, string]>([
+    ["Slack bold", `*password:* ${mixed}`, `*password:* ${NOTE}`],
+    ["Slack bold on the word alone", `*password*: ${mixed}`, `*password*: ${NOTE}`],
+    ["Markdown bold", `**password:** ${mixed}`, `**password:** ${NOTE}`],
+    ["Markdown bold on the word alone", `**password**: ${mixed}`, `**password**: ${NOTE}`],
+    ["bold that starts earlier on the line", `**Office wifi password:** ${mixed}`, `**Office wifi password:** ${NOTE}`],
+    ["bold with no space after it", `**password:**${mixed}`, `**password:**${NOTE}`],
+    ["bold before a quoted phrase", `*password:* "${mixed} two"`, `*password:* ${NOTE}`],
+    ["italics", `_password:_ ${mixed}`, `_password:_ ${NOTE}`],
+    ["bold and italics", `*_password:_* ${mixed}`, `*_password:_* ${NOTE}`],
+    ["strikethrough", `~password~: ${mixed}`, `~password~: ${NOTE}`],
+    ["code marks", `\`password\`: ${mixed}`, `\`password\`: ${NOTE}`],
+    ["a value in code marks", `password: \`${mixed}\``, `password: ${NOTE}`],
+    ["an HTML tag closed after the colon", `<b>password:</b> ${mixed}`, `<b>password:</b> ${NOTE}`],
+    ["an HTML tag closed before the colon", `<b>password</b>: ${mixed}`, `<b>password</b>: ${NOTE}`],
+    ["two HTML tags", `<p><strong>password:</strong></p> ${mixed}`, `<p><strong>password:</strong></p> ${NOTE}`],
+    ["a colon after 'is'", `the password is: ${mixed}`, `the password is: ${NOTE}`],
+    ["a colon after 'was'", `the password was: ${mixed}`, `the password was: ${NOTE}`],
+    ["a colon after 'is', two word label", `api key is: ${mixed}`, `api key is: ${NOTE}`],
+    ["a colon after 'is', in bold", `*The password is:* ${mixed}`, `*The password is:* ${NOTE}`],
+    ["bold that ends after 'is'", `*The password is* ${mixed}`, `*The password is* ${NOTE}`],
+    ["a config name in bold", `*DB_PASSWORD:* ${plain}`, `*DB_PASSWORD:* ${NOTE}`],
+    ["a config name in code marks", `\`DB_PASSWORD\` = ${plain}`, `\`DB_PASSWORD\` = ${NOTE}`],
+    ["a config name, a colon after 'is'", `client_secret is: ${mixed}`, `client_secret is: ${NOTE}`],
+    ["a fat arrow", `"password" => "${mixed}"`, `"password" => ${NOTE}`],
+    ["a fat arrow, plain word", `'db_password'=>'${plain}'`, `'db_password'=>${NOTE}`],
+    ["a walrus assignment", `password := "${mixed}"`, `password := ${NOTE}`],
+    ["a typed const", `const password: string = "${mixed}"`, `const password: string = ${NOTE}`],
+    ["a typed const with a config name", `const dbPassword: string = "${mixed}"`, `const dbPassword: string = ${NOTE}`],
+  ])("loses its value: %s", (_what, input, expected) => {
+    expect(redactSecrets(input)).toEqual({ text: expected, removed: 1 });
+    expect(redactSecrets(expected)).toEqual({ text: expected, removed: 0 });
+  });
+
+  // Build logs print *** for a hidden value. Read as closing formatting, it
+  // would make the next name the value, and the real one after it would stay.
+  it("does not read a masked value as formatting", () => {
+    expect(redactSecrets(`DB_PASSWORD: ***\nAPI_TOKEN= ${mixed}`).text).toBe(`DB_PASSWORD: ${NOTE}\nAPI_TOKEN= ${NOTE}`);
+    expect(redactSecrets("password: *** host: server1.example")).toEqual({ text: "password: *** host: server1.example", removed: 0 });
+  });
+
+  it.each([
+    "*Password:* please reset it",
+    "**Token**: ask Sam",
+    "<b>Password:</b> to be confirmed",
+    "the password is: changing on Friday",
+    "*secret:* bring a cake",
+  ])("leaves %s as it was", (input) => {
+    expect(redactSecrets(input)).toEqual({ text: input, removed: 0 });
+  });
+});
+
+// A heading above a block of settings: the setting's name is not the secret.
+describe("a secret label with a secret setting after it", () => {
+  const labels = ["*Password:*", "**Token:**", "Password:", "The password is:", "<b>Secret:</b>"];
+  const names = ["OAUTH2_TOKEN", "S3_SECRET", "PRODUCTION_DATABASE_PASSWORD"];
+  const separators = [" = ", ": ", " : ", "= "];
+  it.each(labels)("loses the setting's value, not its name, after %s", (label) => {
+    for (const name of names) {
+      for (const separator of separators) {
+        for (const gap of [" ", "\n"]) {
+          const out = redactSecrets(`${label}${gap}${name}${separator}${mixed}`);
+          expect(out).toEqual({ text: `${label}${gap}${name}${separator}${NOTE}`, removed: 1 });
+        }
+      }
+    }
+  });
+
+  it("loses a quoted value whole, whatever is in it", () => {
+    expect(redactSecrets(`password: "my_secret: ${mixed} two three"`)).toEqual({ text: `password: ${NOTE}`, removed: 1 });
+  });
+
+  it("still loses a value that only looks a little like a setting", () => {
+    for (const value of [`${mixed}=`, `${mixed}==`, `${mixed}_token`, `${mixed}_token==`]) {
+      expect(redactSecrets(`Password: ${value}`).text).not.toContain(mixed);
+      expect(redactSecrets(`*Password:* ${value} thanks`).text).not.toContain(mixed);
+    }
+  });
+});
+
 describe("a password in an address with no user name", () => {
   it("is removed", () => {
     const url = ["redis://", mixed].join(":") + "@cache.example.test:6379/0";
@@ -120,7 +202,9 @@ describe("redactAndCut", () => {
     const card = ["4242", "4242", "4242", "4242"].join(" ");
     const block = ["-----BEGIN ", "PRIVATE KEY-----"].join("") + "\nabcd efgh ".repeat(4000);
     for (const [secret, trace] of [[`password: "${phrase}"`, "correct"], [`card ${card}`, "4242"], [block, "abcd"]]) {
-      for (let at = 800; at <= 960; at += 1) {
+      // The searched stretch ends 900 characters in. The secret only lies across
+      // that end from about 195 filler words, so the loop has to go well past it.
+      for (let at = 800; at <= 1000; at += 1) {
         // A long value in front shrinks, so the end of the window can reach the result.
         const { text } = redactAndCut(`token=${part(480)} ${"b ".repeat(at - 780)}${secret} ${"c ".repeat(9000)}`, 500);
         expect(text).not.toContain(trace);
@@ -158,6 +242,20 @@ describe("on 10,000 crafted characters", () => {
     ["address starts with no user", "ab://:"],
     ["address starts with a long password", `ab://:${part(900)} `],
     ["dots and dashes", "-."],
+    ["bold labels", "*password:* "],
+    ["labels and a run of marks", `password${"*_~`".repeat(5)}`],
+    ["labels, a separator and a run of marks", `password:${"*".repeat(6)} `],
+    ["a mark, then labels that close it", `* password:* ${"x".repeat(5)}`],
+    ["marks alone", "*_~`"],
+    ["underscores", "_"],
+    ["closing tags", "password</b></b>"],
+    ["closing tags after a separator", "password:</b></b> "],
+    ["closing tags cut short", "password:</bbbbbbbbb"],
+    ["labels, 'is' and gaps", `password is${" ".repeat(5)}:${" ".repeat(40)}`],
+    ["typed names", `password:${" ".repeat(5)}string${" ".repeat(5)}`],
+    ["arrows", "db_password=>"],
+    ["settings with gaps", `password: a1_token${" ".repeat(40)}`],
+    ["settings that chain", "password: a1_token : "],
     ["the start of the note", "password=[removed: looked like a "],
   ])("finishes quickly on %s", (_name, unit) => {
     for (const run of [redactSecrets, (text: string) => redactAndCut(text, 5000)]) {

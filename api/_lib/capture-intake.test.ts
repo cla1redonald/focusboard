@@ -481,7 +481,7 @@ describe("expireDue", () => {
 describe("fixes after live testing", () => {
   const emoji = "\u{1F600}";
   const wellFormed = (text: string) =>
-    !/[\ud800-\udbff](?![\udc00-\udfff])|(?:^|[^\ud800-\udbff])[\udc00-\udfff]|\u0000/.test(text);
+    !/[\ud800-\udbff](?![\udc00-\udfff])|(?:^|[^\ud800-\udbff])[\udc00-\udfff]/.test(text) && !text.includes("\u0000");
   // Built at run time so the repo's secret scan has nothing to find in this file.
   const key = "AK" + "IA" + "ABCDEFGHIJKLMNOP";
 
