@@ -160,6 +160,8 @@ The app uses React's `useReducer` with a custom wrapper for undo/redo support:
 └─────────────────────────────────────────────────────┘
 ```
 
+Two more fields describe this session's view of the server and are never stored: `syncSeq` (the last server change the states include) and `beforeLoad` (until a cloud load has been taken, the stored state without the user's work this session, so the load can carry that work across). See "Undo and server state" in `docs/SUPABASE.md`.
+
 ### Action Types
 
 | Category | Actions |

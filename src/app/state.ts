@@ -5,7 +5,7 @@ import { debouncedSaveState, flushSaveState, loadState, setStorageUserId } from 
 import { DEFAULT_COLUMNS, DEFAULT_SETTINGS, DEFAULT_TAG_CATEGORIES, DEFAULT_TAGS } from "./constants";
 import { nowIso, suggestEmojiForTitle, suggestTagsForTitle } from "./utils";
 import { calculateAutoPriority } from "./urgency";
-import { mergeRemoteChange } from "./merge";
+import { mergeRemoteChange, sameValue } from "./merge";
 import { cancelPendingSaveToSupabase, debouncedSaveToSupabase, flushSaveToSupabase, getSyncSeq, loadCloudState, subscribeToBoardChanges, type NonCardState } from "./sync";
 import { supabase } from "./supabase";
 import { isDemoMode, hasSeededDemo, markDemoSeeded, getDemoCards } from "./demoMode";
@@ -78,6 +78,14 @@ type HistoryState = {
    * it describes this session's view of the server and is never stored.
    */
   syncSeq: number;
+  /**
+   * Until a cloud load has been taken: the local state as it would be without
+   * anything the user has done in this session (the stored copy, plus the
+   * housekeeping the app does on its own). What differs between it and
+   * `present` is the user's own work, which the load carries across. Null once
+   * a load has been taken, and when there is no cloud to load from.
+   */
+  beforeLoad: AppState | null;
 };
 
 function appReducer(state: AppState, action: Action): AppState {
@@ -828,26 +836,30 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
   // undoable. Saving is a diff against the server: undoing back to a state
   // from before the cloud load would send a delete for every card that state
   // lacks.
+  // The load replaces the local copy, which is a cache of unknown age. What
+  // the user has done since this session started (while the load was reading,
+  // or after an earlier attempt failed) is carried across: see carryLocalEdits.
   if (action.type === "LOAD_CLOUD_STATE") {
-    return { past: [], present: action.state, future: [], syncSeq: seenSeq(historyState, action.seq) };
+    return {
+      past: [],
+      present: carryLocalEdits(historyState.beforeLoad, present, action.state),
+      future: [],
+      syncSeq: seenSeq(historyState, action.seq),
+      beforeLoad: null,
+    };
   }
   // The server has cards but no board (the board row was removed, or this
   // client's first save wrote its cards and its board write failed). They
-  // replace the local cards, as a full load would, and the local board
-  // settings stay and are saved as the first board.
-  // Like LOAD_CLOUD_STATE above, this replaces what is on screen, including
-  // anything the user did in the moment the startup load was reading. That
-  // is how the startup load has always worked and is deliberate here: the
-  // local copy at that point is a cache of unknown age, and keeping its
-  // cards would put back ones deleted elsewhere. Carrying such edits across
-  // needs a merge against the state the load started from, which is listed
-  // under the known limits in docs/SUPABASE.md.
+  // replace the local cards, as a full load would (the user's own work this
+  // session carried across in the same way), and the local board settings
+  // stay and are saved as the first board.
   if (action.type === "LOAD_CLOUD_CARDS") {
     return {
       past: [],
-      present: { ...historyState.present, cards: action.cards },
+      present: { ...present, cards: carryCardEdits(historyState.beforeLoad?.cards, present.cards, action.cards) },
       future: [],
       syncSeq: seenSeq(historyState, action.seq),
+      beforeLoad: null,
     };
   }
   // The cloud load found nothing on the server (a new account). The states
@@ -855,7 +867,7 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
   // takes a new number, so syncSeq changes here and the save effect runs
   // again: that is what saves edits made while the load was in progress.
   if (action.type === "CLOUD_LOAD_DONE") {
-    return { ...historyState, syncSeq: seenSeq(historyState, action.seq) };
+    return { ...historyState, syncSeq: seenSeq(historyState, action.seq), beforeLoad: null };
   }
 
   // Undo and redo keep syncSeq: every state in the history has had every
@@ -878,7 +890,90 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
     past: [...past, present].slice(-MAX_HISTORY),
     present: newPresent,
     future: [], // Clear future on new action
+    // The app's own housekeeping is not the user's work: before a load it is
+    // applied to the comparison copy as well, so the load does not carry it
+    // across (it ran on a cache that may be out of date).
+    beforeLoad:
+      historyState.beforeLoad && HOUSEKEEPING_ACTIONS.has(action.type)
+        ? withSameCardChanges(historyState.beforeLoad, present, newPresent)
+        : historyState.beforeLoad,
   };
+}
+
+// Steps the app takes by itself, with no user behind them.
+const HOUSEKEEPING_ACTIONS: ReadonlySet<Action["type"]> = new Set(["APPLY_AUTO_PRIORITIES", "AUTO_ARCHIVE_CARDS"]);
+
+/**
+ * `target` with the changes a housekeeping step made to existing cards
+ * (`before` to `after`) applied to its copies of those cards.
+ */
+function withSameCardChanges(target: AppState, before: AppState, after: AppState): AppState {
+  if (target === before) return after;
+  const beforeById = new Map(before.cards.map((c) => [c.id, c]));
+  const changes = new Map<string, [Card, Card]>();
+  for (const card of after.cards) {
+    const was = beforeById.get(card.id);
+    if (was && was !== card) changes.set(card.id, [was, card]);
+  }
+  if (changes.size === 0) return target;
+  return {
+    ...target,
+    cards: target.cards.map((card) => {
+      const change = changes.get(card.id);
+      return change ? mergeRemoteChange(card, change[0], change[1]) : card;
+    }),
+  };
+}
+
+/**
+ * The cards a cloud load gives (`loaded`), with what the user did to the local
+ * cards this session (`before` to `now`) carried across:
+ *   - a card the user added is kept, and the next save creates it;
+ *   - a card the user changed keeps those changes, field by field, on top of
+ *     the server's copy (where both changed a field, the server's value wins,
+ *     as for any server change);
+ *   - a card the user removed stays removed if the server's copy is the one
+ *     they removed. If the server's differs, it stays: a change made elsewhere
+ *     beats a delete made here.
+ * A local card the server does not have, and that the user did not add this
+ * session, is dropped as before: it was deleted elsewhere, or comes from an
+ * earlier session whose changes never reached the server.
+ */
+function carryCardEdits(before: Card[] | undefined, now: Card[], loaded: Card[]): Card[] {
+  if (!before || now === before) return loaded;
+  const beforeById = new Map(before.map((c) => [c.id, c]));
+  const nowById = new Map(now.map((c) => [c.id, c]));
+  const loadedIds = new Set(loaded.map((c) => c.id));
+  const out: Card[] = [];
+  for (const server of loaded) {
+    const was = beforeById.get(server.id);
+    const is = nowById.get(server.id);
+    if (!was) out.push(server);
+    else if (!is) {
+      if (!sameValue(was, server)) out.push(server);
+    } else out.push(is === was || sameValue(is, was) ? server : mergeRemoteChange(is, was, server));
+  }
+  for (const card of now) {
+    if (!beforeById.has(card.id) && !loadedIds.has(card.id)) out.push(card);
+  }
+  return out;
+}
+
+/** The same for a whole state: cards as above, every other part of the board key by key. */
+function carryLocalEdits(before: AppState | null, now: AppState, loaded: AppState): AppState {
+  if (!before || now === before) return loaded;
+  const was = before as unknown as Record<string, unknown>;
+  const is = now as unknown as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...loaded };
+  for (const key of Object.keys(is)) {
+    if (key === "cards" || is[key] === was[key] || sameValue(is[key], was[key])) continue;
+    // The user changed this part of the board. Without a server copy of it,
+    // theirs stands; with one, the server's own changes since the local copy
+    // are applied on top of theirs.
+    out[key] = key in loaded && key in was ? mergeRemoteChange(is[key], was[key], out[key]) : is[key];
+  }
+  out.cards = carryCardEdits(before.cards, now.cards, loaded.cards);
+  return out as unknown as AppState;
 }
 
 function initHistory(initialState: AppState): HistoryState {
@@ -887,8 +982,13 @@ function initHistory(initialState: AppState): HistoryState {
     present: initialState,
     future: [],
     syncSeq: 0,
+    beforeLoad: supabase ? initialState : null,
   };
 }
+
+// How long to wait before trying a failed cloud load again.
+const LOAD_RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000];
+const LOAD_RETRY_EVERY_MS = 60_000;
 
 // Input types the user does not type text into.
 const NON_TEXT_INPUT_TYPES = new Set(["checkbox", "radio", "range", "button", "submit", "reset", "color", "file", "image"]);
@@ -945,6 +1045,8 @@ export function useAppState(userId?: string | null) {
       return;
     }
     let isMounted = true;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let failedAttempts = 0;
 
     const loadFromCloud = async () => {
       const load = await loadCloudState();
@@ -966,14 +1068,19 @@ export function useAppState(userId?: string | null) {
         dispatch({ type: "LOAD_CLOUD_CARDS", cards: load.cards, seq });
       } else if (load.kind === "empty") {
         dispatch({ type: "CLOUD_LOAD_DONE", seq });
+      } else if (load.kind === "unavailable" && userId) {
+        // The server state is unknown. The local state stays marked as never
+        // having seen it, sync.ts refuses to save it, and the load is tried
+        // again: quickly at first, then once a minute for as long as the
+        // board is open. Whatever a later attempt answers is taken by the
+        // reducer, which carries across what the user has done meanwhile.
+        // (An answer must never be dropped: sync.ts already holds its
+        // snapshot, and a state that had not taken it would be saved as a
+        // diff against cards it has never seen.)
+        const delay = LOAD_RETRY_DELAYS_MS[failedAttempts] ?? LOAD_RETRY_EVERY_MS;
+        failedAttempts += 1;
+        retryTimer = setTimeout(() => void loadFromCloud(), delay);
       }
-      // "unavailable": the server state is unknown. The local state stays
-      // marked as never having seen it, and sync.ts refuses to save it.
-      // The load is not tried again in this session: every answer a load
-      // gives must be taken by the reducer, or sync.ts would hold a
-      // snapshot of cards this state has never seen and a save would
-      // delete them. Loading again safely, once the user has changed
-      // something, needs a merge that does not exist yet.
       // Mark the load attempted regardless of outcome. From this point on
       // the save effect is free to queue cloud writes. Anything that was
       // queued before (e.g. the initial empty default state from mount)
@@ -985,7 +1092,12 @@ export function useAppState(userId?: string | null) {
     };
 
     void loadFromCloud();
-    return () => { isMounted = false; };
+    return () => {
+      isMounted = false;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
+    // Runs once: the account does not change while this hook is mounted.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Subscribe to real-time changes from Supabase. Cards arrive as per-card

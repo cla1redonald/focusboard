@@ -34,6 +34,7 @@ const cloudCardsState: AppState = {
 describe("useAppState ↔ Supabase sync", () => {
   beforeEach(() => {
     vi.resetModules();
+    vi.doUnmock("./storage");
     localStorage.clear();
   });
 
@@ -148,9 +149,23 @@ describe("useAppState ↔ Supabase sync", () => {
       | { kind: "empty" }
       | { kind: "unavailable" };
 
-    async function mountWithCloud(cloud: AppState | Load | null | Promise<Load>) {
+    // `cloud` is what the load answers; a function is asked once per attempt.
+    // `stored` is the copy this browser kept from an earlier session.
+    async function mountWithCloud(
+      cloud: AppState | Load | null | Promise<Load> | (() => Load | Promise<Load>),
+      stored?: AppState
+    ) {
       let handlers: Handlers | null = null;
+      let loadCount = 0;
       const debouncedSave = vi.fn();
+      if (stored) {
+        vi.doMock("./storage", () => ({
+          loadState: () => stored,
+          debouncedSaveState: vi.fn(),
+          flushSaveState: vi.fn(),
+          setStorageUserId: vi.fn(),
+        }));
+      }
       vi.doMock("./supabase", () => ({
         supabase: { auth: { getUser: vi.fn() }, from: vi.fn() },
         isSupabaseConfigured: () => true,
@@ -158,7 +173,8 @@ describe("useAppState ↔ Supabase sync", () => {
       vi.doMock("./sync", () => ({
         getSyncSeq: () => 7,
         loadCloudState: vi.fn(async () => {
-          const found = await cloud;
+          loadCount++;
+          const found = await (typeof cloud === "function" ? cloud() : cloud);
           return found && "kind" in found ? found : found ? { kind: "loaded", state: found } : { kind: "empty" };
         }),
         saveStateToSupabase: vi.fn(async () => true),
@@ -174,7 +190,7 @@ describe("useAppState ↔ Supabase sync", () => {
       const { useAppState } = await import("./state");
       const hook = renderHook(() => useAppState("user-z"));
       const expected =
-        cloud === null || cloud instanceof Promise ? null
+        cloud === null || cloud instanceof Promise || typeof cloud === "function" ? null
         : !("kind" in cloud) ? cloud.cards
         : cloud.kind === "loaded" ? cloud.state.cards
         : cloud.kind === "cards-only" ? cloud.cards
@@ -183,7 +199,7 @@ describe("useAppState ↔ Supabase sync", () => {
         await waitFor(() => expect(hook.result.current.state.cards).toHaveLength(expected.length));
       }
       await waitFor(() => expect(handlers).not.toBeNull());
-      return { hook, remote: () => handlers!, debouncedSave };
+      return { hook, remote: () => handlers!, debouncedSave, loads: () => loadCount };
     }
 
     const pressUndo = (target: EventTarget = window) =>
@@ -546,6 +562,247 @@ describe("useAppState ↔ Supabase sync", () => {
       // sync.ts refuses a save whose number is below the load's.
       await waitFor(() => expect(debouncedSave).toHaveBeenCalled());
       for (const call of debouncedSave.mock.calls) expect(call[1]).toBe(0);
+    });
+
+    // The load replaces the stored copy, which may be out of date. What the
+    // user did in this session before the load answered is theirs and stays.
+    describe("what the user did before the load answered is carried across", () => {
+      const card = (id: string, over: Partial<AppState["cards"][number]> = {}): AppState["cards"][number] => ({
+        id,
+        title: `Card ${id}`,
+        column: "todo",
+        order: 0,
+        createdAt: "2026-04-01T00:00:00Z",
+        updatedAt: "2026-04-01T00:00:00Z",
+        ...over,
+      });
+      const columns = [
+        { id: "todo", title: "To Do", order: 0, icon: "inbox", color: "#10b981", wipLimit: null, isTerminal: false },
+        { id: "done", title: "Done", order: 1, icon: "check", color: "#10b981", wipLimit: null, isTerminal: true },
+      ] as AppState["columns"];
+      const board = { ...cloudCardsState, columns, settings: { ...DEFAULT_SETTINGS, autoArchive: true } };
+
+      function held() {
+        let answer: (load: Load) => void = () => {};
+        const pending = new Promise<Load>((resolve) => {
+          answer = resolve;
+        });
+        return { pending, answer: (load: Load) => act(async () => { answer(load); await pending; }) };
+      }
+      const titles = (hook: { result: { current: { state: AppState } } }) =>
+        hook.result.current.state.cards.map((c) => c.title);
+
+      it("a card added while the load was reading is kept and saved, and stored cards the server lacks still go", async () => {
+        const stored = { ...board, cards: [card("a"), card("gone-elsewhere")] };
+        const { pending, answer } = held();
+        const { hook, debouncedSave } = await mountWithCloud(pending, stored);
+
+        act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Typed while loading" }));
+        await answer({ kind: "loaded", state: { ...board, cards: [card("a", { notes: "From the server" }), card("b")] } });
+
+        expect(titles(hook)).toEqual(["Card a", "Card b", "Typed while loading"]);
+        expect(hook.result.current.state.cards[0]!.notes).toBe("From the server");
+        // The load itself is still not a step that can be undone.
+        expect(hook.result.current.canUndo).toBe(false);
+        // The state with the new card is saved as having seen the load.
+        const [saved, seq] = debouncedSave.mock.calls.at(-1) as [AppState, number];
+        expect(saved.cards.map((c) => c.title)).toContain("Typed while loading");
+        expect(seq).toBe(7);
+      });
+
+      it("a card changed while loading keeps the change on top of the server's copy; where both changed a field, the server's wins", async () => {
+        const stored = { ...board, cards: [card("a", { notes: "Old notes" }), card("b")] };
+        const { pending, answer } = held();
+        const { hook } = await mountWithCloud(pending, stored);
+
+        act(() => hook.result.current.dispatch({ type: "UPDATE_CARD", card: { ...stored.cards[0]!, title: "Renamed here" } }));
+        act(() => hook.result.current.dispatch({ type: "UPDATE_CARD", card: { ...stored.cards[1]!, title: "Renamed here too" } }));
+        await answer({
+          kind: "loaded",
+          state: { ...board, cards: [card("a", { notes: "Server notes" }), card("b", { title: "Renamed on the server" })] },
+        });
+
+        const [a, b] = hook.result.current.state.cards;
+        expect(a).toMatchObject({ title: "Renamed here", notes: "Server notes" });
+        expect(b!.title).toBe("Renamed on the server");
+      });
+
+      it("a card removed while loading stays removed, unless the server's copy is not the one removed", async () => {
+        const stored = { ...board, cards: [card("a"), card("b")] };
+        const { pending, answer } = held();
+        const { hook } = await mountWithCloud(pending, stored);
+
+        act(() => hook.result.current.dispatch({ type: "DELETE_CARD", id: "a" }));
+        act(() => hook.result.current.dispatch({ type: "DELETE_CARD", id: "b" }));
+        await answer({ kind: "loaded", state: { ...board, cards: [card("a"), card("b", { notes: "Changed elsewhere" })] } });
+
+        expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["b"]);
+        expect(hook.result.current.state.cards[0]!.notes).toBe("Changed elsewhere");
+      });
+
+      it("the app's own housekeeping on the stored copy is not carried across, with or without edits around it", async () => {
+        const finished = card("old-done", { column: "done", completedAt: "2020-01-15T00:00:00Z" });
+        const stored = { ...board, cards: [finished, card("a")] };
+        const { pending, answer } = held();
+        const { hook } = await mountWithCloud(pending, stored);
+
+        act(() => hook.result.current.dispatch({ type: "UPDATE_CARD", card: { ...finished, title: "Renamed here" } }));
+        act(() => hook.result.current.dispatch({ type: "AUTO_ARCHIVE_CARDS" }));
+        expect(hook.result.current.state.cards[0]!.archivedAt).toBeTruthy();
+        act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Typed while loading" }));
+        await answer({ kind: "loaded", state: { ...board, cards: [finished, card("a")] } });
+
+        // The user's rename and new card are there; the archiving, done by
+        // the app on a copy that may be out of date, is not.
+        const [done] = hook.result.current.state.cards;
+        expect(done!.title).toBe("Renamed here");
+        expect(done!.archivedAt).toBeUndefined();
+        expect(titles(hook)).toContain("Typed while loading");
+      });
+
+      it("housekeeping alone leaves the loaded state exactly as the server sent it", async () => {
+        const finished = card("old-done", { column: "done", completedAt: "2020-01-15T00:00:00Z" });
+        const { pending, answer } = held();
+        const { hook } = await mountWithCloud(pending, { ...board, cards: [finished] });
+
+        act(() => hook.result.current.dispatch({ type: "AUTO_ARCHIVE_CARDS" }));
+        const fromServer = { ...board, cards: [finished, card("b")] };
+        await answer({ kind: "loaded", state: fromServer });
+        expect(hook.result.current.state).toBe(fromServer);
+      });
+
+      it("a setting changed while loading is kept, next to what the server changed", async () => {
+        const stored = { ...board, cards: [card("a")] };
+        const { pending, answer } = held();
+        const { hook } = await mountWithCloud(pending, stored);
+
+        act(() =>
+          hook.result.current.dispatch({ type: "SET_SETTINGS", settings: { ...stored.settings, celebrations: !stored.settings.celebrations } })
+        );
+        await answer({
+          kind: "loaded",
+          state: { ...stored, settings: { ...stored.settings, staleCardThreshold: 14 } },
+        });
+
+        expect(hook.result.current.state.settings).toMatchObject({
+          celebrations: !stored.settings.celebrations,
+          staleCardThreshold: 14,
+        });
+      });
+
+      it("the same holds when the server has cards and no board", async () => {
+        const stored = { ...board, cards: [card("a"), card("gone-elsewhere")] };
+        const { pending, answer } = held();
+        const { hook } = await mountWithCloud(pending, stored);
+
+        act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Typed while loading" }));
+        await answer({ kind: "cards-only", cards: [card("a"), card("b")] });
+        expect(titles(hook)).toEqual(["Card a", "Card b", "Typed while loading"]);
+        expect(hook.result.current.canUndo).toBe(false);
+      });
+
+      it("after the load, undoing back to before an edit is a normal undo again", async () => {
+        const { hook } = await mountWithCloud({ ...board, cards: [card("a")] }, { ...board, cards: [card("a")] });
+        act(() => hook.result.current.dispatch({ type: "AUTO_ARCHIVE_CARDS" }));
+        act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Later" }));
+        expect(hook.result.current.state.cards).toHaveLength(2);
+        pressUndo();
+        expect(hook.result.current.state.cards.map((c) => c.id)).toEqual(["a"]);
+      });
+    });
+
+    describe("a load that got no answer is tried again", () => {
+      const stored = { ...cloudCardsState, cards: [] };
+      const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+      beforeEach(() => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it("after two seconds, and its answer is taken together with what the user did meanwhile", async () => {
+        const answers: Load[] = [{ kind: "unavailable" }, { kind: "loaded", state: cloudCardsState }];
+        const { hook, loads, debouncedSave } = await mountWithCloud(() => answers.shift() ?? { kind: "unavailable" }, stored);
+        await tick(10);
+        expect(loads()).toBe(1);
+
+        act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Typed while offline" }));
+        await tick(1_900);
+        expect(loads()).toBe(1);
+        await tick(200);
+        expect(loads()).toBe(2);
+
+        expect(hook.result.current.state.cards.map((c) => c.title)).toEqual(["Real cloud card", "Typed while offline"]);
+        const [saved] = debouncedSave.mock.calls.at(-1) as [AppState, number];
+        expect(saved.cards.map((c) => c.title)).toEqual(["Real cloud card", "Typed while offline"]);
+
+        // Once a load has answered, there is nothing more to try.
+        await tick(300_000);
+        expect(loads()).toBe(2);
+      });
+
+      it("keeps trying, more slowly, and then once a minute", async () => {
+        const { loads } = await mountWithCloud(() => ({ kind: "unavailable" }), stored);
+        await tick(10);
+        expect(loads()).toBe(1);
+        await tick(2_000 + 5_000 + 15_000 + 30_000 + 100);
+        expect(loads()).toBe(5);
+        await tick(59_000);
+        expect(loads()).toBe(5);
+        await tick(1_100);
+        expect(loads()).toBe(6);
+        await tick(180_000);
+        expect(loads()).toBe(9);
+      });
+
+      it("an answer of nothing on the server ends the retries and lets the local state be saved", async () => {
+        const answers: Load[] = [{ kind: "unavailable" }, { kind: "empty" }];
+        const { hook, loads, debouncedSave } = await mountWithCloud(() => answers.shift() ?? { kind: "unavailable" }, stored);
+        await tick(10);
+        act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Typed while offline" }));
+        await tick(2_100);
+        expect(loads()).toBe(2);
+        const [saved, seq] = debouncedSave.mock.calls.at(-1) as [AppState, number];
+        expect(saved.cards.map((c) => c.title)).toEqual(["Typed while offline"]);
+        expect(seq).toBe(7);
+        await tick(300_000);
+        expect(loads()).toBe(2);
+      });
+
+      it("stops when the board is closed", async () => {
+        const { hook, loads } = await mountWithCloud(() => ({ kind: "unavailable" }), stored);
+        await tick(10);
+        hook.unmount();
+        await tick(300_000);
+        expect(loads()).toBe(1);
+      });
+
+      it("is not tried again when nobody is signed in", async () => {
+        let loads = 0;
+        vi.doMock("./supabase", () => ({
+          supabase: { auth: { getUser: vi.fn() }, from: vi.fn() },
+          isSupabaseConfigured: () => true,
+        }));
+        vi.doMock("./sync", () => ({
+          getSyncSeq: () => 7,
+          loadCloudState: vi.fn(async () => {
+            loads++;
+            return { kind: "unavailable" };
+          }),
+          saveStateToSupabase: vi.fn(async () => true),
+          debouncedSaveToSupabase: vi.fn(),
+          flushSaveToSupabase: vi.fn(),
+          cancelPendingSaveToSupabase: vi.fn(),
+          subscribeToBoardChanges: vi.fn(() => null),
+          debouncedSaveMetricsToSupabase: vi.fn(),
+        }));
+        const { useAppState } = await import("./state");
+        renderHook(() => useAppState(null));
+        await tick(300_000);
+        expect(loads).toBe(1);
+      });
     });
 
     it("a new account, with nothing to load, still marks its state as up to date with the load", async () => {

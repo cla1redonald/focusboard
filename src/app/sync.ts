@@ -123,13 +123,16 @@ export function getSyncSeq(): number {
 // landed. The marker then stays, and the next save asks the server which it
 // was before it diffs anything (settleUnknownWrites, boardOutcomeUnknown).
 const pendingCardWrites = new Map<string, string>();
+// The updated_at each of those writes was sent with. Content alone does not
+// identify a write: the same content can be sent twice, or come from another
+// writer.
+const pendingCardStamps = new Map<string, number>();
 // For a delete: the version of the row it is deleting.
 const pendingCardDeletes = new Map<string, number>();
 let pendingBoardJson: string | null = null;
+let pendingBoardStamp: number | null = null;
 // Whether the in-flight board save's own event has arrived.
 let boardEchoSeen = false;
-// Whether a board save is waiting for the server's answer right now.
-let boardWriteInFlight = false;
 // A board write whose answer was an error or never came. The server holds
 // either the board recorded here or the one that write sent, so the next save
 // writes the board even if it looks unchanged.
@@ -229,9 +232,10 @@ export function resetCloudSyncState(): void {
   snapshotUserId = null;
   lastSyncedNonCardsJson = null;
   pendingCardWrites.clear();
+  pendingCardStamps.clear();
   pendingCardDeletes.clear();
   pendingBoardJson = null;
-  boardWriteInFlight = false;
+  pendingBoardStamp = null;
   boardOutcomeUnknown = false;
   awaitedBoardEchoes.length = 0;
   ownBoardWrites.clear();
@@ -404,12 +408,9 @@ async function resolveCardConflict(
   ownDelete?: { expected: number; order: number }
 ): Promise<boolean> {
   const before = snap.get(cardId);
-  const { data, error } = await client
-    .from("cards")
-    .select("id, card_json, version")
-    .eq("user_id", userId)
-    .eq("id", cardId)
-    .maybeSingle();
+  const { data, error } = await Promise.resolve(
+    client.from("cards").select("id, card_json, version").eq("user_id", userId).eq("id", cardId).maybeSingle()
+  ).then((res) => res, (thrown: unknown) => ({ data: null, error: thrown ?? new Error("request failed") }));
   // After a load or reset this row belongs to a state the app no longer
   // shows (possibly another account's).
   if (cardSnapshot !== snap) return true;
@@ -438,6 +439,13 @@ async function resolveCardConflict(
       return true;
     }
   }
+  if (data && before) {
+    // A realtime event brought the snapshot to this very row before the
+    // write missed, and told the app then. Nothing new to hand over; the
+    // next save diffs against it.
+    const row = data as CardRow;
+    if (before.version === Number(row.version) && before.json === stableJson(row.card_json)) return true;
+  }
   const seq = ++syncSeq;
   if (data) {
     const row = data as CardRow;
@@ -459,6 +467,8 @@ async function resolveCardConflict(
 // its response would come back through a lost compare-and-swap looking like
 // another writer's change, and would be merged over the user's newer edit.
 // Returns false when the server could not be asked: nothing may be diffed.
+const SETTLE_BATCH = 100;
+
 async function settleUnknownWrites(
   client: NonNullable<typeof supabase>,
   snap: NonNullable<typeof cardSnapshot>,
@@ -467,17 +477,24 @@ async function settleUnknownWrites(
   const ids = [...new Set([...pendingCardWrites.keys(), ...pendingCardDeletes.keys()])];
   if (ids.length === 0) return true;
   const before = new Map(ids.map((id) => [id, snap.get(id)]));
-  const { data, error } = await client
-    .from("cards")
-    .select("id, card_json, version, updated_at")
-    .eq("user_id", userId)
-    .in("id", ids);
-  if (cardSnapshot !== snap) return false;
-  if (error) {
-    console.error("Failed to check earlier card writes:", error);
-    return false;
+  const held = new Map<string, CardRow & { updated_at?: unknown }>();
+  // Asked in batches: the ids travel in the request's address, which has a
+  // length limit, and a failed import can leave hundreds of markers.
+  for (let from = 0; from < ids.length; from += SETTLE_BATCH) {
+    const { data, error } = await Promise.resolve(
+      client
+        .from("cards")
+        .select("id, card_json, version, updated_at")
+        .eq("user_id", userId)
+        .in("id", ids.slice(from, from + SETTLE_BATCH))
+    ).then((res) => res, (thrown: unknown) => ({ data: null, error: thrown ?? new Error("request failed") }));
+    if (cardSnapshot !== snap) return false;
+    if (error) {
+      console.error("Failed to check earlier card writes:", error);
+      return false;
+    }
+    for (const row of (data ?? []) as (CardRow & { updated_at?: unknown })[]) held.set(row.id, row);
   }
-  const held = new Map(((data ?? []) as (CardRow & { updated_at?: unknown })[]).map((row) => [row.id, row]));
   for (const id of ids) {
     const prev = snap.get(id);
     // A realtime event settled this row while the question was in flight.
@@ -506,9 +523,12 @@ async function settleUnknownWrites(
     // with other content.)
     if (prev?.version === version && prev.json === json) continue;
     const stamp = stampOf(row.updated_at);
-    if (stamp !== null && ownCardWrites.has(`${id}:${stamp}:${json}`)) {
+    const ownMarker = pendingCardWrites.get(id) === json && pendingCardStamps.get(id) === stamp;
+    if (stamp !== null && (ownMarker || ownCardWrites.has(`${id}:${stamp}:${json}`))) {
       // This client's own write, which landed. Record it. The app already
-      // holds it, and the diff below sends whatever has changed since.
+      // holds it, and the diff below sends whatever has changed since. (The
+      // marker is checked as well as the memory of own writes: that memory
+      // is bounded, and one large save can push its own keys out of it.)
       snap.set(id, { json, version, seq: prev?.seq ?? 0 });
       continue;
     }
@@ -522,6 +542,7 @@ async function settleUnknownWrites(
     boardHandlers?.onCards({ upserts: [row.card_json], removes: [], bases, seq });
   }
   pendingCardWrites.clear();
+  pendingCardStamps.clear();
   pendingCardDeletes.clear();
   deleteEchoSeenInFlight.clear();
   return true;
@@ -581,10 +602,10 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
     const updatedAt = new Date();
     boardEchoSeen = false;
     pendingBoardJson = nonCardsJson;
+    pendingBoardStamp = updatedAt.getTime();
     // Unknown until the server answers. A request that throws leaves it set.
     boardOutcomeUnknown = true;
     rememberOwnWrite(ownBoardWrites, `${updatedAt.getTime()}:${nonCardsJson}`);
-    boardWriteInFlight = true;
     // A request that throws is an answer of "unknown", like an error.
     const { error } = await Promise.resolve(
       client.from("app_state").upsert(
@@ -595,7 +616,6 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
     // A load or reset during the write owns the sync state now: leave
     // everything as it set it.
     if (cardSnapshot !== snap) return false;
-    boardWriteInFlight = false;
     if (error) {
       // The write may still have landed. Its marker stays, so its event, if
       // one comes, is known as ours, and the next save writes the board again.
@@ -603,6 +623,7 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
       allOk = false;
     } else {
       pendingBoardJson = null;
+      pendingBoardStamp = null;
       boardOutcomeUnknown = false;
       if (!boardEchoSeen) {
         // Confirmed, and its event is still to come. Any other writer's board
@@ -667,6 +688,7 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
   const settled = (id: string) => {
     if (cardSnapshot !== snap) return;
     pendingCardWrites.delete(id);
+    pendingCardStamps.delete(id);
     pendingCardDeletes.delete(id);
   };
   // A row's snapshot entry only ever moves forward. Another writer's newer
@@ -687,6 +709,7 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
     // it arrives after the card has been deleted again.
     const insertedAt = new Date();
     for (const { card, json } of inserts) {
+      pendingCardStamps.set(card.id, insertedAt.getTime());
       rememberOwnWrite(ownCardWrites, `${card.id}:${insertedAt.getTime()}:${json}`);
     }
     const seqBefore = syncSeq;
@@ -735,6 +758,7 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
   await Promise.all(
     updates.map(async ({ card, json, expected, seq }) => {
       const updatedAt = new Date();
+      pendingCardStamps.set(card.id, updatedAt.getTime());
       rememberOwnWrite(ownCardWrites, `${card.id}:${updatedAt.getTime()}:${json}`);
       // A request that throws is an answer of "unknown", like an error: the
       // other writes of this save still run to their own answers.
@@ -766,6 +790,9 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
   await Promise.all(
     removes.map(async ({ id, expected }) => {
       const order = ++writeOrder;
+      // The entry this delete is for. Entries are replaced, never changed in
+      // place, so this object stands for exactly that version of the row.
+      const deleting = snap.get(id);
       const { data, error } = await client
         .from("cards")
         .delete()
@@ -779,21 +806,29 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
         allOk = false;
         return;
       }
+      if ((data ?? []).length === 0) {
+        // CAS miss: changed by another writer since this client read it (keep
+        // theirs), or already deleted (the user has what they asked for). The
+        // marker stays while the row is fetched, so the other writer's DELETE
+        // event, should it arrive meanwhile, is handled as for our own delete.
+        const ok = await resolveCardConflict(client, snap, user.id, id, { expected, order });
+        settled(id);
+        if (cardSnapshot === snap) deleteEchoSeenInFlight.delete(id);
+        if (!ok) allOk = false;
+        return;
+      }
       settled(id);
       const echoSeen = deleteEchoSeenInFlight.delete(id);
-      if ((data ?? []).length > 0) {
+      {
         // Delete only the entry this write removed: if the card has been
-        // created again since, its new entry stays.
-        if (snap.get(id)?.version === expected) snap.delete(id);
+        // created again since, its new entry stays. The version number cannot
+        // tell the two apart (a card created again starts its versions over).
+        if (deleting && snap.get(id) === deleting) snap.delete(id);
         // The event for this delete is still to come. It must not be read as
         // another device deleting the card, should it be created again first.
         if (!echoSeen && cardSnapshot === snap) {
           awaitDeleteEcho(id, order);
         }
-      } else {
-        // CAS miss: changed by another writer since this client read it (keep
-        // theirs), or already deleted (the user has what they asked for).
-        if (!(await resolveCardConflict(client, snap, user.id, id, { expected, order }))) allOk = false;
       }
     })
   );
@@ -920,14 +955,14 @@ export function subscribeToBoardChanges(
     // bring the card back here and nowhere else.
     if (!isInsert && !prev && liveDeleteWaits(row.id).length > 0) return;
     const json = stableJson(row.card_json);
-    if (pendingCardWrites.get(row.id) === json) {
+    const stamp = stampOf((row as { updated_at?: unknown }).updated_at);
+    if (pendingCardWrites.get(row.id) === json && (stamp === null || stamp === pendingCardStamps.get(row.id))) {
       // Our own write, seen before its response. Record it and stop.
       snap.set(row.id, { json, version, seq: prev?.seq ?? 0 });
       return;
     }
     // Our own older write, seen late. Versions start again when a card is
     // deleted and created again, so version alone does not catch this one.
-    const stamp = stampOf((row as { updated_at?: unknown }).updated_at);
     if (stamp !== null && ownCardWrites.has(`${row.id}:${stamp}:${json}`)) return;
 
     const seq = ++syncSeq;
@@ -1070,17 +1105,15 @@ export function subscribeToBoardChanges(
           awaitedBoardEchoes.splice(0, awaited + 1);
           return;
         }
-        if (json === pendingBoardJson) {
+        if (json === pendingBoardJson && stamp === pendingBoardStamp) {
           // Our own save, seen before its response, or after a response that
-          // was an error or never came. Events come in commit order, so this
+          // was an error or never came. (Matched on the time it was sent with
+          // as well as its content: the event of an earlier save of the same
+          // content, or another writer's, is not this one.) Events come in commit order, so this
           // is the newest board the server holds so far, and the save did land.
           lastSyncedNonCardsJson = json;
           boardEchoSeen = true;
           boardOutcomeUnknown = false;
-          // With no write in flight this is the event of a save whose answer
-          // never came. Its marker has done its work: left in place, it would
-          // take a later board with the same content for this one.
-          if (!boardWriteInFlight) pendingBoardJson = null;
           return;
         }
         if (json === lastSyncedNonCardsJson) return; // Nothing new.
@@ -1160,9 +1193,15 @@ export function debouncedSaveToSupabase(state: AppState, stateSeq: number): void
       const pending = queuedState;
       const pendingSeq = queuedStateSeq;
       queuedState = null;
-      if (pending) void saveStateToSupabase(pending, pendingSeq);
+      if (pending) void saveStateToSupabase(pending, pendingSeq).catch(logSaveFailure);
     });
   }, SAVE_DEBOUNCE_MS);
+}
+
+// A save reports failure by its result. Should one ever reject instead, the
+// rejection is logged here and not left unhandled.
+function logSaveFailure(error: unknown): void {
+  console.error("Cloud save failed:", error);
 }
 
 export function debouncedSaveMetricsToSupabase(metrics: MetricsState): void {
@@ -1184,7 +1223,7 @@ export function flushSaveToSupabase(): void {
   }
   cancelStateIdle();
   if (queuedState) {
-    void saveStateToSupabase(queuedState, queuedStateSeq);
+    void saveStateToSupabase(queuedState, queuedStateSeq).catch(logSaveFailure);
     queuedState = null;
   }
 }
