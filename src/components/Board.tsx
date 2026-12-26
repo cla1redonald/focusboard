@@ -529,7 +529,7 @@ export function Board({
       />
 
       <div className="mb-3">
-        <CommandBar columns={sortedColumns} tagDefinitions={tagDefinitions} />
+        <CommandBar columns={sortedColumns} tagDefinitions={tagDefinitions} cards={cards} onOpenCard={onOpenCard} />
       </div>
 
       <DndContext sensors={sensors} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={onDragCancel}>

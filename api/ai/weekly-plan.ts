@@ -1,188 +1,148 @@
-import type { VercelRequest, VercelResponse } from "@vercel/node";
-import Anthropic from "@anthropic-ai/sdk";
-import { MODELS, createMessageHealing } from "../_lib/models.js";
-import { verifySession } from "../_lib/auth.js";
-import { setCorsHeaders, handlePreflight } from "../_lib/cors.js";
+import { aiHandler, DATA_NOT_INSTRUCTIONS, quoted } from "../_lib/ai-endpoint.js";
+import { cleanString, isRecord, type JsonSchema } from "../_lib/ai-structured.js";
 
-type CardInput = {
-  id: string;
-  title: string;
-  column: string;
-  dueDate?: string;
-  tags: string[];
-  swimlane: string;
+type PlanSuggestion = { cardId: string; suggestedDate: string; reason: string };
+type WeeklyPlanResponse = { suggestions: PlanSuggestion[]; weeklyGoal?: string; capacityWarning?: string };
+type PlanCard = { id: string; title: string; column: string; swimlane: string };
+
+const MAX_CARDS = 150;
+const MAX_SUGGESTIONS = 7;
+const DAY_MS = 86_400_000;
+
+// The short fields come after the free-text reason on purpose (see breakdown.ts).
+const SCHEMA: JsonSchema = {
+  type: "object",
+  properties: {
+    suggestions: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          reason: { type: "string" },
+          suggestedDate: { type: "string", format: "date" },
+          cardId: { type: "string" },
+        },
+        required: ["reason", "suggestedDate", "cardId"],
+        additionalProperties: false,
+      },
+    },
+    weeklyGoal: { type: ["string", "null"] },
+    capacityWarning: { type: ["string", "null"] },
+  },
+  required: ["suggestions", "weeklyGoal", "capacityWarning"],
+  additionalProperties: false,
 };
 
-type PlanSuggestion = {
-  cardId: string;
-  suggestedDate: string;
-  reason: string;
-};
+const SYSTEM = [
+  "You help one person plan their week on a kanban board by giving due dates to cards that have none.",
+  "Give dates to at most 7 cards from <unscheduled_cards>. Cards already in progress come first, then to-do, then backlog.",
+  "- Use only the dates listed in <week>. Spread the work, and go easy on days that already have commitments.",
+  "- Leave room for urgent work: do not fill every day.",
+  "- Work cards go on weekdays. Personal cards can go on any day.",
+  "- cardId: the id exactly as given. Never invent one. suggestedDate: YYYY-MM-DD. reason: a few words.",
+  "- weeklyGoal: one short sentence, or null. capacityWarning: one sentence only if a day ends up with four or more tasks, otherwise null.",
+  DATA_NOT_INSTRUCTIONS,
+].join("\n");
 
-type WeeklyPlanResponse = {
-  suggestions: PlanSuggestion[];
-  weeklyGoal?: string;
-  capacityWarning?: string;
-};
+/** The seven dates of the week, as YYYY-MM-DD in UTC, starting at `start`. */
+function weekFrom(start: Date): string[] {
+  const first = Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate());
+  return Array.from({ length: 7 }, (_, i) => new Date(first + i * DAY_MS).toISOString().slice(0, 10));
+}
 
-export default async function handler(req: VercelRequest, res: VercelResponse) {
-  // CORS headers
-  setCorsHeaders(req, res);
+/** Monday of the week `date` falls in, in UTC. */
+function mondayOf(date: Date): Date {
+  const day = date.getUTCDay();
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() - (day === 0 ? 6 : day - 1)));
+}
 
-  if (handlePreflight(req, res)) {
-    return;
-  }
+export default aiHandler<WeeklyPlanResponse>({
+  route: "ai/weekly-plan",
+  prepare(body, now) {
+    if (!Array.isArray(body.cards)) return { kind: "bad_request", error: "Cards array is required" };
 
-  if (req.method !== "POST") {
-    return res.status(405).json({ error: "Method not allowed" });
-  }
-
-  // Verify authentication
-  const user = await verifySession(req);
-  if (!user) {
-    return res.status(401).json({ error: "Unauthorized" });
-  }
-
-  try {
-    const { cards, weekStart, avgThroughput, existingCommitments } = req.body || {};
-
-    if (!cards || !Array.isArray(cards)) {
-      return res.status(400).json({ error: "Cards array is required" });
+    let start = mondayOf(now);
+    if (body.weekStart !== undefined && body.weekStart !== null) {
+      const given = typeof body.weekStart === "string" ? new Date(body.weekStart) : new Date(Number.NaN);
+      if (Number.isNaN(given.getTime())) return { kind: "bad_request", error: "weekStart must be a date" };
+      start = given;
     }
+    const weekDays = weekFrom(start);
 
-    const apiKey = process.env.ANTHROPIC_API_KEY;
-    if (!apiKey) {
-      return res.status(500).json({ error: "ANTHROPIC_API_KEY not configured" });
+    const unscheduled: PlanCard[] = [];
+    const commitments: Record<string, number> = Object.fromEntries(weekDays.map((day) => [day, 0]));
+    for (const item of body.cards) {
+      if (!isRecord(item) || typeof item.id !== "string" || !item.id) continue;
+      const column = typeof item.column === "string" ? item.column : "";
+      if (column === "done") continue;
+      if (typeof item.dueDate === "string" && item.dueDate) {
+        const day = item.dueDate.slice(0, 10);
+        if (day in commitments) commitments[day] += 1;
+        continue;
+      }
+      if (column === "blocked" || typeof item.title !== "string" || !item.title.trim()) continue;
+      if (unscheduled.length < MAX_CARDS) {
+        unscheduled.push({
+          id: item.id.slice(0, 100),
+          title: item.title.trim().slice(0, 200),
+          column: column.slice(0, 60),
+          swimlane: item.swimlane === "personal" ? "personal" : "work",
+        });
+      }
     }
-
-    // Filter to unscheduled cards (no due date, not blocked, not done)
-    const unscheduledCards = (cards as CardInput[]).filter(
-      (c) => !c.dueDate && c.column !== "blocked" && c.column !== "done"
-    );
-
-    // Filter to scheduled cards for context
-    const scheduledCards = (cards as CardInput[]).filter(
-      (c) => c.dueDate && c.column !== "done"
-    );
-
-    if (unscheduledCards.length === 0) {
-      return res.status(200).json({
-        success: true,
-        suggestions: [],
-        weeklyGoal: "All tasks are already scheduled!",
-      });
-    }
-
-    const client = new Anthropic({ apiKey });
-
-    // Calculate week dates
-    const weekStartDate = weekStart ? new Date(weekStart) : getMonday(new Date());
-    const weekDays: string[] = [];
-    for (let i = 0; i < 7; i++) {
-      const date = new Date(weekStartDate);
-      date.setDate(date.getDate() + i);
-      weekDays.push(date.toISOString().split("T")[0]);
-    }
-
-    // Format existing commitments
-    const commitmentsByDay: Record<string, number> = {};
-    for (const day of weekDays) {
-      commitmentsByDay[day] = scheduledCards.filter((c) => c.dueDate === day).length;
-    }
-    if (existingCommitments) {
-      for (const c of existingCommitments) {
-        if (commitmentsByDay[c.date] !== undefined) {
-          commitmentsByDay[c.date] += c.count;
+    if (Array.isArray(body.existingCommitments)) {
+      for (const item of body.existingCommitments.slice(0, 100)) {
+        if (!isRecord(item) || typeof item.date !== "string" || typeof item.count !== "number") continue;
+        if (item.date in commitments && Number.isFinite(item.count) && item.count > 0) {
+          commitments[item.date] += Math.min(Math.round(item.count), 1000);
         }
       }
     }
 
-    // Format cards for the prompt
-    const unscheduledList = unscheduledCards
-      .map((c) => `- ID: ${c.id} | Title: "${c.title}" | Column: ${c.column} | Swimlane: ${c.swimlane}`)
-      .join("\n");
-
-    const commitmentsList = weekDays
-      .map((day) => `${day}: ${commitmentsByDay[day]} tasks`)
-      .join("\n");
-
-    const response = await createMessageHealing(client, {
-      model: MODELS.HAIKU,
-      max_tokens: 500,
-      messages: [{
-        role: "user",
-        content: `You are a productivity coach helping plan the week ahead.
-
-Week: ${weekDays[0]} to ${weekDays[6]}
-Average weekly throughput: ${avgThroughput ?? 5} tasks/week
-
-Current scheduled commitments by day:
-${commitmentsList}
-
-Unscheduled tasks to plan:
-${unscheduledList}
-
-Assign due dates to the unscheduled tasks for this week. Consider:
-1. Balance workload across days (aim for ${Math.ceil((avgThroughput ?? 5) / 5)} tasks/day max)
-2. Don't overload days with existing commitments
-3. Leave buffer for urgent work (don't fill every day)
-4. Work tasks (swimlane: work) should be weekdays, personal on any day
-5. Spread similar tasks across different days
-
-Return ONLY valid JSON:
-{
-  "suggestions": [
-    { "cardId": "id", "suggestedDate": "YYYY-MM-DD", "reason": "Brief reason" }
-  ],
-  "weeklyGoal": "Complete X tasks focusing on [main theme]",
-  "capacityWarning": "Only include if a day has 4+ tasks scheduled"
-}
-
-Suggest dates for up to 7 tasks. Prioritize based on column (doing > todo > backlog).`
-      }]
-    });
-
-    const text = response.content[0].type === "text" ? response.content[0].text : "";
-
-    // Parse the JSON response
-    let result: WeeklyPlanResponse = { suggestions: [] };
-    try {
-      const cleaned = text.trim().replace(/```json\n?|\n?```/g, "");
-      result = JSON.parse(cleaned);
-    } catch {
-      // Fallback: distribute tasks evenly across weekdays
-      const weekdays = weekDays.slice(0, 5); // Mon-Fri
-      result = {
-        suggestions: unscheduledCards.slice(0, 5).map((c, i) => ({
-          cardId: c.id,
-          suggestedDate: weekdays[i % weekdays.length],
-          reason: "Evenly distributed",
-        })),
-        weeklyGoal: `Complete ${Math.min(unscheduledCards.length, 5)} tasks this week`,
-      };
+    if (unscheduled.length === 0) {
+      return { kind: "answer", payload: { suggestions: [], weeklyGoal: "All tasks are already scheduled!" } };
     }
 
-    // Validate suggestions reference real cards and valid dates
-    result.suggestions = result.suggestions.filter((s) =>
-      unscheduledCards.some((c) => c.id === s.cardId) &&
-      weekDays.includes(s.suggestedDate)
-    );
+    const throughput = typeof body.avgThroughput === "number" && Number.isFinite(body.avgThroughput) && body.avgThroughput > 0
+      ? Math.min(Math.round(body.avgThroughput), 200)
+      : 5;
 
-    return res.status(200).json({
-      success: true,
-      ...result,
-    });
-  } catch (err) {
-    console.error("AI weekly-plan error:", err);
-    return res.status(500).json({ error: String(err) });
-  }
-}
+    const prompt = [
+      quoted("week", weekDays.map((day) => `${day}: ${commitments[day]} already planned`).join("\n")),
+      quoted("context", `Tasks usually finished in a week: ${throughput}\nAim for at most ${Math.ceil(throughput / 5)} new tasks a day.`),
+      quoted("unscheduled_cards", JSON.stringify(unscheduled)),
+    ].join("\n\n");
 
-function getMonday(date: Date): Date {
-  const d = new Date(date);
-  const day = d.getDay();
-  const diff = d.getDate() - day + (day === 0 ? -6 : 1);
-  d.setDate(diff);
-  d.setHours(0, 0, 0, 0);
-  return d;
-}
+    const ids = new Set(unscheduled.map((c) => c.id));
+    return {
+      kind: "model",
+      system: SYSTEM,
+      prompt,
+      schema: SCHEMA,
+      validate(value) {
+        if (!isRecord(value) || !Array.isArray(value.suggestions)) return null;
+        const suggestions: PlanSuggestion[] = [];
+        const seen = new Set<string>();
+        for (const item of value.suggestions) {
+          if (!isRecord(item) || typeof item.cardId !== "string" || typeof item.suggestedDate !== "string") continue;
+          // Only cards that were offered, each once, on a day inside the week.
+          if (!ids.has(item.cardId) || seen.has(item.cardId) || !weekDays.includes(item.suggestedDate)) continue;
+          seen.add(item.cardId);
+          suggestions.push({
+            cardId: item.cardId,
+            suggestedDate: item.suggestedDate,
+            reason: cleanString(item.reason, 200) ?? "Suggested",
+          });
+          if (suggestions.length === MAX_SUGGESTIONS) break;
+        }
+        if (suggestions.length === 0 && value.suggestions.length > 0) return null;
+        const out: WeeklyPlanResponse = { suggestions };
+        const weeklyGoal = cleanString(value.weeklyGoal, 300);
+        const capacityWarning = cleanString(value.capacityWarning, 300);
+        if (weeklyGoal) out.weeklyGoal = weeklyGoal;
+        if (capacityWarning) out.capacityWarning = capacityWarning;
+        return out;
+      },
+    };
+  },
+});

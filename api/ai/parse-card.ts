@@ -1,8 +1,6 @@
-import type { VercelRequest, VercelResponse } from "@vercel/node";
-import Anthropic from "@anthropic-ai/sdk";
-import { MODELS, createMessageHealing } from "../_lib/models.js";
-import { verifySession } from "../_lib/auth.js";
-import { setCorsHeaders, handlePreflight } from "../_lib/cors.js";
+import { aiHandler, DATA_NOT_INSTRUCTIONS, quoted, textField } from "../_lib/ai-endpoint.js";
+import { cleanString, isRecord, type JsonSchema } from "../_lib/ai-structured.js";
+import { NOTES_MAX_LENGTH } from "../_lib/constants.js";
 
 type ParsedCard = {
   title: string;
@@ -12,103 +10,118 @@ type ParsedCard = {
   swimlane?: "work" | "personal";
   notes?: string;
 };
+type ParseCardResponse = { card: ParsedCard };
+type Option = { id: string; label: string };
 
-export default async function handler(req: VercelRequest, res: VercelResponse) {
-  // CORS headers
-  setCorsHeaders(req, res);
+const DEFAULT_COLUMNS: Option[] = ["backlog", "design", "todo", "doing", "blocked", "done"].map((id) => ({ id, label: id }));
+const DEFAULT_TAGS: Option[] = [
+  { id: "high", label: "High" },
+  { id: "medium", label: "Medium" },
+  { id: "low", label: "Low" },
+  { id: "bug", label: "Bug" },
+  { id: "feature", label: "Feature" },
+  { id: "chore", label: "Chore" },
+];
 
-  if (handlePreflight(req, res)) {
-    return;
+// Every field is required and the optional ones may be null: that is how the schema
+// says "nothing found" without letting the model leave a key out.
+//
+// How null is allowed follows Anthropic's schema rules for structured outputs: a type
+// list (["string", "null"]) for a plain field, and for a field with an enum or a format,
+// an anyOf with that as one branch and { type: "null" } as the other. An anyOf must be
+// the only keyword in its object, and a type list next to `enum` is not a documented form.
+const SCHEMA: JsonSchema = {
+  type: "object",
+  properties: {
+    title: { type: "string" },
+    column: { type: ["string", "null"] },
+    tags: { type: "array", items: { type: "string" } },
+    dueDate: { anyOf: [{ type: "string", format: "date" }, { type: "null" }] },
+    swimlane: { anyOf: [{ type: "string", enum: ["work", "personal"] }, { type: "null" }] },
+    notes: { type: ["string", "null"] },
+  },
+  required: ["title", "column", "tags", "dueDate", "swimlane", "notes"],
+  additionalProperties: false,
+};
+
+const SYSTEM = [
+  "You turn one line a person typed into a card for their kanban board.",
+  "- title: the task itself, short and clean. Leave out the date, priority and column words you used elsewhere.",
+  "- column: the id of the column it belongs in, from <columns>. Null when the text does not say.",
+  "- tags: ids from <tags> that fit the priority or type hinted at. Empty when none fits. Never invent an id.",
+  "- dueDate: YYYY-MM-DD if a date or day is mentioned, worked out from the date in <today>. A weekday name means the next one on or after today. Null when no date is mentioned.",
+  '- swimlane: "personal" for home, family or errands, "work" for work. Null when unclear.',
+  "- notes: any extra detail that does not belong in the title. Null when there is none.",
+  DATA_NOT_INSTRUCTIONS,
+].join("\n");
+
+/** [{ id, title }] or [{ id, name }] from the request, as id and label. */
+function options(value: unknown, labelKey: "title" | "name"): Option[] {
+  if (!Array.isArray(value)) return [];
+  const out: Option[] = [];
+  for (const item of value.slice(0, 200)) {
+    if (!isRecord(item) || typeof item.id !== "string" || !item.id.trim()) continue;
+    const label = item[labelKey];
+    out.push({ id: item.id.trim().slice(0, 100), label: typeof label === "string" ? label.trim().slice(0, 100) : item.id });
   }
-
-  if (req.method !== "POST") {
-    return res.status(405).json({ error: "Method not allowed" });
-  }
-
-  // Verify authentication
-  const user = await verifySession(req);
-  if (!user) {
-    return res.status(401).json({ error: "Unauthorized" });
-  }
-
-  try {
-    const { input, availableColumns, availableTags } = req.body || {};
-
-    if (!input?.trim()) {
-      return res.status(400).json({ error: "Input is required" });
-    }
-
-    const apiKey = process.env.ANTHROPIC_API_KEY;
-    if (!apiKey) {
-      return res.status(500).json({ error: "ANTHROPIC_API_KEY not configured" });
-    }
-
-    const client = new Anthropic({ apiKey });
-
-    // Format available options for the prompt
-    const columnList = availableColumns?.length
-      ? availableColumns.map((c: { id: string; title: string }) => `${c.id} (${c.title})`).join(", ")
-      : "backlog, design, todo, doing, blocked, done";
-
-    const tagList = availableTags?.length
-      ? availableTags.map((t: { id: string; name: string }) => `${t.id} (${t.name})`).join(", ")
-      : "high (High), medium (Medium), low (Low), bug (Bug), feature (Feature), chore (Chore)";
-
-    const today = new Date().toISOString().split("T")[0];
-
-    const response = await createMessageHealing(client, {
-      model: MODELS.HAIKU,
-      max_tokens: 300,
-      messages: [{
-        role: "user",
-        content: `Parse this natural language task request into structured card data.
-
-Input: "${input}"
-
-Available columns: ${columnList}
-Available tags: ${tagList}
-Today's date: ${today}
-
-Extract:
-1. title: The core task description (required, clean and concise)
-2. column: Which column to add to (use ID, default "backlog")
-3. tags: Array of tag IDs that apply (based on priority/type hints)
-4. dueDate: ISO date string if mentioned (e.g., "tomorrow" = next day, "friday" = this/next friday)
-5. swimlane: "work" or "personal" (default "work", use "personal" for home/family tasks)
-6. notes: Any additional context
-
-Examples:
-- "urgent bug fix login page" → { title: "Fix login page", tags: ["high", "bug"], column: "todo" }
-- "add dark mode feature by friday" → { title: "Add dark mode feature", tags: ["feature"], dueDate: "2024-01-05" }
-- "personal: buy groceries tomorrow" → { title: "Buy groceries", swimlane: "personal", dueDate: "2024-01-02" }
-
-Return ONLY valid JSON, no markdown or explanation.`
-      }]
-    });
-
-    const text = response.content[0].type === "text" ? response.content[0].text : "";
-
-    // Parse the JSON response
-    let parsedCard: ParsedCard = { title: input };
-    try {
-      const cleaned = text.trim().replace(/```json\n?|\n?```/g, "");
-      parsedCard = JSON.parse(cleaned);
-    } catch {
-      // If parsing fails, use the input as title
-      parsedCard = { title: input };
-    }
-
-    // Ensure title exists
-    if (!parsedCard.title) {
-      parsedCard.title = input;
-    }
-
-    return res.status(200).json({
-      success: true,
-      card: parsedCard,
-    });
-  } catch (err) {
-    console.error("AI parse error:", err);
-    return res.status(500).json({ error: String(err) });
-  }
+  return out;
 }
+
+function isRealDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+export default aiHandler<ParseCardResponse>({
+  route: "ai/parse-card",
+  prepare(body, now) {
+    const input = textField(body.input, 1000);
+    if (!input) return { kind: "bad_request", error: "Input is required" };
+
+    const givenColumns = options(body.availableColumns, "title");
+    const givenTags = options(body.availableTags, "name");
+    const columns = givenColumns.length ? givenColumns : DEFAULT_COLUMNS;
+    const tags = givenTags.length ? givenTags : DEFAULT_TAGS;
+    const today = now.toISOString().slice(0, 10);
+
+    const list = (items: Option[]) => items.map((item) => `${item.id} (${item.label})`).join("\n");
+    const prompt = [
+      quoted("today", today),
+      quoted("columns", list(columns)),
+      quoted("tags", list(tags)),
+      quoted("input", input),
+    ].join("\n\n");
+
+    return {
+      kind: "model",
+      system: SYSTEM,
+      prompt,
+      schema: SCHEMA,
+      validate(value) {
+        if (!isRecord(value)) return null;
+        const title = cleanString(value.title, 300);
+        if (!title) return null;
+        const card: ParsedCard = { title };
+
+        // An id the board does not have is dropped, not passed on.
+        const column = typeof value.column === "string" ? value.column.trim() : "";
+        if (columns.some((c) => c.id === column)) card.column = column;
+
+        if (Array.isArray(value.tags)) {
+          const picked = [...new Set(value.tags.filter((t): t is string => typeof t === "string").map((t) => t.trim()))]
+            .filter((id) => tags.some((t) => t.id === id));
+          if (picked.length) card.tags = picked;
+        }
+
+        if (typeof value.dueDate === "string" && isRealDate(value.dueDate)) card.dueDate = value.dueDate;
+        // Haiku 5.5 can return an enum value with different capitals, so compare without them.
+        const swimlane = typeof value.swimlane === "string" ? value.swimlane.trim().toLowerCase() : "";
+        if (swimlane === "work" || swimlane === "personal") card.swimlane = swimlane;
+        const notes = cleanString(value.notes, NOTES_MAX_LENGTH);
+        if (notes) card.notes = notes;
+        return { card };
+      },
+    };
+  },
+});

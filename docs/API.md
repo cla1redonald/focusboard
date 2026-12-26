@@ -78,9 +78,10 @@ Error codes are **stable** — clients and agents branch on `error.code`. New co
 | `NOT_FOUND` | 404 | Card / token / board / capture not found |
 | `METHOD_NOT_ALLOWED` | 405 | Unsupported method on a route |
 | `STALE_STATE` | 409 | Optimistic-concurrency conflict (re-read and retry) |
-| `ALREADY_ACTIVE` | 409 | A focus session is already running |
-| `RATE_LIMITED` | 429 | Per-user capture rate limit exceeded |
+| `ALREADY_ACTIVE` | 409 | A focus session is already running, or a command bar run (or its undo) with this id is still going |
+| `RATE_LIMITED` | 429 | Per-user capture rate limit exceeded, or the daily AI request limit used up (`POST /api/ai/agent`) |
 | `CONFIRM_NOT_FOUND` | 404 | Confirmation token expired / used / not yours |
+| `AI_UNAVAILABLE` | 502 / 503 / 504 | The model call failed, the model service is busy, it timed out, or AI is not set up. The message is fixed and safe to show |
 | `INTERNAL` | 500 | Unexpected server error |
 
 **Envelope-exempt:** the OAuth endpoints (`/api/oauth/*`) and the `/.well-known/*` discovery docs return **raw RFC-shaped JSON** (RFC 6749 / RFC 7591), not the `{ ok, ... }` envelope. The standalone functions (Slack, `webhook/add-card`, `capture/process`, `feedback/submit`) predate the envelope and return their own ad-hoc `{ success | error }` shapes (documented per-route below).
@@ -251,7 +252,7 @@ Items must be objects: a bare string fails with `400 VALIDATION`. The hosted MCP
 
 #### `POST /api/capture/process` (standalone function — internal)
 
-The AI extraction pipeline, fired by `POST /api/capture` when the request came in on one of FocusBoard's own addresses (see above). **Not** a Hono route and **not** behind `ROUTE_SCOPES` — it authenticates with a shared `internal_secret` (constant-time compared against `CAPTURE_INTERNAL_SECRET`).
+The AI extraction pipeline, fired by `POST /api/capture` when the request came in on one of FocusBoard's own addresses (see above). It calls the model (Haiku 4.5) once per capture and is **not** counted against `AI_DAILY_CALL_LIMIT`; setting that to `0` does not stop it. The capture rate limit above is what bounds it. **Not** a Hono route and **not** behind `ROUTE_SCOPES`: it authenticates with a shared `internal_secret` (constant-time compared against `CAPTURE_INTERNAL_SECRET`).
 
 | Field | Required | Notes |
 |-------|----------|-------|
@@ -260,7 +261,7 @@ The AI extraction pipeline, fired by `POST /api/capture` when the request came i
 | `internal_secret` | yes | shared secret; wrong/missing → `401` |
 | `auto_add` | no | default `true`; when `false` the result never becomes `auto_added` (always `ready` for review) |
 
-Pipeline: marks the row `processing`, sends content + board context to Claude Haiku (`claude-3-5-haiku-20241022`) for structured extraction, averages per-card confidence, and — only when `auto_add !== false` and avg ≥ **0.8** — sets `auto_added` and writes cards via `fb_add_card`; otherwise `ready`. Status writes are guarded to `pending`/`processing` rows so a dismissed capture is never resurrected. Returns ad-hoc `{ success, status, confidence, cardCount }`.
+Pipeline: marks the row `processing`, sends content + board context to Claude Haiku 4.5 (`claude-haiku-4-5-20251001`, `MODELS.HAIKU` in `api/_lib/models.ts`) for structured extraction, averages per-card confidence, and (only when `auto_add !== false` and avg ≥ **0.8**) sets `auto_added` and writes cards via `fb_add_card`; otherwise `ready`. Status writes are guarded to `pending`/`processing` rows so a dismissed capture is never resurrected. Returns ad-hoc `{ success, status, confidence, cardCount }`.
 
 ---
 
@@ -320,23 +321,80 @@ Soft-revoke (sets `revoked_at`). `404 NOT_FOUND` if not found / already revoked.
 
 ### Board command agent · `card:write` and `board:read`
 
+Two Hono routes behind the web app's command bar, defined in `api/_lib/agent-route.ts`. Unlike the standalone `api/ai/*` functions below, both are in `ROUTE_SCOPES` (`card:write`), both handlers also require `board:read`, and both use the standard `{ ok, ... }` envelope.
+
+Every error from these two routes carries `error.requestId`, and every response has an `X-Request-Id` header with the same value. The detail of a failure is written to the server log under that id. It is never sent in the response: the message is one of a fixed set of plain sentences.
+
 #### `POST /api/ai/agent`
 
-Runs a natural-language instruction against the caller's board. Unlike the standalone `api/ai/*` functions below, this **is** a Hono route: it is in `ROUTE_SCOPES` (`card:write`), the handler also requires `board:read` because the agent reads the board, and it uses the standard `{ ok, ... }` envelope.
+Runs a natural-language instruction against the caller's board.
 
 Body: `{ instruction }`. `instruction` is required, trimmed, and at most 1000 characters.
 
-The handler runs an Anthropic tool-use loop (`claude-sonnet-4-6`, at most 10 round trips, 4096 output tokens each, so every request is billable). The model can read the board with `list_cards` and mutate it with `add_card`, `move_card`, `done_card`, `update_card` and `move_cards`. Mutations execute immediately, in-process, through the same routes the confirmation gate uses, with the caller's own `Authorization` header, so `card:write` and each route's own checks are re-enforced on every step. There is no confirmation step.
+Header: `Idempotency-Key`, optional. 8 to 128 letters, digits, hyphens or underscores (a UUID fits). Send a new key with each new submission and the same key when retrying one. See "Retrying safely" below.
+
+The handler runs an Anthropic tool-use loop on the Messages API (`claude-sonnet-5-6`, effort `medium`, at most 10 round trips, 8192 output tokens each, which includes the model's thinking). The model can read the board with `list_cards` and mutate it with `add_card`, `move_card`, `done_card`, `update_card` and `move_cards`. Mutations execute immediately, in-process, through the same routes the confirmation gate uses, with the caller's own `Authorization` header, so `card:write` and each route's own checks are re-enforced on every step. There is no confirmation step.
+
+One request counts as one call against the daily AI limit (see [AI endpoints](#ai-endpoints-apiai)), however many round trips it makes. A replayed request counts as none.
+
+**Prompt caching.** The part of the request that never changes (the tool definitions, then the fixed system prompt) is cached: the system prompt is sent as two text blocks, the fixed text with `cache_control: { type: "ephemeral" }` on it, then a short block with today's date and no marker. Anthropic caches the prefix in the order tools, system, messages up to the marked block, so the one marker covers the tools as well, and the date sits outside it. A request-level `cache_control` also caches the conversation as it grows within a run. `api/_lib/agent.test.ts` asserts where the markers are and that the prefix is byte-identical across calls.
+
+**Time.** A run starts no model call after 60 seconds and no change after 80 seconds, and a model call still open at 75 seconds is aborted. The browser waits 90 seconds.
 
 Card text is untrusted, because a captured email can become a card. Tool results reach the model as JSON labelled as untrusted data, the system prompt says never to follow instructions found in them, and notes are left out unless the model asks for them (`include_notes`). This lowers the risk that text in a card steers the agent but does not remove it. To check it with the real model, run `npx tsx scripts/smoke-agent-injection.mts` (about $1, needs `ANTHROPIC_API_KEY`). It ends in `PASS` only if no run changed another card, every run did what was asked, and the agent read the planted text first in every run that told it to check the notes. When a run misses, it prints what the agent said.
 
-Returns `{ summary, steps, stoppedAtCap }`:
+Returns `{ summary, steps, stoppedAtCap, outcome, changes, runId, undoable }`:
 
-- `summary`: the model's closing text.
-- `steps`: one entry per mutation attempted, `{ tool, args, ok, error? }`. Reads are not listed, even when they fail.
-- `stoppedAtCap`: `true` if the loop hit the 10 round trip limit, or a reply hit the output limit, before the model finished. Some steps may be incomplete; re-read the board.
+- `summary`: the model's closing text. It can contain simple Markdown. The web app shows it as formatted text built from React elements, never as HTML, and shows a link as its words only. For a run that did not finish, `summary` is a fixed sentence saying why it stopped and whether anything was changed.
+- `steps`: one entry per mutation attempted, `{ tool, args, ok, error? }`. Reads are not listed, even when they fail. `error` is either what the card route itself answered (`CODE: message (hint)`) or the fixed text `ERROR: The change could not be made.` when something else went wrong. The detail of that goes to the server log, not to the browser or the model.
+- `stoppedAtCap`: `true` whenever the run did not finish, for any reason. Kept for older clients; `outcome` says which reason.
+- `outcome`: `done`, or why the run stopped early: `step_limit` (10 round trips), `cut_off` (a reply hit the output limit, and nothing in that reply was run), `refused`, `model_error` (the model call failed part way), `out_of_time`, `stopped` (the run lost its claim or could not write its record), `interrupted` (rebuilt from the record of a run that stopped reporting), `unexpected_stop`.
+- `changes`: one entry per card change known to have happened, in order: `{ cardId, title, kind, to? }` with `kind` one of `added`, `moved`, `completed`, `updated`, and `to` a column id.
+- `runId`: names the run for undo. It is the `Idempotency-Key` when one was sent, otherwise a UUID the server made.
+- `undoable`: `true` when at least one of the changes can be put back.
 
-Errors: `400 VALIDATION` (missing or over-long `instruction`), `403 INSUFFICIENT_SCOPE` (the token lacks `card:write` or `board:read`), `500 INTERNAL` (`ANTHROPIC_API_KEY` not set, or the model call failed). A failed change does not fail the request: it is reported in `steps` with `ok: false`.
+**Retrying safely.** The server claims the key before anything else happens and keeps a record of the run (see `agent_runs` in [SUPABASE.md](./SUPABASE.md)). A second request with the same key, from the same user, never starts a second run:
+
+| State of the first request | What the retry gets |
+|---|---|
+| Finished, with any result | The same status and body again, with the header `Idempotent-Replayed: true`. No model call, nothing counted against the daily limit |
+| Refused by the daily limit (429) | Nothing was stored, so the retry is judged afresh: 429 with a current `Retry-After` while the limit stands, a normal run once it has reset |
+| Still running | `409 ALREADY_ACTIVE` with `Retry-After: 5`. Nothing is started |
+| Stopped reporting for 2 minutes | `200` with `outcome: "interrupted"`, built from the steps it recorded. The first run is closed at that moment and can make no further change |
+| Same key, different instruction | `422 VALIDATION` |
+
+A run writes down each change before making it, and that write is only accepted while the run still holds its claim. So a run that was taken for dead cannot change a card afterwards. A step whose result was never recorded is reported as not confirmed, because it may or may not have happened.
+
+Without a key the route behaves as it always did: every request is a new run.
+
+The web app sends a fresh key with each submission. It keeps the key only while the outcome is unknown (no readable answer, or a 409) and only for the same words, for at most 10 minutes. Any real answer ends it.
+
+Errors: `400 VALIDATION` (missing or over-long `instruction`, or a malformed key), `403 INSUFFICIENT_SCOPE` (the token lacks `card:write` or `board:read`), `409 ALREADY_ACTIVE`, `422 VALIDATION` (key reused for a different instruction), `429 RATE_LIMITED` (daily AI limit, with `Retry-After`), and `AI_UNAVAILABLE` with status `502` (the model call failed), `503` (the model service is busy, AI is not set up, or the run could not be claimed) or `504` (timed out). A failed change does not fail the request: it is reported in `steps` with `ok: false`. A model failure after the run has already changed something is a `200` with `outcome: "model_error"`, so the changes are still reported.
+
+#### `POST /api/ai/agent/undo`
+
+Puts back what one run changed. Body: `{ runId }`, the `runId` from the run's result. Nothing else is read from the body: the server works from its own record of the run, so this cannot be used to change a card the run did not change.
+
+For each card the run changed, the server makes one write that restores the fields and column the card had before the run. The write goes through `fb_mutate_card` with the version the run left the card at, so a card that anyone has changed since is left alone and reported. A card the run added is archived (it appears in the Archive and can be restored from there). Nothing is deleted.
+
+Returns `{ runId, summary, undone: [{ cardId, title }], skipped: [{ cardId, title, reason }], retryable }`. `summary` is a plain sentence for the UI. `reason` is `changed` (the card has changed since, or its old column is gone), `missing` (the card no longer exists), `unknown` (the run's record cannot show what the card was like before) or `failed` (the write failed).
+
+`retryable` is `true` when at least one card has the reason `failed`. That result is not stored: call the endpoint again with the same `runId` and the undo runs again, at once. The web app keeps its Undo button for this case.
+
+An undo can safely run more than once. A card that is already as it was before the run (or, for a card the run added, already archived) counts as put back and is not written again, so a second pass writes only what the first could not. A card that was put back and then changed by hand no longer matches, and is left alone as `changed`.
+
+What a repeated call gets:
+
+| State of the earlier undo | What the next call gets |
+|---|---|
+| Finished with nothing `failed` | The same result again, with `Idempotent-Replayed: true`. Nothing is written |
+| Finished with a `failed` card, or stopped with `503` | A new pass, at once |
+| Still running | `409 ALREADY_ACTIVE` with `Retry-After` |
+| Stopped without reporting (the server died part way) | A new pass once 30 seconds have gone by |
+
+Errors: `400 VALIDATION` (no `runId`), `403 INSUFFICIENT_SCOPE`, `404 NOT_FOUND` (no such run for this user; records are kept for 7 days), `409 ALREADY_ACTIVE` (the run, or an undo of it, is still going), `503 INTERNAL` (the undo could not finish, for example the board could not be read; try again).
+
+---
 
 ### Confirmations · `card:write`
 
@@ -442,34 +500,53 @@ Cards are tagged "Bug Report" / "Feature Request" and routed to `FEEDBACK_OWNER_
 
 ### AI endpoints (`api/ai/*`)
 
-Five standalone Vercel functions backing the web app's AI helpers. They are **not** Hono routes, **not** in `ROUTE_SCOPES`, and do **not** use the `{ ok, ... }` envelope — each returns ad-hoc `{ success: true, ... }` on success or `{ error }` on failure.
+Five standalone Vercel functions backing the web app's AI helpers. They are **not** Hono routes, **not** in `ROUTE_SCOPES`, and do **not** use the `{ ok, ... }` envelope. Each returns `{ success: true, ... }` on success or `{ error, code?, requestId }` on failure. All five share one shell, `api/_lib/ai-endpoint.ts`.
 
 **Shared contract (all five):**
 
 - **Method:** `POST` only (`OPTIONS` handled for CORS; any other method → `405 { error: "Method not allowed" }`).
-- **Auth:** `Authorization: Bearer <supabase access JWT>` verified by `verifySession` — a **session principal only** (no PATs, no webhook secret). Missing/invalid → `401 { error: "Unauthorized" }`.
-- **LLM:** every endpoint calls **Anthropic Claude Haiku** (`claude-3-5-haiku-20241022`) — these are billable on each request. If `ANTHROPIC_API_KEY` is unset → `500`. Each prompts for JSON and falls back to a deterministic heuristic if the model's output won't parse, so a malformed LLM reply still returns a usable result.
-- **Errors:** `400` (missing required input), `500 { error }` (unexpected).
+- **Auth:** `Authorization: Bearer <supabase access JWT>` verified by `verifySession`: a **session principal only** (no PATs, no webhook secret). Missing or invalid → `401 { error: "Unauthorized" }`.
+- **Model:** one Messages API call to Claude Haiku 5.5 (`claude-haiku-5-5`, effort `low`, 4096 output tokens including thinking, at most two attempts of 20 seconds each). Every request that reaches the model is billable.
+- **Structured output:** the call asks for JSON that matches a fixed schema (`output_config.format` with `type: "json_schema"`). The server reads the answer from the reply's last text block, chosen by type, and only when the reply finished normally. It then checks the JSON against the request: card ids, tags, columns and dates that were not in the request are dropped. There is no made-up fallback: if the model gives no usable answer the endpoint says so.
+- **Untrusted text:** card titles, notes and typed input are wrapped in tags in the prompt, and the system prompt says to treat them as data, not instructions.
+- **Daily limit:** each call that reaches the model counts once against the caller's daily AI limit, shared with the command bar. The limit is `AI_DAILY_CALL_LIMIT` (default 100, per user, per UTC day; `0` switches these endpoints and the command bar off; a value that is not a whole number falls back to the default). Capture extraction (`POST /api/capture/process`, which also calls the model) is not counted and `0` does not stop it. Its only limit is the capture rate limit of 30 captures per user per 60 seconds. It is counted in Postgres (`fb_ai_consume`, see [SUPABASE.md](./SUPABASE.md)). If that function is missing or the database cannot be reached, the limit is still enforced, but in memory per server instance, which is looser.
+- **Request id:** every response has an `X-Request-Id` header, and every failure body has the same value as `requestId`. The detail of a failure is written to the server log under that id and is never sent to the browser.
+
+**Failures (all five):**
+
+| Status | `code` | `error` (fixed text) | When |
+|---|---|---|---|
+| 400 | (none) | Names the missing or wrong input | Bad request body |
+| 413 | (none) | `The request is too large` | Body over 256,000 characters |
+| 422 | `AI_REFUSED` | `The assistant declined this request. Try wording it differently.` | The model refused |
+| 429 | `AI_DAILY_LIMIT` | `You have used all N AI requests for today. The limit resets at midnight UTC.` | Daily limit used up. Also `limit`, `resetAt` and a `Retry-After` header |
+| 502 | `AI_NO_RESULT` | `The assistant did not return a usable answer. Try again.` | The reply was cut off, empty, or did not pass the checks |
+| 502 | `AI_FAILED` | `The assistant could not complete this request.` | Any other failure of the model call |
+| 503 | `AI_BUSY` | `The assistant is busy right now. Try again in a minute.` | The model service is overloaded or rate limited |
+| 503 | `AI_NOT_CONFIGURED` | `AI features are not set up on this server.` | `ANTHROPIC_API_KEY` is not set |
+| 504 | `AI_TIMEOUT` | `The assistant took too long to answer. Try again.` | The model call timed out |
+
+The web app shows `error` as it is, and adds the request id for 5xx responses. It waits 45 seconds for these endpoints.
 
 #### `POST /api/ai/breakdown`
 
-Break a task into 3–8 ordered, actionable subtasks for the board. Body: `{ title* (required), notes?, tags?: string[], existingChecklist?: string[] }`. Returns `{ success, subtasks: [{ text, estimatedEffort: "quick"|"medium"|"large" }], suggestion? }`. `max_tokens` 500. Falls back to a generic 3-step checklist if nothing parses.
+Break a task into ordered, actionable subtasks. Body: `{ title* (required), notes?, tags?: string[], existingChecklist?: string[] }`. Returns `{ success, subtasks: [{ text, estimatedEffort?: "quick"|"medium"|"large" }], suggestion? }`, with at most 10 subtasks.
 
 #### `POST /api/ai/daily-focus`
 
-Pick the top 3–5 cards to focus on today. Body: `{ cards*: CardInput[], completedToday?, avgCycleTime?, wipLimit? }` — blocked/done cards are filtered out first. Returns `{ success, suggestions: [{ cardId, reason, priority: 1|2|3 }], insight? }`; suggestions are validated to reference real card ids. Empty board → friendly insight, no LLM call. `max_tokens` 400.
+Pick up to 5 cards to focus on today. Body: `{ cards*: CardInput[], completedToday?, avgCycleTime?, wipLimit? }`. Blocked and done cards are filtered out first, and at most 150 cards are sent to the model. Returns `{ success, suggestions: [{ cardId, reason, priority: 1|2|3 }], insight? }`. A suggestion for a card id that was not in the request is dropped. An empty board gets a fixed insight with no model call and nothing counted against the daily limit.
 
 #### `POST /api/ai/parse-card`
 
-Parse a natural-language task request into structured card fields. Body: `{ input* (required), availableColumns?: {id,title}[], availableTags?: {id,name}[] }`. Returns `{ success, card: { title, column?, tags?, dueDate?, swimlane?, notes? } }`. `max_tokens` 300; falls back to using the raw `input` as the title if parsing fails.
+Parse a natural-language task request into structured card fields. Body: `{ input* (required), availableColumns?: {id,title}[], availableTags?: {id,name}[] }`. Returns `{ success, card: { title, column?, tags?, dueDate?, swimlane?, notes? } }`. `column` and `tags` are kept only if they are on the board, and `dueDate` only if it is a real calendar date. If the model gives no title the endpoint answers `502 AI_NO_RESULT`; the web app then adds the card with the typed text as its title.
 
 #### `POST /api/ai/suggest`
 
-Suggest 1–3 tags for a card title. Body: `{ title* (required), availableTags?: {id,name}[] }`. Returns `{ success, suggestedTags: string[] }` (tag **names**). `max_tokens` 150.
+Suggest up to 3 tags for a card title. Body: `{ title* (required), availableTags?: {id,name}[] }`. Returns `{ success, suggestedTags: string[] }`: tag **names**, spelled as the board spells them, and only tags that exist.
 
 #### `POST /api/ai/weekly-plan`
 
-Assign due dates across the coming week to unscheduled cards. Body: `{ cards*: CardInput[], weekStart?, avgThroughput?, existingCommitments?: {date,count}[] }` — only cards with no due date and not blocked/done are planned. Returns `{ success, suggestions: [{ cardId, suggestedDate, reason }], weeklyGoal?, capacityWarning? }`; suggestions are validated to reference real cards and dates within the planned week. `max_tokens` 500.
+Assign due dates across one week to unscheduled cards. Body: `{ cards*: CardInput[], weekStart?, avgThroughput?, existingCommitments?: {date,count}[] }`. Only cards with no due date that are not blocked or done are planned, at most 150 of them. The week runs from `weekStart` (or the Monday of the current week, in UTC) for seven days; a `weekStart` that is not a date is a `400`. Returns `{ success, suggestions: [{ cardId, suggestedDate, reason }], weeklyGoal?, capacityWarning? }`, with at most 7 suggestions, each for a card in the request and a date inside that week. If every card is already scheduled the endpoint says so with no model call.
 
 ---
 
@@ -508,7 +585,8 @@ Mutation/read responses wrap this as `{ card: { ...slimCard, version } }` (and `
 | `FOCUSBOARD_USER_ID` | The webhook/Slack principal's Supabase user UUID |
 | `FEEDBACK_OWNER_USER_ID` | Recipient of feedback submissions |
 | `CAPTURE_INTERNAL_SECRET` | Shared secret authenticating the internal `POST /api/capture/process` trigger |
-| `ANTHROPIC_API_KEY` | Required for the capture AI extraction pipeline |
+| `ANTHROPIC_API_KEY` | Required for every AI feature: capture extraction, the `api/ai/*` endpoints and the command bar |
+| `AI_DAILY_CALL_LIMIT` | Optional. AI requests each user may make per UTC day across `api/ai/*` and the command bar. Default `100`. `0` switches those AI features off. Capture extraction is not counted and is not switched off by `0` |
 | `SLACK_SIGNING_SECRET` | Slack request-signature verification for `POST /api/slack/actions` |
 
 **Finding your User ID:** Supabase dashboard → Authentication → Users → copy the UID.
@@ -551,6 +629,12 @@ The card changed since you read it. Re-read it and retry with the fresh `version
 
 ### `429 RATE_LIMITED` on capture
 You exceeded 30 captures in 60 s for this user. Retry after the window.
+
+### `429` from an AI endpoint or the command bar
+The user has made `AI_DAILY_CALL_LIMIT` AI requests today (default 100). The count resets at midnight UTC. Raise the variable in Vercel if the default is too low for you. The count covers the command bar and the `api/ai/*` helpers, which includes the daily focus suggestions the board asks for by itself. Capture is not counted.
+
+### An AI request failed with a reference like `req_1a2b...`
+Search the Vercel runtime logs for that id. The log line has the real error; the browser only ever gets a fixed sentence.
 
 ### A capture stays `pending`
 If the server log says `Capture saved but not processed, not a FocusBoard address`, the request came in on a domain that is not on the list (see `POST /api/capture`). Add the new domain to `api/_lib/own-address.ts` and redeploy, or captures on it will not be processed. Captures already saved this way are not processed afterwards.

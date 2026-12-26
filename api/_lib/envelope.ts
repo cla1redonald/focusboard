@@ -27,6 +27,7 @@ export const ERROR_CODES = {
   STALE_STATE: "STALE_STATE", // 409 — reserved for Phase 4
   CONFIRM_NOT_FOUND: "CONFIRM_NOT_FOUND", // 404 — confirmation token expired/used/wrong user
   INTERNAL: "INTERNAL", // 500
+  AI_UNAVAILABLE: "AI_UNAVAILABLE", // 502/503/504: the model call failed, timed out or is not set up
 } as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];

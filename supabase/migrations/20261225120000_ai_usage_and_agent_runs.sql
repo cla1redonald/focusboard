@@ -1,0 +1,303 @@
+-- AI spend guard and command bar run records
+--
+-- Two service-role-only tables and the functions that write them.
+--
+--   ai_usage     One row per user per UTC day: how many AI requests they have made.
+--                fb_ai_consume adds one only while the count is under the limit, in a
+--                single statement, so two requests at once cannot both take the last one.
+--
+--   agent_runs   One row per command bar submission, keyed by the id the browser sends
+--                (the Idempotency-Key header). It holds the run's journal (each change,
+--                written before it is made, with the fields it replaces) and the reply
+--                that was sent. A retry with the same id gets that reply instead of a
+--                second run, and Undo reads the journal.
+--
+-- Design notes:
+--   - RLS is enabled with NO policies, and the functions can only be executed by
+--     service_role. Browsers never touch these tables: they go through the API.
+--   - Every write to a run is conditional on the run's status, inside one statement or
+--     under a row lock, so two server instances cannot both own a run.
+--   - Journals can hold card text (the notes a change replaced). Rows are deleted when
+--     their user is deleted, and a user's rows older than the retention period are
+--     removed the next time that user starts a run.
+--   - The API works without this migration: it counts and records in memory, per server
+--     instance, and logs that it is doing so. Apply this to make both durable.
+--
+-- NOT APPLIED by CI: applied manually, per the migration policy in HANDOFF.md.
+
+-- ── ai_usage ──────────────────────────────────────────────────────────────────
+
+create table if not exists public.ai_usage (
+  user_id    uuid        not null references auth.users(id) on delete cascade,
+  day        date        not null,
+  calls      integer     not null default 0 check (calls >= 0),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, day)
+);
+
+alter table public.ai_usage enable row level security;
+revoke all on public.ai_usage from anon, authenticated;
+
+-- Count one AI request for p_user today (UTC), unless that would pass p_limit.
+-- Returns whether the request may go ahead and the count after this call.
+create or replace function public.fb_ai_consume(p_user uuid, p_limit integer)
+returns table (allowed boolean, used integer)
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_day   date := (now() at time zone 'utc')::date;
+  v_calls integer;
+begin
+  if p_limit is null or p_limit <= 0 then
+    return query select false, 0;
+    return;
+  end if;
+
+  insert into public.ai_usage as u (user_id, day, calls)
+  values (p_user, v_day, 1)
+  on conflict (user_id, day) do update
+    set calls = u.calls + 1, updated_at = now()
+    where u.calls < p_limit
+  returning u.calls into v_calls;
+
+  if v_calls is null then
+    -- At the limit: the row was left as it is.
+    select u.calls into v_calls from public.ai_usage u where u.user_id = p_user and u.day = v_day;
+    return query select false, coalesce(v_calls, p_limit);
+    return;
+  end if;
+
+  if v_calls = 1 then
+    -- First request of the day: drop this user's old rows.
+    delete from public.ai_usage u where u.user_id = p_user and u.day < v_day - 30;
+  end if;
+
+  return query select true, v_calls;
+end;
+$$;
+
+revoke execute on function public.fb_ai_consume(uuid, integer) from public, anon, authenticated;
+grant execute on function public.fb_ai_consume(uuid, integer) to service_role;
+
+-- ── agent_runs ────────────────────────────────────────────────────────────────
+
+create table if not exists public.agent_runs (
+  user_id          uuid        not null references auth.users(id) on delete cascade,
+  run_id           text        not null check (char_length(run_id) between 8 and 128),
+  instruction_hash text        not null,
+  status           text        not null default 'running' check (status in ('running', 'done', 'interrupted')),
+  journal          jsonb       not null default '[]'::jsonb,
+  reply            jsonb,
+  undo_status      text        check (undo_status in ('running', 'done')),
+  undo_result      jsonb,
+  undo_started_at  timestamptz,
+  created_at       timestamptz not null default now(),
+  heartbeat_at     timestamptz not null default now(),
+  primary key (user_id, run_id)
+);
+
+alter table public.agent_runs enable row level security;
+revoke all on public.agent_runs from anon, authenticated;
+
+-- Claim a run id, or say what already happened to it.
+--   claimed      the id is new: the caller now owns the run
+--   replay       the id finished earlier: send `reply` again
+--   running      the id is being worked on right now
+--   mismatch     the id was used for a different instruction
+--   interrupted  the earlier run stopped reporting. It is closed here, so it can write
+--                nothing more, and `journal` is what it recorded
+create or replace function public.fb_agent_run_claim(
+  p_user uuid,
+  p_run text,
+  p_instruction_hash text,
+  p_stale_seconds integer,
+  p_retention_days integer
+)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_row public.agent_runs;
+begin
+  delete from public.agent_runs
+  where user_id = p_user and created_at < now() - make_interval(days => p_retention_days);
+
+  insert into public.agent_runs (user_id, run_id, instruction_hash)
+  values (p_user, p_run, p_instruction_hash)
+  on conflict (user_id, run_id) do nothing;
+  if found then
+    return jsonb_build_object('outcome', 'claimed');
+  end if;
+
+  select * into v_row from public.agent_runs
+  where user_id = p_user and run_id = p_run
+  for update;
+  if not found then
+    -- Deleted between the two statements. Treat the id as busy: the caller can retry.
+    return jsonb_build_object('outcome', 'running');
+  end if;
+
+  if v_row.instruction_hash <> p_instruction_hash then
+    return jsonb_build_object('outcome', 'mismatch');
+  end if;
+
+  if v_row.status = 'running' then
+    if v_row.heartbeat_at > now() - make_interval(secs => p_stale_seconds) then
+      return jsonb_build_object('outcome', 'running');
+    end if;
+    update public.agent_runs set status = 'interrupted'
+    where user_id = p_user and run_id = p_run;
+    return jsonb_build_object('outcome', 'interrupted', 'journal', v_row.journal);
+  end if;
+
+  if v_row.status = 'done' and v_row.reply is not null then
+    return jsonb_build_object('outcome', 'replay', 'reply', v_row.reply);
+  end if;
+  return jsonb_build_object('outcome', 'interrupted', 'journal', v_row.journal);
+end;
+$$;
+
+-- Add one journal entry. False means the run is no longer running (a retry closed it),
+-- and the caller must make no further changes.
+create or replace function public.fb_agent_run_append(p_user uuid, p_run text, p_entry jsonb)
+returns boolean
+language plpgsql
+set search_path = public
+as $$
+begin
+  update public.agent_runs
+  set journal = journal || jsonb_build_array(p_entry), heartbeat_at = now()
+  where user_id = p_user and run_id = p_run and status = 'running';
+  return found;
+end;
+$$;
+
+-- Store the reply and close the run. False means it was already closed.
+create or replace function public.fb_agent_run_finish(p_user uuid, p_run text, p_reply jsonb)
+returns boolean
+language plpgsql
+set search_path = public
+as $$
+begin
+  update public.agent_runs
+  set status = 'done', reply = p_reply, heartbeat_at = now()
+  where user_id = p_user and run_id = p_run and status = 'running';
+  return found;
+end;
+$$;
+
+-- Give back a claim that did nothing, so the same id can be claimed again later. Used
+-- when the daily limit refuses a run before it starts: storing that refusal as the
+-- run's reply would answer every repeat of the id with it, even after the limit resets.
+-- Only a running run with an empty journal is removed. False means the row was kept.
+create or replace function public.fb_agent_run_abandon(p_user uuid, p_run text)
+returns boolean
+language plpgsql
+set search_path = public
+as $$
+begin
+  delete from public.agent_runs
+  where user_id = p_user and run_id = p_run
+    and status = 'running' and jsonb_array_length(journal) = 0;
+  return found;
+end;
+$$;
+
+-- Claim the undo of a run, or say why not.
+--   claimed      the caller now owns the undo: `journal` says what to put back
+--   replay       it was undone before: `result` is what that undo reported. An undo that
+--                could not write a card back stores nothing (see fb_agent_run_release_undo),
+--                so it is never replayed
+--   not_found    no such run for this user
+--   run_active   the run is still going
+--   undo_active  another undo of this run is in progress
+create or replace function public.fb_agent_run_begin_undo(
+  p_user uuid,
+  p_run text,
+  p_stale_seconds integer,
+  p_undo_stale_seconds integer
+)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_row public.agent_runs;
+begin
+  select * into v_row from public.agent_runs
+  where user_id = p_user and run_id = p_run
+  for update;
+  if not found then
+    return jsonb_build_object('outcome', 'not_found');
+  end if;
+
+  if v_row.status = 'running' then
+    if v_row.heartbeat_at > now() - make_interval(secs => p_stale_seconds) then
+      return jsonb_build_object('outcome', 'run_active');
+    end if;
+    -- The run stopped reporting. Close it first, so it cannot change a card while the
+    -- undo is putting cards back.
+    update public.agent_runs set status = 'interrupted'
+    where user_id = p_user and run_id = p_run;
+  end if;
+
+  if v_row.undo_status = 'done' then
+    return jsonb_build_object('outcome', 'replay', 'result', v_row.undo_result);
+  end if;
+  if v_row.undo_status = 'running'
+     and v_row.undo_started_at > now() - make_interval(secs => p_undo_stale_seconds) then
+    return jsonb_build_object('outcome', 'undo_active');
+  end if;
+
+  update public.agent_runs set undo_status = 'running', undo_started_at = now()
+  where user_id = p_user and run_id = p_run;
+  return jsonb_build_object('outcome', 'claimed', 'journal', v_row.journal);
+end;
+$$;
+
+-- Store what the undo did. False means no undo of this run was in progress.
+create or replace function public.fb_agent_run_finish_undo(p_user uuid, p_run text, p_result jsonb)
+returns boolean
+language plpgsql
+set search_path = public
+as $$
+begin
+  update public.agent_runs
+  set undo_status = 'done', undo_result = p_result
+  where user_id = p_user and run_id = p_run and undo_status = 'running';
+  return found;
+end;
+$$;
+
+-- Give up an undo that did not finish the job (a card could not be written back), with
+-- nothing stored, so the next undo of the run starts again at once instead of replaying
+-- a half-done result. False means no undo of this run was in progress.
+create or replace function public.fb_agent_run_release_undo(p_user uuid, p_run text)
+returns boolean
+language plpgsql
+set search_path = public
+as $$
+begin
+  update public.agent_runs
+  set undo_status = null, undo_started_at = null
+  where user_id = p_user and run_id = p_run and undo_status = 'running';
+  return found;
+end;
+$$;
+
+revoke execute on function public.fb_agent_run_claim(uuid, text, text, integer, integer) from public, anon, authenticated;
+revoke execute on function public.fb_agent_run_append(uuid, text, jsonb) from public, anon, authenticated;
+revoke execute on function public.fb_agent_run_finish(uuid, text, jsonb) from public, anon, authenticated;
+revoke execute on function public.fb_agent_run_begin_undo(uuid, text, integer, integer) from public, anon, authenticated;
+revoke execute on function public.fb_agent_run_finish_undo(uuid, text, jsonb) from public, anon, authenticated;
+revoke execute on function public.fb_agent_run_abandon(uuid, text) from public, anon, authenticated;
+revoke execute on function public.fb_agent_run_release_undo(uuid, text) from public, anon, authenticated;
+grant execute on function public.fb_agent_run_claim(uuid, text, text, integer, integer) to service_role;
+grant execute on function public.fb_agent_run_append(uuid, text, jsonb) to service_role;
+grant execute on function public.fb_agent_run_finish(uuid, text, jsonb) to service_role;
+grant execute on function public.fb_agent_run_begin_undo(uuid, text, integer, integer) to service_role;
+grant execute on function public.fb_agent_run_finish_undo(uuid, text, jsonb) to service_role;
+grant execute on function public.fb_agent_run_abandon(uuid, text) to service_role;
+grant execute on function public.fb_agent_run_release_undo(uuid, text) to service_role;

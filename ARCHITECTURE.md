@@ -23,7 +23,7 @@ src/
 │   ├── exportImport.ts    # JSON/CSV export and import
 │   ├── supabase.ts        # Supabase client initialization
 │   ├── useKeyboardNav.ts  # Keyboard navigation hook
-│   └── useAI.ts           # AI feature API calls
+│   └── useAI.ts           # AI feature API calls, command bar submit, retry key and undo
 ├── components/            # React components
 │   ├── Board.tsx          # Main board with swimlanes and drag-drop
 │   ├── Swimlane.tsx       # Work/Personal swimlane row
@@ -51,10 +51,19 @@ api/                        # Vercel serverless functions
 │   └── add-card.ts        # POST /api/webhook/add-card
 ├── ai/                     # AI-powered features (requires ANTHROPIC_API_KEY)
 │   ├── parse-card.ts      # Natural language card parsing
-│   ├── suggest.ts         # Tag/emoji suggestions
+│   ├── suggest.ts         # Tag suggestions
 │   ├── breakdown.ts       # Task breakdown into subtasks
 │   ├── daily-focus.ts     # AI daily focus recommendations
 │   └── weekly-plan.ts     # AI weekly scheduling suggestions
+├── _lib/                   # Shared server code (not functions). The AI parts:
+│   ├── models.ts          # Model ids, per-model fallback, reading the answer block
+│   ├── ai-endpoint.ts     # Shell shared by the five api/ai functions
+│   ├── ai-structured.ts   # One structured-output call, checked
+│   ├── ai-quota.ts        # Daily AI request limit per user
+│   ├── ai-errors.ts       # Fixed error messages and request ids
+│   ├── agent.ts           # Command bar tool-use loop
+│   ├── agent-route.ts     # POST /api/ai/agent and /api/ai/agent/undo
+│   └── agent-runs.ts      # Run records: claim, journal, replay, undo
 
 docs/                       # Documentation
 ├── API.md                 # Webhook API reference
@@ -391,21 +400,45 @@ filterCards(cards, filter) {
 
 ### AI Features
 
-Requires `ANTHROPIC_API_KEY` environment variable. Uses Claude Haiku for fast, low-cost processing.
+Requires `ANTHROPIC_API_KEY`. Everything goes through the Anthropic Messages API with `@anthropic-ai/sdk` 1.x. Model ids live in one place, `api/_lib/models.ts`.
 
-| Feature | API Route | Description |
-|---------|-----------|-------------|
-| Natural Language Cards | `/api/ai/parse-card` | Parses "urgent bug fix by friday" → title, tags, due date |
-| Daily Focus | `/api/ai/daily-focus` | Recommends top 3-5 tasks based on due dates and priorities |
-| Weekly Planning | `/api/ai/weekly-plan` | Suggests optimal task scheduling across 7 days |
-| Task Breakdown | `/api/ai/breakdown` | Generates 3-8 subtasks for complex cards |
+| Feature | API Route | Model | Description |
+|---------|-----------|-------|-------------|
+| Natural Language Cards | `/api/ai/parse-card` | Haiku 5.5 | Parses "urgent bug fix by friday" into title, tags, due date |
+| Tag Suggestions | `/api/ai/suggest` | Haiku 5.5 | Suggests up to 3 existing tags for a title |
+| Daily Focus | `/api/ai/daily-focus` | Haiku 5.5 | Recommends up to 5 tasks based on due dates and priorities |
+| Weekly Planning | `/api/ai/weekly-plan` | Haiku 5.5 | Suggests due dates across 7 days |
+| Task Breakdown | `/api/ai/breakdown` | Haiku 5.5 | Generates subtasks for complex cards |
+| Command bar | `/api/ai/agent`, `/api/ai/agent/undo` | Sonnet 5.6 | Carries out a typed instruction on the board, with one Undo |
+| Capture extraction | `/api/capture/process` | Haiku 4.5 | Turns captured text into card drafts |
 
 ```
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│  Frontend   │────▶│  Vercel API │────▶│  Claude AI  │
-│  useAI.ts   │     │  /api/ai/*  │     │  (Haiku)    │
-└─────────────┘     └─────────────┘     └─────────────┘
+┌─────────────┐     ┌──────────────────────┐     ┌──────────────┐
+│  Frontend   │────▶│  Vercel API          │────▶│  Claude      │
+│  useAI.ts   │     │  /api/ai/*           │     │  Messages API│
+└─────────────┘     │  daily limit, checks │     └──────────────┘
+                    └──────────────────────┘
 ```
+
+**Single-shot endpoints.** The five `api/ai/*` functions share one shell (`api/_lib/ai-endpoint.ts`): session check, body size limit, daily limit, one model call, fixed error messages. The call asks for structured output against a JSON schema (`output_config.format`), reads the answer from the last text block of a reply that finished normally, and then checks it against the request, so an id, tag, column or date the request did not contain is dropped. A refusal, a cut-off reply or an empty one becomes a clear error (422 or 502), never a 500 and never a made-up answer.
+
+**Command bar.** `api/_lib/agent.ts` runs a tool-use loop on Sonnet 5.6. Its changes go through the same card routes as every other writer, with the caller's own credentials, and happen at once: there is no confirmation step. Three things make that safe to leave on:
+
+- *Retries.* The browser sends an `Idempotency-Key` with each submission and reuses it only when it never got an answer. The server claims the key before doing anything, so a second request with the same key gets the first run's stored reply, or a 409 while it is still running. It never starts a second run.
+- *Write-ahead journal.* The run records each change, with the fields it is about to replace, before making it. The record is only accepted while the run still holds its claim, so a run that was taken for dead cannot change a card afterwards.
+- *Undo.* `POST /api/ai/agent/undo` takes only the run id and works from the journal. Each card is written back at the version the run left, so a card changed since is skipped and reported. Added cards are archived, not deleted. If a write fails, the result says so (`retryable`), nothing is stored as final, and Undo can be pressed again: a card that is already as it was before the run counts as put back, so only the rest is written.
+
+The fixed part of the agent's request (tool definitions and system prompt) is marked for prompt caching. The date is in a second, unmarked system block so it does not break the cache.
+
+**Daily limit.** Each request to the five `api/ai/*` endpoints and each command bar run counts once against `AI_DAILY_CALL_LIMIT` (default 100 per user per UTC day; `0` switches those features off). Over the limit, those routes answer 429 with a plain sentence the UI shows. A command bar submission that was refused is not stored against its `Idempotency-Key`, so the same submission runs once the limit allows. The count is kept in Postgres (`fb_ai_consume`), and in memory per instance if that function is not there.
+
+**Not covered by the daily limit.** Capture extraction (`POST /api/capture/process`, which also calls the model) is not counted and `0` does not stop it. Its only limit is the capture rate limit of 30 captures per user per 60 seconds. The daily limit is therefore a guard on interactive use, not a cap on total model spend. Counting capture belongs in `api/_lib/capture-extract.ts` and is listed as a follow-up.
+
+**Errors.** A failed AI call returns a fixed sentence and a request id. The real error goes to the server log under that id.
+
+**Model resilience.** If Anthropic answers 404 `not_found_error` for a model id, `createMessageHealing` retries the call once on that model's fallback (`MODEL_FALLBACK` in `models.ts`) and logs `[model-heal]`. `scripts/check-models.mts` pings every id in `MODELS` and fails when one has been retired; `.github/workflows/model-liveness.yml` runs it on a schedule.
+
+**Untrusted text.** Card text can come from a captured email. The agent labels tool results as untrusted data and withholds notes unless asked for them; the single-shot prompts wrap user text in tags and tell the model to treat it as data. See `docs/API.md` for the detail and its limits.
 
 ### Pomodoro Timer
 

@@ -21,10 +21,12 @@ Supabase provides:
 | `api_tokens` | Hashed personal access tokens for CLI/MCP (service-role RLS) | `20260609090000_api_tokens.sql`, `20260926120000_api_tokens_service_role_only.sql` |
 | `mcp_confirmations` | Durable Tier-3 MCP confirmation gate | `20260612090000_mcp_confirmations.sql` |
 | `oauth_clients` / `oauth_codes` / `oauth_tokens` / `oauth_login_attempts` | OAuth 2.1 (DCR + PKCE) stub for single-principal MCP auth | `20260612120000_oauth_stub.sql` |
+| `ai_usage` | AI requests made per user per UTC day, for the daily limit (service-role only) | `20261225120000_ai_usage_and_agent_runs.sql` |
+| `agent_runs` | One row per command bar submission: its journal and the reply sent, for safe retries and Undo (service-role only) | `20261225120000_ai_usage_and_agent_runs.sql` |
 
-**RPC functions:** `fb_add_card`, `fb_mutate_card` (atomic card writes — see [Card Mutation Functions](#card-mutation-functions)).
+**RPC functions:** `fb_add_card`, `fb_mutate_card` (atomic card writes, see [Card Mutation Functions](#card-mutation-functions)); `fb_ai_consume` and the seven `fb_agent_run_*` functions (see [`ai_usage` and `agent_runs`](#ai_usage-and-agent_runs)).
 
-> **Migration note:** `app_state` and `metrics` predate the `supabase/migrations/` directory and have no migration file — they are defined in [Complete SQL Setup](#complete-sql-setup). Every other table is defined by a migration; the SQL below is verified against those files. Some migrations (`mcp_confirmations`, `oauth_stub`) are **not applied by CI** and are applied manually per the migration policy in HANDOFF.md.
+> **Migration note:** `app_state` and `metrics` predate the `supabase/migrations/` directory and have no migration file: they are defined in [Complete SQL Setup](#complete-sql-setup). Every other table is defined by a migration; the SQL below is verified against those files. Some migrations (`mcp_confirmations`, `oauth_stub`, `ai_usage_and_agent_runs`) are **not applied by CI** and are applied manually per the migration policy in HANDOFF.md.
 
 ## Database Schema
 
@@ -293,6 +295,54 @@ CREATE TABLE mcp_confirmations (
 
 The atomic claim — `UPDATE … WHERE used_at IS NULL AND expires_at > now() AND user_id = <principal>` — is the single-use + cross-principal guard. **RLS is enabled with NO user policies (service-role only)** — see [Service-Role-Only RLS Pattern](#service-role-only-rls-pattern). Expired rows can be pruned on a schedule; `ON DELETE CASCADE` cleans up on user deletion.
 
+#### `ai_usage` and `agent_runs`
+
+Both come from `20261225120000_ai_usage_and_agent_runs.sql`. Both have **RLS enabled with no policies**, all rights revoked from `anon` and `authenticated`, and are written only through functions that `service_role` alone may execute. The browser never touches them.
+
+**The API works without this migration.** If the functions are missing it counts AI requests and records command bar runs in memory, per server instance, and logs that it is doing so. That is weaker in two ways: the daily limit is per instance, not per user across instances, and a retry or an Undo that lands on a different instance does not find the run. Apply the migration to make both durable.
+
+```sql
+CREATE TABLE ai_usage (
+  user_id    UUID        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  day        DATE        NOT NULL,               -- UTC day
+  calls      INTEGER     NOT NULL DEFAULT 0 CHECK (calls >= 0),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, day)
+);
+
+CREATE TABLE agent_runs (
+  user_id          UUID        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  run_id           TEXT        NOT NULL CHECK (char_length(run_id) BETWEEN 8 AND 128),
+  instruction_hash TEXT        NOT NULL,          -- SHA-256 of the instruction
+  status           TEXT        NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'done', 'interrupted')),
+  journal          JSONB       NOT NULL DEFAULT '[]',
+  reply            JSONB,                         -- { status, body } as sent to the browser
+  undo_status      TEXT        CHECK (undo_status IN ('running', 'done')),
+  undo_result      JSONB,
+  undo_started_at  TIMESTAMPTZ,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  heartbeat_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, run_id)
+);
+```
+
+`run_id` is the `Idempotency-Key` the browser sent with `POST /api/ai/agent` (or a UUID the server made when none was sent). The key is per user: two users may use the same id without seeing each other's run.
+
+`journal` is an array of entries. Before each change the run appends an intent entry holding the tool, its arguments, and for each card the fields about to be replaced. After the change it appends an outcome entry with the card's new version. **The journal can therefore hold card text**, including notes a change replaced. Rows are removed when their user is deleted, and a user's rows older than 7 days are removed the next time that user starts a run. `ai_usage` rows hold only a count; a user's rows older than 30 days are removed when they next make an AI request.
+
+| Function | What it does |
+|---|---|
+| `fb_ai_consume(p_user, p_limit)` | Adds one to today's count if it is under `p_limit`, in a single statement, and returns one row `(allowed, used)`. Two requests at once cannot both take the last one |
+| `fb_agent_run_claim(p_user, p_run, p_instruction_hash, p_stale_seconds, p_retention_days)` | Claims a run id, or reports what already happened to it: `claimed`, `replay` (with the stored reply), `running`, `mismatch` (same id, different instruction) or `interrupted` (the earlier run stopped reporting for `p_stale_seconds`; it is closed here and its journal returned) |
+| `fb_agent_run_append(p_user, p_run, p_entry)` | Appends a journal entry and refreshes the heartbeat, only while the run is still `running`. Returns `false` otherwise, and the API then does not make the change |
+| `fb_agent_run_finish(p_user, p_run, p_reply)` | Stores the reply and marks the run `done`, only while it is still `running` |
+| `fb_agent_run_begin_undo(p_user, p_run, p_stale_seconds, p_undo_stale_seconds)` | Claims the undo of a run: `claimed` (with the journal), `replay` (with the stored undo result), `undo_active`, `run_active` or `not_found`. A run that stopped reporting is closed first |
+| `fb_agent_run_finish_undo(p_user, p_run, p_result)` | Stores the undo result and marks the undo `done`. Only called when no write failed |
+| `fb_agent_run_release_undo(p_user, p_run)` | Gives up an undo in progress and stores nothing, so the next undo of the run starts at once. Called when a card could not be written back or the undo stopped with an error. Returns `false` if no undo was in progress |
+| `fb_agent_run_abandon(p_user, p_run)` | Removes a run that was claimed and then did nothing, so its id can be claimed again. Called when the daily limit refuses a run. Only a `running` row with an empty journal is removed; returns `false` otherwise |
+
+Every write to a run is conditional on its status, in one statement or under a row lock, so two server instances cannot both own a run and a run that was taken for dead cannot write again.
+
 #### `oauth_clients` / `oauth_codes` / `oauth_tokens` / `oauth_login_attempts`
 
 OAuth 2.1 stub (Phase 6.2) for single-principal MCP auth — a minimal Authorization Server (Dynamic Client Registration + PKCE) that issues short-lived access tokens scoped to a Supabase user principal. **All four tables use service-role-only RLS** (no user policies); the Hono API is the sole writer.
@@ -552,6 +602,7 @@ Set in Vercel environment variables:
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=eyJ...
 FOCUSBOARD_USER_ID=your-user-uuid
+AI_DAILY_CALL_LIMIT=100   # optional: AI requests per user per UTC day (default 100)
 ```
 
 The service-role key bypasses RLS - keep it secret.
@@ -618,6 +669,7 @@ ALTER PUBLICATION supabase_realtime ADD TABLE app_state;
 -- ── Everything else: apply the migrations in supabase/migrations/ ──────────────
 --   cards, capture_queue, focus_sessions, api_tokens, mcp_confirmations,
 --   oauth_clients/oauth_codes/oauth_tokens/oauth_login_attempts,
+--   ai_usage, agent_runs, fb_ai_consume, fb_agent_run_*,
 --   fb_add_card / fb_mutate_card, and the realtime additions for
 --   capture_queue + cards are all defined there.
 ```
@@ -645,6 +697,9 @@ The web client saves a diff against what the server last sent, so restoring an o
 - A board imported by hand in Settings (`IMPORT_STATE`) is still an undo step.
 - If a load fails (including finding no signed-in user), the client writes nothing to the server until a later load succeeds: no card rows and no `app_state` blob.
 - The diff snapshot belongs to the account it was loaded for. Each load clears it first, a save for any other account is refused, a save stops before any card write if a load replaced the snapshot while it ran, and an older load that finishes after a newer one is discarded.
+
+### Command bar runs and their Undo
+The command bar's changes are made on the server through `fb_add_card` and `fb_mutate_card`, and reach open tabs by realtime like any other remote change. Its Undo is separate from the board's local undo history: it is a server call (`POST /api/ai/agent/undo`) that writes each card back with the version the run left, so a card someone has changed since is skipped and reported. A card the run added is archived, not deleted. An undo that could not write a card is not stored and can be run again; a card that is already back as it was is not written twice.
 
 ### Captures & focus sessions
 - `capture_queue` changes push to the Capture Inbox via realtime.

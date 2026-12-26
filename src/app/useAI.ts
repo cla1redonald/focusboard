@@ -3,8 +3,30 @@ import type { Tag, Column } from "./types";
 import { supabase } from "./supabase";
 import { logger } from "./logger";
 
-// Default timeout for AI API requests (30 seconds)
-const DEFAULT_TIMEOUT_MS = 30000;
+// How long the browser waits for a single-shot AI endpoint. The server gives the model two
+// attempts of 20 seconds each, so 45 seconds lets it finish and answer.
+const DEFAULT_TIMEOUT_MS = 45000;
+// The command bar's agent makes several model calls. The server stops itself well before this.
+const AGENT_TIMEOUT_MS = 90000;
+const UNDO_TIMEOUT_MS = 30000;
+// How long a submission that got no answer keeps its key. After this the first attempt has
+// certainly ended (the server closes a silent run after 2 minutes), so typing the same
+// words again is a new request, not a retry.
+const RETRY_WINDOW_MS = 10 * 60 * 1000;
+
+/**
+ * An AI request that failed. `message` is written for the person using the app.
+ * `noAnswer` is true when the server sent nothing we could read (a timeout, a dropped
+ * connection, an error page from the hosting layer), so the request may still be running.
+ */
+export class AiRequestError extends Error {
+  readonly noAnswer: boolean;
+  constructor(message: string, noAnswer = false, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = "AiRequestError";
+    this.noAnswer = noAnswer;
+  }
+}
 
 /**
  * Get the current session access token for API authentication
@@ -18,9 +40,9 @@ async function getAuthToken(): Promise<string | null> {
 /**
  * Create headers with auth token
  */
-async function getAuthHeaders(): Promise<HeadersInit> {
+async function getAuthHeaders(): Promise<Record<string, string>> {
   const token = await getAuthToken();
-  const headers: HeadersInit = { "Content-Type": "application/json" };
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
@@ -46,12 +68,23 @@ async function fetchWithTimeout(
     });
     return response;
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") {
-      throw new Error(`Request timed out after ${timeoutMs}ms`);
+    // The abort is ours: the timer above is the only thing that aborts this request.
+    // (The name is checked as well because a DOMException is not an Error everywhere.)
+    if (controller.signal.aborted || (isRecord(error) && error.name === "AbortError")) {
+      throw new AiRequestError("That took too long. Try again.", true, error);
     }
-    throw error;
+    throw new AiRequestError("Could not reach the server. Check your connection and try again.", true, error);
   } finally {
     clearTimeout(timeoutId);
+  }
+}
+
+/** The response body as JSON, or null when it is not JSON (an error page, an empty body). */
+async function readJson(response: Response): Promise<unknown> {
+  try {
+    return (await response.json()) as unknown;
+  } catch {
+    return null;
   }
 }
 
@@ -124,19 +157,77 @@ export type AgentCommandStep = {
   error?: string;
 };
 
+/** One change the agent made to one card. `to` is a column id. */
+export type AgentCardChange = {
+  cardId: string;
+  title: string;
+  kind: "added" | "moved" | "completed" | "updated";
+  to?: string;
+};
+
 export type AgentCommandResult = {
   summary: string;
   steps: AgentCommandStep[];
   stoppedAtCap: boolean;
+  /** How the run ended. "done" is the only value that means it finished. */
+  outcome: string;
+  /** Every card change the run is known to have made, in order. */
+  changes: AgentCardChange[];
+  /** Names the run for undo. Missing only from a server older than this client. */
+  runId?: string;
+  /** True when at least one of the changes can be put back. */
+  undoable: boolean;
+};
+
+export type AgentUndoResult = {
+  summary: string;
+  undone: { cardId: string; title: string }[];
+  skipped: { cardId: string | null; title: string; reason: string }[];
+  /** True when a write failed and pressing Undo again may finish the job. */
+  retryable: boolean;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function getErrorMessage(data: unknown, fallback: string): string {
-  if (isRecord(data) && typeof data.error === "string") return data.error;
-  return fallback;
+/**
+ * The message to show for a failed AI request. The server only ever sends fixed, plain
+ * messages. A reference is added for server faults so it can be matched to the server log.
+ */
+function failureMessage(response: Response, data: unknown, fallback: string): string {
+  let message = fallback;
+  let reference: string | null = response.headers.get("X-Request-Id");
+  if (isRecord(data)) {
+    if (typeof data.error === "string" && data.error) {
+      // The single-shot endpoints: { error, code, requestId }.
+      message = data.error;
+      if (typeof data.requestId === "string") reference = data.requestId;
+    } else if (isRecord(data.error) && typeof data.error.message === "string" && data.error.message) {
+      // The Hono routes: { ok: false, error: { code, message, requestId } }.
+      message = data.error.message;
+      if (typeof data.error.requestId === "string") reference = data.error.requestId;
+    }
+  }
+  return response.status >= 500 && reference ? `${message} (ref ${reference})` : message;
+}
+
+/** The JSON body of a single-shot AI endpoint, or an AiRequestError saying what went wrong. */
+async function readAnswer(response: Response, fallback: string): Promise<unknown> {
+  const data = await readJson(response);
+  if (!response.ok) throw new AiRequestError(failureMessage(response, data, fallback));
+  // A 200 that is not JSON is not an answer from the API (a cached page, a proxy).
+  if (data === null) throw new AiRequestError(fallback);
+  return data;
+}
+
+/** A fresh key for one command bar submission: a UUID where the browser can make one. */
+function newSubmissionKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function stringArray(value: unknown): string[] {
@@ -182,13 +273,53 @@ function isPlanSuggestion(value: unknown): value is PlanSuggestion {
   );
 }
 
-function isAgentCommandResult(value: unknown): value is AgentCommandResult {
-  if (!isRecord(value)) return false;
+const CHANGE_KINDS = ["added", "moved", "completed", "updated"];
+
+function isAgentCardChange(value: unknown): value is AgentCardChange {
   return (
-    typeof value.summary === "string" &&
-    Array.isArray(value.steps) &&
-    typeof value.stoppedAtCap === "boolean"
+    isRecord(value) &&
+    typeof value.cardId === "string" &&
+    typeof value.title === "string" &&
+    typeof value.kind === "string" &&
+    CHANGE_KINDS.includes(value.kind) &&
+    (value.to === undefined || typeof value.to === "string")
   );
+}
+
+/** The agent's result, with the newer fields filled in when an older server leaves them out. */
+function toAgentCommandResult(value: unknown): AgentCommandResult | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.summary !== "string" || !Array.isArray(value.steps) || typeof value.stoppedAtCap !== "boolean") {
+    return null;
+  }
+  return {
+    summary: value.summary,
+    steps: value.steps as AgentCommandStep[],
+    stoppedAtCap: value.stoppedAtCap,
+    outcome: typeof value.outcome === "string" ? value.outcome : value.stoppedAtCap ? "step_limit" : "done",
+    changes: Array.isArray(value.changes) ? value.changes.filter(isAgentCardChange) : [],
+    ...(typeof value.runId === "string" ? { runId: value.runId } : {}),
+    undoable: value.undoable === true && typeof value.runId === "string",
+  };
+}
+
+function toAgentUndoResult(value: unknown): AgentUndoResult | null {
+  if (!isRecord(value) || typeof value.summary !== "string") return null;
+  const named = (item: unknown): item is { cardId: string | null; title: string } =>
+    isRecord(item) && typeof item.title === "string" && (typeof item.cardId === "string" || item.cardId === null);
+  return {
+    summary: value.summary,
+    undone: Array.isArray(value.undone)
+      ? value.undone.filter(named).flatMap((item) => (item.cardId === null ? [] : [{ cardId: item.cardId, title: item.title }]))
+      : [],
+    skipped: Array.isArray(value.skipped)
+      ? value.skipped.filter(named).map((item) => {
+          const reason = (item as { reason?: unknown }).reason;
+          return { cardId: item.cardId, title: item.title, reason: typeof reason === "string" ? reason : "unknown" };
+        })
+      : [],
+    retryable: value.retryable === true,
+  };
 }
 
 type UseAIOptions = {
@@ -217,12 +348,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           }),
         });
 
-        if (!response.ok) {
-          const data: unknown = await response.json();
-          throw new Error(getErrorMessage(data, "Failed to get suggestions"));
-        }
-
-        const data: unknown = await response.json();
+        const data = await readAnswer(response, "Failed to get suggestions");
         const suggestedTags = isRecord(data) ? stringArray(data.suggestedTags) : [];
 
         // Map suggested tag names to IDs
@@ -267,12 +393,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           }),
         });
 
-        if (!response.ok) {
-          const data: unknown = await response.json();
-          throw new Error(getErrorMessage(data, "Failed to parse card"));
-        }
-
-        const data: unknown = await response.json();
+        const data = await readAnswer(response, "Failed to parse card");
         const card = isRecord(data) ? data.card : null;
         return isParsedCard(card) ? card : null;
       } catch (err) {
@@ -309,12 +430,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           }),
         });
 
-        if (!response.ok) {
-          const data: unknown = await response.json();
-          throw new Error(getErrorMessage(data, "Failed to break down task"));
-        }
-
-        const data: unknown = await response.json();
+        const data = await readAnswer(response, "Failed to break down task");
         const subtasks = isRecord(data) && Array.isArray(data.subtasks)
           ? data.subtasks.filter(isSubtask)
           : [];
@@ -359,12 +475,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           }),
         });
 
-        if (!response.ok) {
-          const data: unknown = await response.json();
-          throw new Error(getErrorMessage(data, "Failed to get daily focus"));
-        }
-
-        const data: unknown = await response.json();
+        const data = await readAnswer(response, "Failed to get daily focus");
         const suggestions = isRecord(data) && Array.isArray(data.suggestions)
           ? data.suggestions.filter(isFocusSuggestion)
           : [];
@@ -411,12 +522,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           }),
         });
 
-        if (!response.ok) {
-          const data: unknown = await response.json();
-          throw new Error(getErrorMessage(data, "Failed to get weekly plan"));
-        }
-
-        const data: unknown = await response.json();
+        const data = await readAnswer(response, "Failed to get weekly plan");
         const suggestions = isRecord(data) && Array.isArray(data.suggestions)
           ? data.suggestions.filter(isPlanSuggestion)
           : [];
@@ -439,42 +545,108 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
     []
   );
 
-  // Natural-language board command — runs the server-side agent tool loop.
-  // The agent may make several model round-trips, so this uses a longer timeout
-  // than the single-shot endpoints. Board changes arrive via Supabase realtime,
-  // so callers don't need to manually refresh after this resolves.
+  // The submission that has not had an answer yet, with the key it was sent under.
+  const pendingRun = React.useRef<{ instruction: string; key: string; at: number } | null>(null);
+
+  // Natural-language board command: runs the server-side agent tool loop.
+  // Board changes arrive via Supabase realtime, so callers don't refresh after this resolves.
+  //
+  // Each submission carries an Idempotency-Key. The server runs a key once and answers a
+  // repeat with the first run's result, so pressing Run again after a timeout cannot add
+  // the same card twice. The key is kept only while the outcome is unknown (no readable
+  // answer, or "still running") and only for the same words; any real answer ends it.
   const runBoardCommand = React.useCallback(
     async (instruction: string): Promise<AgentCommandResult | null> => {
-      if (!instruction.trim()) return null;
+      const text = instruction.trim();
+      if (!text) return null;
 
       setIsLoading(true);
       setError(null);
+
+      const held = pendingRun.current;
+      const retrying = held !== null && held.instruction === text && Date.now() - held.at < RETRY_WINDOW_MS;
+      const run = retrying ? held : { instruction: text, key: newSubmissionKey(), at: Date.now() };
+      pendingRun.current = run;
+      const settle = () => {
+        if (pendingRun.current === run) pendingRun.current = null;
+      };
 
       try {
         const response = await fetchWithTimeout(
           "/api/ai/agent",
           {
             method: "POST",
-            headers: await getAuthHeaders(),
-            body: JSON.stringify({ instruction }),
+            headers: { ...(await getAuthHeaders()), "Idempotency-Key": run.key },
+            body: JSON.stringify({ instruction: text }),
           },
-          90000
+          AGENT_TIMEOUT_MS
         );
 
-        const data: unknown = await response.json();
-        if (!response.ok) {
-          // The Hono app wraps errors as { ok:false, error:{ message } }.
-          const errObj = isRecord(data) && isRecord(data.error) ? data.error : null;
-          const message = errObj && typeof errObj.message === "string" ? errObj.message : "Command failed";
-          throw new Error(message);
+        // The Hono app answers { ok: true, data } or { ok: false, error: { message } }.
+        const data = await readJson(response);
+        if (!isRecord(data) || typeof data.ok !== "boolean") {
+          // Not from the API: an error page from the hosting layer. The run may be going.
+          throw new AiRequestError("The server did not answer.", true);
         }
+        // "Still running" keeps the key, so the next press asks about the same run.
+        if (response.status !== 409) settle();
+        if (!response.ok || data.ok !== true) {
+          throw new AiRequestError(failureMessage(response, data, "Command failed"));
+        }
+        const result = toAgentCommandResult(data.data);
+        if (!result) throw new AiRequestError("Command failed");
+        return result;
+      } catch (err) {
+        const noAnswer = err instanceof AiRequestError && err.noAnswer;
+        // "Nothing will be repeated" holds because the retry reuses the Idempotency-Key.
+        // Across server instances that depends on the agent_runs migration being applied:
+        // without it a run is only remembered by the instance that ran it.
+        const message = noAnswer
+          ? "No answer yet, so this may still be running. Press Run again to check: nothing already done will be repeated."
+          : err instanceof Error
+            ? err.message
+            : "Unknown error";
+        // A failure before anything was sent (reading the session) leaves nothing to retry.
+        if (!(err instanceof AiRequestError)) settle();
+        logger.error("Board command failed", { action: "runBoardCommand" }, err);
+        setError(message);
+        return null;
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    []
+  );
 
-        // Success envelope: { ok:true, data: AgentCommandResult }.
-        const payload = isRecord(data) ? data.data : null;
-        return isAgentCommandResult(payload) ? payload : null;
+  // Puts back what one run changed. The server works from its own record of the run and
+  // checks each card has not changed since, so this is safe to press twice. A result
+  // marked `retryable` means a write failed: pressing again runs the undo again and
+  // leaves alone the cards that are already back.
+  const undoBoardCommand = React.useCallback(
+    async (runId: string): Promise<AgentUndoResult | null> => {
+      setIsLoading(true);
+      setError(null);
+
+      try {
+        const response = await fetchWithTimeout(
+          "/api/ai/agent/undo",
+          {
+            method: "POST",
+            headers: await getAuthHeaders(),
+            body: JSON.stringify({ runId }),
+          },
+          UNDO_TIMEOUT_MS
+        );
+        const data = await readJson(response);
+        if (!response.ok || !isRecord(data) || data.ok !== true) {
+          throw new AiRequestError(failureMessage(response, data, "Undo failed. Try again."));
+        }
+        const result = toAgentUndoResult(data.data);
+        if (!result) throw new AiRequestError("Undo failed. Try again.");
+        return result;
       } catch (err) {
         const message = err instanceof Error ? err.message : "Unknown error";
-        logger.error("Board command failed", { action: "runBoardCommand" }, err);
+        logger.error("Undo of board command failed", { action: "undoBoardCommand" }, err);
         setError(message);
         return null;
       } finally {
@@ -491,6 +663,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
     getDailyFocus,
     getWeeklyPlan,
     runBoardCommand,
+    undoBoardCommand,
     isLoading,
     error,
   };

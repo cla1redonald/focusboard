@@ -1,0 +1,307 @@
+/**
+ * Tests for the browser side of the AI features (src/app/useAI.ts): how failures are
+ * read, and how a command bar submission is made safe to retry. No network: fetch is a stub.
+ */
+
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAI } from "./useAI";
+
+vi.mock("./supabase", () => ({ supabase: null }));
+vi.mock("./logger", () => ({ logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() } }));
+
+type FetchCall = { url: string; headers: Record<string, string>; body: Record<string, unknown> };
+let calls: FetchCall[];
+let answers: (() => Promise<Response>)[];
+
+const json = (status: number, body: unknown, headers: Record<string, string> = {}) => () =>
+  Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } }));
+const page = (status: number, html: string) => () =>
+  Promise.resolve(new Response(html, { status, headers: { "content-type": "text/html" } }));
+const timedOut = () => () => Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+const offline = () => () => Promise.reject(new TypeError("Failed to fetch"));
+
+const RESULT = {
+  summary: "Added it.",
+  steps: [{ tool: "add_card", args: { title: "Book the venue" }, ok: true }],
+  stoppedAtCap: false,
+  outcome: "done",
+  changes: [{ cardId: "c1", title: "Book the venue", kind: "added" }],
+  runId: "run-from-server",
+  undoable: true,
+};
+const done = () => json(200, { ok: true, data: RESULT });
+const sentKey = (index: number) => calls[index].headers["Idempotency-Key"];
+
+beforeEach(() => {
+  calls = [];
+  answers = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string, init: RequestInit) => {
+      calls.push({ url, headers: init.headers as Record<string, string>, body: JSON.parse(init.body as string) as Record<string, unknown> });
+      const next = answers.shift();
+      if (!next) throw new Error(`unexpected request to ${url}`);
+      return next();
+    })
+  );
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+async function run(hook: { current: ReturnType<typeof useAI> }, instruction: string) {
+  let result: Awaited<ReturnType<ReturnType<typeof useAI>["runBoardCommand"]>> = null;
+  await act(async () => {
+    result = await hook.current.runBoardCommand(instruction);
+  });
+  return result as Awaited<ReturnType<ReturnType<typeof useAI>["runBoardCommand"]>>;
+}
+
+describe("runBoardCommand: the key that makes a retry safe", () => {
+  it("sends a fresh key with each submission that got an answer", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(done(), done());
+    await run(result, "add a card to book the venue");
+    await run(result, "add a card to book the venue");
+    expect(calls).toHaveLength(2);
+    expect(sentKey(0)).toMatch(/^[A-Za-z0-9_-]{8,128}$/);
+    expect(sentKey(1)).toMatch(/^[A-Za-z0-9_-]{8,128}$/);
+    // The first one was answered, so asking again is a new request, not a retry.
+    expect(sentKey(1)).not.toBe(sentKey(0));
+  });
+
+  it("sends the same key again when the first attempt timed out", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(timedOut(), done());
+    expect(await run(result, "add a card to book the venue")).toBeNull();
+    expect(result.current.error).toMatch(/may still be running/);
+    expect(result.current.error).toMatch(/nothing already done will be repeated/);
+
+    const second = await run(result, "  add a card to book the venue ");
+    expect(sentKey(1)).toBe(sentKey(0));
+    expect(calls[1].body).toEqual({ instruction: "add a card to book the venue" });
+    expect(second?.changes).toHaveLength(1);
+
+    // That retry was answered, so the key is finished with.
+    answers.push(done());
+    await run(result, "add a card to book the venue");
+    expect(sentKey(2)).not.toBe(sentKey(0));
+  });
+
+  it("keeps the key when the connection drops or the host sends an error page", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(offline(), page(504, "<html><body>FUNCTION_INVOCATION_TIMEOUT</body></html>"), done());
+    await run(result, "tidy the board");
+    await run(result, "tidy the board");
+    expect(result.current.error).toMatch(/may still be running/);
+    // The page's own text is never shown.
+    expect(result.current.error).not.toMatch(/FUNCTION_INVOCATION_TIMEOUT|html/);
+    await run(result, "tidy the board");
+    expect(new Set([sentKey(0), sentKey(1), sentKey(2)]).size).toBe(1);
+  });
+
+  it("keeps the key while the server says the first run is still going", async () => {
+    const { result } = renderHook(() => useAI());
+    const stillRunning = json(409, { ok: false, error: { code: "ALREADY_ACTIVE", message: "This command is still running. Try again in a moment." } });
+    answers.push(timedOut(), stillRunning, done());
+    await run(result, "tidy the board");
+    await run(result, "tidy the board");
+    expect(result.current.error).toBe("This command is still running. Try again in a moment.");
+    await run(result, "tidy the board");
+    expect(new Set([sentKey(0), sentKey(1), sentKey(2)]).size).toBe(1);
+  });
+
+  it("uses a new key when the words change, even after a timeout", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(timedOut(), done());
+    await run(result, "add a card to book the venue");
+    await run(result, "add a card to book the caterer");
+    expect(sentKey(1)).not.toBe(sentKey(0));
+  });
+
+  it("drops the key once the server has answered with an error", async () => {
+    const { result } = renderHook(() => useAI());
+    const failed = json(502, { ok: false, error: { code: "AI_UNAVAILABLE", message: "The assistant could not complete this request.", requestId: "req_0123456789abcdef" } });
+    answers.push(failed, done());
+    await run(result, "tidy the board");
+    expect(result.current.error).toBe("The assistant could not complete this request. (ref req_0123456789abcdef)");
+    await run(result, "tidy the board");
+    expect(sentKey(1)).not.toBe(sentKey(0));
+  });
+
+  it("stops treating the same words as a retry after ten minutes", async () => {
+    const now = vi.spyOn(Date, "now");
+    now.mockReturnValue(1_000_000);
+    const { result } = renderHook(() => useAI());
+    answers.push(timedOut(), timedOut(), done());
+    await run(result, "add a card to book the venue");
+    now.mockReturnValue(1_000_000 + 9 * 60_000);
+    await run(result, "add a card to book the venue");
+    expect(sentKey(1)).toBe(sentKey(0));
+    now.mockReturnValue(1_000_000 + 11 * 60_000);
+    await run(result, "add a card to book the venue");
+    expect(sentKey(2)).not.toBe(sentKey(0));
+    now.mockRestore();
+  });
+
+  it("shows the daily limit message as the server wrote it, with no reference", async () => {
+    const { result } = renderHook(() => useAI());
+    const message = "You have used all 100 AI requests for today. The limit resets at midnight UTC.";
+    answers.push(json(429, { ok: false, error: { code: "RATE_LIMITED", message, requestId: "req_0123456789abcdef" } }));
+    expect(await run(result, "tidy the board")).toBeNull();
+    expect(result.current.error).toBe(message);
+  });
+
+  it("reads a result from a server that does not send the newer fields", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(json(200, { ok: true, data: { summary: "ok", steps: [], stoppedAtCap: true } }));
+    expect(await run(result, "tidy the board")).toEqual({ summary: "ok", steps: [], stoppedAtCap: true, outcome: "step_limit", changes: [], undoable: false });
+  });
+
+  it("drops malformed changes instead of failing, and offers no undo without a run id", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(json(200, { ok: true, data: { ...RESULT, runId: undefined, changes: [RESULT.changes[0], { cardId: 7 }, "x", { cardId: "c2", title: "T", kind: "deleted" }] } }));
+    const parsed = await run(result, "tidy the board");
+    expect(parsed?.changes).toEqual([RESULT.changes[0]]);
+    expect(parsed?.undoable).toBe(false);
+  });
+});
+
+describe("undoBoardCommand", () => {
+  it("names the run and nothing else, and returns what was put back", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(json(200, { ok: true, data: {
+      runId: "run-1", summary: "Undid the changes to 1 card. 1 card was left alone because it has changed since.",
+      undone: [{ cardId: "c1", title: "Book the venue" }],
+      skipped: [{ cardId: "c2", title: "Write report", reason: "changed" }, { cardId: null, title: "Maybe added", reason: "unknown" }],
+    } }));
+    let undone: Awaited<ReturnType<ReturnType<typeof useAI>["undoBoardCommand"]>> = null;
+    await act(async () => {
+      undone = await result.current.undoBoardCommand("run-1");
+    });
+    expect(calls[0].url).toBe("/api/ai/agent/undo");
+    expect(calls[0].body).toEqual({ runId: "run-1" });
+    expect(undone).toEqual({
+      summary: "Undid the changes to 1 card. 1 card was left alone because it has changed since.",
+      undone: [{ cardId: "c1", title: "Book the venue" }],
+      skipped: [{ cardId: "c2", title: "Write report", reason: "changed" }, { cardId: null, title: "Maybe added", reason: "unknown" }],
+      retryable: false,
+    });
+  });
+
+  it("passes on that an undo is worth pressing again, only when the server says exactly that", async () => {
+    const { result } = renderHook(() => useAI());
+    const reply = (retryable: unknown) => json(200, { ok: true, data: {
+      runId: "run-1", summary: "Nothing was undone. 1 card could not be put back. Try again.",
+      undone: [], skipped: [{ cardId: "c2", title: "Write report", reason: "failed" }], retryable,
+    } });
+    answers.push(reply(true), reply("yes"));
+    const seen: (boolean | undefined)[] = [];
+    await act(async () => {
+      seen.push((await result.current.undoBoardCommand("run-1"))?.retryable);
+      seen.push((await result.current.undoBoardCommand("run-1"))?.retryable);
+    });
+    expect(seen).toEqual([true, false]);
+  });
+
+  it("reports a failure and returns null", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(json(404, { ok: false, error: { code: "NOT_FOUND", message: "There is nothing to undo for that command." } }));
+    let undone: unknown = "unset";
+    await act(async () => {
+      undone = await result.current.undoBoardCommand("run-1");
+    });
+    expect(undone).toBeNull();
+    expect(result.current.error).toBe("There is nothing to undo for that command.");
+  });
+});
+
+describe("the single-shot endpoints: reading a failure", () => {
+  it("shows the server's plain message and its reference for a server fault", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(json(502, { error: "The assistant could not complete this request.", code: "AI_FAILED", requestId: "req_aaaaaaaaaaaaaaaa" }));
+    let out: unknown;
+    await act(async () => {
+      out = await result.current.breakdownTask("Plan the launch");
+    });
+    expect(out).toBeNull();
+    expect(result.current.error).toBe("The assistant could not complete this request. (ref req_aaaaaaaaaaaaaaaa)");
+  });
+
+  it("shows the daily limit message without a reference", async () => {
+    const { result } = renderHook(() => useAI());
+    const error = "You have used all 100 AI requests for today. The limit resets at midnight UTC.";
+    answers.push(json(429, { error, code: "AI_DAILY_LIMIT", requestId: "req_aaaaaaaaaaaaaaaa", limit: 100 }));
+    await act(async () => {
+      await result.current.getDailyFocus([{ id: "c1", title: "T", column: "todo", tags: [], urgencyLevel: "none", createdAt: "2026-01-01" }]);
+    });
+    expect(result.current.error).toBe(error);
+  });
+
+  it("copes with an error page that is not JSON", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(page(504, "<html>An error occurred with your deployment</html>"));
+    let out: unknown = "unset";
+    await act(async () => {
+      out = await result.current.parseCard("call the venue on Friday");
+    });
+    expect(out).toBeNull();
+    // Before this change the JSON parse error itself ("Unexpected token '<'...") was shown.
+    expect(result.current.error).toBe("Failed to parse card");
+  });
+
+  it("uses the request id header when the body has none", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(() => Promise.resolve(new Response("upstream gone", { status: 503, headers: { "X-Request-Id": "req_bbbbbbbbbbbbbbbb" } })));
+    await act(async () => {
+      await result.current.suggestTags("Plan the launch");
+    });
+    expect(result.current.error).toBe("Failed to get suggestions (ref req_bbbbbbbbbbbbbbbb)");
+  });
+
+  it("says so in plain words when the request times out or the network is down", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(timedOut(), offline());
+    await act(async () => {
+      await result.current.breakdownTask("Plan the launch");
+    });
+    expect(result.current.error).toBe("That took too long. Try again.");
+    await act(async () => {
+      await result.current.breakdownTask("Plan the launch");
+    });
+    expect(result.current.error).toBe("Could not reach the server. Check your connection and try again.");
+  });
+
+  it("waits 45 seconds, long enough for the server's two attempts, before giving up", async () => {
+    vi.useFakeTimers();
+    let aborted = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            aborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        })
+      )
+    );
+    const { result } = renderHook(() => useAI());
+    let pending!: Promise<unknown>;
+    act(() => {
+      pending = result.current.breakdownTask("Plan the launch");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(44_000);
+    });
+    expect(aborted).toBe(false);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+      await pending;
+    });
+    expect(aborted).toBe(true);
+  });
+});

@@ -1,158 +1,117 @@
-import type { VercelRequest, VercelResponse } from "@vercel/node";
-import Anthropic from "@anthropic-ai/sdk";
-import { MODELS, createMessageHealing } from "../_lib/models.js";
-import { verifySession } from "../_lib/auth.js";
-import { setCorsHeaders, handlePreflight } from "../_lib/cors.js";
+import { aiHandler, DATA_NOT_INSTRUCTIONS, quoted } from "../_lib/ai-endpoint.js";
+import { cleanString, isRecord, type JsonSchema } from "../_lib/ai-structured.js";
 
-type CardInput = {
-  id: string;
-  title: string;
-  column: string;
-  dueDate?: string;
-  tags: string[];
-  urgencyLevel: string;
-  createdAt: string;
-  blockedReason?: string;
+type FocusSuggestion = { cardId: string; reason: string; priority: 1 | 2 | 3 };
+type DailyFocusResponse = { suggestions: FocusSuggestion[]; insight?: string };
+type FocusCard = { id: string; title: string; column: string; dueDate?: string; urgency?: string; tags: string[] };
+
+const MAX_CARDS = 150;
+const MAX_SUGGESTIONS = 5;
+
+// cardId, the short field, comes after the free-text reason on purpose (see breakdown.ts).
+// priority is a string enum because the schema cannot hold a number range.
+const SCHEMA: JsonSchema = {
+  type: "object",
+  properties: {
+    suggestions: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          reason: { type: "string" },
+          priority: { type: "string", enum: ["1", "2", "3"] },
+          cardId: { type: "string" },
+        },
+        required: ["reason", "priority", "cardId"],
+        additionalProperties: false,
+      },
+    },
+    insight: { type: ["string", "null"] },
+  },
+  required: ["suggestions", "insight"],
+  additionalProperties: false,
 };
 
-type FocusSuggestion = {
-  cardId: string;
-  reason: string;
-  priority: 1 | 2 | 3;
-};
+const SYSTEM = [
+  "You help one person choose what to work on today from their kanban board.",
+  "Pick 3 to 5 cards from <cards>. Prefer, in this order: overdue cards, cards due today, urgent cards, cards already in progress, then quick wins.",
+  "- cardId: the id exactly as given in <cards>. Never invent one.",
+  '- reason: a few words, such as "Overdue by 2 days" or "Due today".',
+  "- priority: 1 to do first, 2 second, 3 third.",
+  "- insight: one short sentence about today's workload, or null.",
+  DATA_NOT_INSTRUCTIONS,
+].join("\n");
 
-type DailyFocusResponse = {
-  suggestions: FocusSuggestion[];
-  insight?: string;
-};
-
-export default async function handler(req: VercelRequest, res: VercelResponse) {
-  // CORS headers
-  setCorsHeaders(req, res);
-
-  if (handlePreflight(req, res)) {
-    return;
+/** The cards worth offering: not blocked, not done, with an id and a title. */
+function usableCards(value: unknown[]): FocusCard[] {
+  const cards: FocusCard[] = [];
+  for (const item of value) {
+    if (!isRecord(item) || typeof item.id !== "string" || !item.id) continue;
+    if (typeof item.title !== "string" || !item.title.trim()) continue;
+    const column = typeof item.column === "string" ? item.column : "";
+    if (column === "blocked" || column === "done" || item.blockedReason) continue;
+    cards.push({
+      id: item.id.slice(0, 100),
+      title: item.title.trim().slice(0, 200),
+      column: column.slice(0, 60),
+      dueDate: typeof item.dueDate === "string" ? item.dueDate.slice(0, 30) : undefined,
+      urgency: typeof item.urgencyLevel === "string" && item.urgencyLevel !== "none" ? item.urgencyLevel.slice(0, 20) : undefined,
+      tags: Array.isArray(item.tags) ? item.tags.filter((t): t is string => typeof t === "string").slice(0, 10).map((t) => t.slice(0, 40)) : [],
+    });
+    if (cards.length === MAX_CARDS) break;
   }
-
-  if (req.method !== "POST") {
-    return res.status(405).json({ error: "Method not allowed" });
-  }
-
-  // Verify authentication
-  const user = await verifySession(req);
-  if (!user) {
-    return res.status(401).json({ error: "Unauthorized" });
-  }
-
-  try {
-    const { cards, completedToday, avgCycleTime, wipLimit } = req.body || {};
-
-    if (!cards || !Array.isArray(cards)) {
-      return res.status(400).json({ error: "Cards array is required" });
-    }
-
-    const apiKey = process.env.ANTHROPIC_API_KEY;
-    if (!apiKey) {
-      return res.status(500).json({ error: "ANTHROPIC_API_KEY not configured" });
-    }
-
-    // Filter out blocked and completed cards
-    const availableCards = (cards as CardInput[]).filter(
-      (c) => c.column !== "blocked" && c.column !== "done" && !c.blockedReason
-    );
-
-    if (availableCards.length === 0) {
-      return res.status(200).json({
-        success: true,
-        suggestions: [],
-        insight: "No tasks available. Great job clearing your board!",
-      });
-    }
-
-    const client = new Anthropic({ apiKey });
-
-    const today = new Date().toISOString().split("T")[0];
-
-    // Format cards for the prompt
-    const cardList = availableCards
-      .map((c) => {
-        const parts = [`- ID: ${c.id}`, `Title: "${c.title}"`, `Column: ${c.column}`];
-        if (c.dueDate) parts.push(`Due: ${c.dueDate}`);
-        if (c.urgencyLevel && c.urgencyLevel !== "none") parts.push(`Urgency: ${c.urgencyLevel}`);
-        if (c.tags?.length) parts.push(`Tags: ${c.tags.join(", ")}`);
-        return parts.join(" | ");
-      })
-      .join("\n");
-
-    const response = await createMessageHealing(client, {
-      model: MODELS.HAIKU,
-      max_tokens: 400,
-      messages: [{
-        role: "user",
-        content: `You are a productivity coach helping prioritize tasks for today.
-
-Today's date: ${today}
-WIP limit (max concurrent tasks): ${wipLimit ?? 3}
-Tasks completed today: ${completedToday ?? 0}
-Average task completion time: ${avgCycleTime ? `${Math.round(avgCycleTime / 86400000)} days` : "unknown"}
-
-Available tasks:
-${cardList}
-
-Select the top 3-5 tasks to focus on today. Consider:
-1. OVERDUE tasks (due date < today) - highest priority
-2. DUE TODAY tasks - high priority
-3. HIGH URGENCY tasks - important
-4. Tasks in "doing" column - already started
-5. Quick wins (tasks likely to be fast) - good for momentum
-
-Return ONLY valid JSON:
-{
-  "suggestions": [
-    { "cardId": "id", "reason": "Brief reason (e.g., 'Overdue by 2 days', 'Due today', 'Quick win')", "priority": 1 }
-  ],
-  "insight": "Optional helpful insight about today's workload"
+  return cards;
 }
 
-Priority: 1 = do first, 2 = do second, 3 = do third
-Limit to ${wipLimit ?? 3}-5 suggestions max.`
-      }]
-    });
+const wholeNumber = (value: unknown, fallback: number, max: number): number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.min(Math.round(value), max) : fallback;
 
-    const text = response.content[0].type === "text" ? response.content[0].text : "";
-
-    // Parse the JSON response
-    let result: DailyFocusResponse = { suggestions: [] };
-    try {
-      const cleaned = text.trim().replace(/```json\n?|\n?```/g, "");
-      result = JSON.parse(cleaned);
-    } catch {
-      // Fallback: return top cards by urgency
-      const sorted = availableCards.sort((a, b) => {
-        const urgencyOrder = { critical: 0, high: 1, medium: 2, low: 3, none: 4 };
-        return (urgencyOrder[a.urgencyLevel as keyof typeof urgencyOrder] ?? 4) -
-               (urgencyOrder[b.urgencyLevel as keyof typeof urgencyOrder] ?? 4);
-      });
-      result = {
-        suggestions: sorted.slice(0, 3).map((c, i) => ({
-          cardId: c.id,
-          reason: c.urgencyLevel !== "none" ? `${c.urgencyLevel} priority` : "Available task",
-          priority: (i + 1) as 1 | 2 | 3,
-        })),
-      };
+export default aiHandler<DailyFocusResponse>({
+  route: "ai/daily-focus",
+  prepare(body, now) {
+    if (!Array.isArray(body.cards)) return { kind: "bad_request", error: "Cards array is required" };
+    const cards = usableCards(body.cards);
+    if (cards.length === 0) {
+      return { kind: "answer", payload: { suggestions: [], insight: "No tasks available. Great job clearing your board!" } };
     }
 
-    // Validate suggestions reference real cards
-    result.suggestions = result.suggestions.filter((s) =>
-      availableCards.some((c) => c.id === s.cardId)
-    );
+    const wipLimit = wholeNumber(body.wipLimit, 3, 20);
+    const completedToday = wholeNumber(body.completedToday, 0, 1000);
+    const cycleDays = typeof body.avgCycleTime === "number" && body.avgCycleTime > 0
+      ? `${Math.round(body.avgCycleTime / 86_400_000)} days`
+      : "unknown";
 
-    return res.status(200).json({
-      success: true,
-      ...result,
-    });
-  } catch (err) {
-    console.error("AI daily-focus error:", err);
-    return res.status(500).json({ error: String(err) });
-  }
-}
+    const prompt = [
+      quoted("today", now.toISOString().slice(0, 10)),
+      quoted("context", `Most tasks to have in progress at once: ${wipLimit}\nTasks finished today: ${completedToday}\nUsual time to finish a task: ${cycleDays}`),
+      quoted("cards", JSON.stringify(cards)),
+    ].join("\n\n");
+
+    const ids = new Set(cards.map((c) => c.id));
+    return {
+      kind: "model",
+      system: SYSTEM,
+      prompt,
+      schema: SCHEMA,
+      validate(value) {
+        if (!isRecord(value) || !Array.isArray(value.suggestions)) return null;
+        const suggestions: FocusSuggestion[] = [];
+        const seen = new Set<string>();
+        for (const item of value.suggestions) {
+          if (!isRecord(item) || typeof item.cardId !== "string") continue;
+          // Only cards that were offered, each once.
+          if (!ids.has(item.cardId) || seen.has(item.cardId)) continue;
+          const priority = Number(item.priority);
+          if (priority !== 1 && priority !== 2 && priority !== 3) continue;
+          seen.add(item.cardId);
+          suggestions.push({ cardId: item.cardId, reason: cleanString(item.reason, 200) ?? "Suggested", priority });
+          if (suggestions.length === MAX_SUGGESTIONS) break;
+        }
+        // Suggestions that all pointed at cards we never sent are not an answer.
+        if (suggestions.length === 0 && value.suggestions.length > 0) return null;
+        const insight = cleanString(value.insight, 300);
+        return insight ? { suggestions, insight } : { suggestions };
+      },
+    };
+  },
+});

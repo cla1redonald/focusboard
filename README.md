@@ -35,6 +35,7 @@ Most kanban tools assume you have a team and a backlog. Focusboard assumes you h
 - **Daily Focus** — AI surfaces your top 3-5 tasks for the day.
 - **Weekly Plan** — 7-day calendar view with AI scheduling suggestions.
 - **Task breakdown** — AI generates subtasks for complex cards.
+- **Command bar**: type what you want done ("move my design cards to To Do") and it happens at once. The result lists each card that changed (press one to open it), with one Undo for the whole run.
 
 ### Views
 - Work/Personal swimlanes (collapsible, separately filtered)
@@ -60,7 +61,7 @@ Most kanban tools assume you have a team and a backlog. Focusboard assumes you h
 
 - **Frontend**: React 19, TypeScript, Vite, Tailwind CSS, [@dnd-kit](https://dndkit.com/)
 - **Backend**: Vercel serverless functions, Supabase (Postgres + Auth + Storage)
-- **AI**: Anthropic Claude (Haiku for parsing, Sonnet for planning)
+- **AI**: Anthropic Claude on the Messages API (Haiku 5.5 for parsing and planning helpers, Sonnet 5.6 for the command bar, Haiku 4.5 for capture)
 - **Testing**: Vitest + React Testing Library (585 tests, 100% of touched modules)
 - **Hosting**: Vercel
 
@@ -86,7 +87,11 @@ Each user gets their own private board with isolated data and RLS.
 
 ### Optional: AI features
 
-Set `ANTHROPIC_API_KEY` in Vercel environment variables. The AI features degrade gracefully if the key isn't present.
+Set `ANTHROPIC_API_KEY` in Vercel environment variables. Without it the AI features answer with a clear "not set up" message and the rest of the board works as normal.
+
+Each user can make 100 AI requests a day by default, counted across the command bar and the five `api/ai/*` helpers (card parsing, tag suggestions, daily focus, weekly plan, task breakdown). Change that with `AI_DAILY_CALL_LIMIT`; `0` switches those features off. The limit does not cover capture: turning captured text into card drafts also calls the model, is not counted, and is not stopped by `0`. Capture has its own limit of 30 captures per user per minute. To cap total spend, set a spend limit on the Anthropic workspace as well.
+
+For the daily limit to hold across server instances, and for command bar retries and Undo to be durable, apply `supabase/migrations/20261225120000_ai_usage_and_agent_runs.sql` before or with the deploy. See [docs/API.md](docs/API.md) and [docs/SUPABASE.md](docs/SUPABASE.md).
 
 ## Webhook API
 
