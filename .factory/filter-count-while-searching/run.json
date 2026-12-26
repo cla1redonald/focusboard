@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "run": "filter-count-while-searching",
+  "base": "28034e7b265a960158d03f4988e8ca0a96566759",
+  "criteria": [
+    {
+      "id": "AC1",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC2",
+      "verifier": "runtime",
+      "route": null
+    }
+  ],
+  "docs": [],
+  "threads": [
+    {
+      "id": "T1",
+      "files": [
+        "src/components/FilterBar.tsx",
+        "README.md"
+      ],
+      "tests": [
+        "src/components/FilterBar.test.tsx"
+      ],
+      "red": "b8e23d0fd4e1dc88512964890c09e995549794e6",
+      "proves": [
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.test.tsx"
+        }
+      ]
+    }
+  ]
+}
