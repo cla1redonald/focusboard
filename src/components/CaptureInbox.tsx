@@ -18,6 +18,7 @@ import type { CaptureQueueItem, ParsedCaptureCard, PossibleRepeat } from "../app
 import { SOURCE_CONFIG } from "../app/captureTypes";
 import {
   PROTECTED_LABELS,
+  cutText,
   expiresAt,
   ignoreRuleFor,
   isStillParsing,
@@ -453,7 +454,7 @@ function CaptureCard({ item, ...rest }: { item: CaptureQueueItem } & RowProps) {
       {parsing ? (
         <div className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400">
           <Loader2 size={14} className="shrink-0 animate-spin text-emerald-500" />
-          <span className="truncate">{item.raw_content.slice(0, 120)}</span>
+          <span className="truncate">{cutText(item.raw_content, 120)}</span>
         </div>
       ) : (
         <div className="space-y-2">
@@ -726,7 +727,7 @@ export function CaptureInbox(props: Props) {
                   {expiredItems.map((item) => {
                     const all = suggestionsOf(item, nowMs);
                     const first = all.find((s) => !s.decision) ?? all[0];
-                    const title = first?.title ?? item.raw_content.slice(0, 120);
+                    const title = first?.title ?? cutText(item.raw_content, 120);
                     return (
                       <div
                         key={item.id}

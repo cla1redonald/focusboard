@@ -14,7 +14,7 @@
  */
 import type Anthropic from "@anthropic-ai/sdk";
 import { MODELS, createMessageHealing } from "./models.js";
-import { MAX_SUGGESTIONS, cutText, redactSecrets, statedDates } from "../../src/app/captureRules.js";
+import { MAX_SUGGESTIONS, cutText, redactAndCut, redactSecrets, statedDates } from "../../src/app/captureRules.js";
 import type { ParsedCaptureCard } from "../../src/app/captureTypes.js";
 
 const MAX_TITLE = 200;
@@ -203,31 +203,50 @@ export function validateExtraction(value: unknown): ExtractionResult {
 }
 
 /**
+ * A word with no letter against it on either side. Not \b: an underscore or a
+ * digit counts as part of a word there, so "_Sat_" and "2wks" would be missed.
+ */
+const wholeWord = (pattern: string) => new RegExp(`(?<!\\p{L})(?:${pattern})(?!\\p{L})`, "iu");
+
+/**
  * Weekday names as whole words, Sunday first. "sat", "sun" and "wed" are
  * ordinary words too ("we sat down", "sun cream"), and no word list tells the
  * two apart: "Sun cream tea at Mum's" is a day. So every one of them counts as a
  * possible day. The cost is a suggestion held for review that did not need it.
  */
 const WEEKDAY_WORDS = [
-  /\bsun(?:days?)?\b/i,
-  /\bmon(?:days?)?\b/i,
-  /\btue(?:s|sdays?)?\b/i,
-  /\bwed(?:s|nesdays?)?\b/i,
-  /\bthu(?:r|rs|rsdays?)?\b/i,
-  /\bfri(?:days?)?\b/i,
-  /\bsat(?:urdays?)?\b/i,
+  wholeWord("sun(?:days?)?"),
+  wholeWord("mon(?:days?)?"),
+  wholeWord("tue(?:s|sdays?)?"),
+  wholeWord("wed(?:s|nesdays?)?"),
+  wholeWord("thu(?:r|rs|rsdays?)?"),
+  wholeWord("fri(?:days?)?"),
+  wholeWord("sat(?:urdays?)?"),
 ];
 /** The three short forms that may be something other than a day. */
-const MAY_NOT_BE_A_DAY: Record<number, RegExp> = { 0: /\bsundays?\b/i, 3: /\bwed(?:s|nesdays?)\b/i, 6: /\bsaturdays?\b/i };
-/** "next Tuesday" can mean either of two weeks, and people do not agree which. */
-const NEXT_WEEKDAY = new RegExp(`\\bnext\\s+(?:${WEEKDAY_WORDS.map((p) => p.source).join("|")})`, "i");
+const MAY_NOT_BE_A_DAY: Record<number, RegExp> = {
+  0: wholeWord("sundays?"),
+  3: wholeWord("wed(?:s|nesdays?)"),
+  6: wholeWord("saturdays?"),
+};
+/**
+ * Words that can move a weekday to a week other than the nearest one: "next
+ * Tuesday", "Friday week", "a week on Friday", "the Friday after next". Where
+ * the word stands in the text is not looked at. Patterns for each way of saying
+ * it were tried, and there was always one more. "Send it after lunch on Friday"
+ * is held as well, which costs one tap.
+ */
+const SHIFTS_WEEK = wholeWord(
+  "next|nxt|following|after|weeks?|wks?|fortnights?|days|months?|other|alternate|later|subsequent|second|third|fourth|last"
+);
 
 /**
  * A check in code on dates the model worked out from a weekday name. When the
  * text holds a word that may be a weekday, a due date stays clear only if:
  *   - the text gives that date itself ("27 December", "2026-12-27"), or
- *   - there is no "next" before a weekday, and it is the "today" or "tomorrow"
- *     the text names, or falls on a weekday the text names.
+ *   - no word anywhere in the text can move the week (SHIFTS_WEEK), and it is
+ *     the "today" or "tomorrow" the text names, or falls on a weekday the text
+ *     names.
  * "sat", "sun" and "wed" may not be days, so one of them vouches for a date only
  * when the text names no other weekday: in "we sat down, send it by Friday" a
  * Saturday is a wrong sum. Everything else is marked unsure with its date kept
@@ -238,7 +257,7 @@ export function doubtWeekdayDates(suggestions: ParsedCaptureCard[], text: string
   const named = [0, 1, 2, 3, 4, 5, 6].filter((day) => WEEKDAY_WORDS[day].test(text));
   if (named.length === 0) return suggestions;
   const vouched = named.length === 1 ? named : named.filter((day) => MAY_NOT_BE_A_DAY[day]?.test(text) ?? true);
-  const eitherWeek = NEXT_WEEKDAY.test(text);
+  const otherWeek = SHIFTS_WEEK.test(text);
   const start = promptDate(today).getTime();
   // Month and day only: a date written without a year has none to compare.
   const written = new Set(statedDates(text, start).map((ms) => new Date(ms).toISOString().slice(5, 10)));
@@ -249,7 +268,7 @@ export function doubtWeekdayDates(suggestions: ParsedCaptureCard[], text: string
     if (!suggestion.dueDate) return suggestion;
     const due = new Date(`${suggestion.dueDate}T00:00:00Z`);
     if (written.has(suggestion.dueDate.slice(5, 10))) return suggestion;
-    if (!eitherWeek && (relative.includes(due.getTime()) || vouched.includes(due.getUTCDay()))) return suggestion;
+    if (!otherWeek && (relative.includes(due.getTime()) || vouched.includes(due.getUTCDay()))) return suggestion;
     return { ...suggestion, confidence: Math.min(suggestion.confidence, 0.5) };
   });
 }
@@ -263,8 +282,8 @@ export async function extractSuggestions(
   client: Anthropic,
   input: { source: string; subject?: string; text: string; today: string }
 ): Promise<ExtractionResult> {
-  const text = cutText(redactSecrets(input.text).text, MAX_MODEL_INPUT);
-  const subject = input.subject ? cutText(redactSecrets(input.subject).text, 200) : undefined;
+  const text = redactAndCut(input.text, MAX_MODEL_INPUT).text;
+  const subject = input.subject ? redactAndCut(input.subject, 200).text : undefined;
 
   const response = await createMessageHealing(client, {
     model: MODELS.HAIKU,

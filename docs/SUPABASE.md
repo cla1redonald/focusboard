@@ -138,7 +138,7 @@ CREATE TABLE capture_queue (
 | `source` | TEXT | Intake channel identifier |
 | `raw_content` | TEXT | Original captured text (max 10,000 chars) |
 | `raw_metadata` | JSONB | Source-specific context (channel name, URL, sender, etc.) |
-| `raw_metadata` (server keys) | JSONB | Keys starting `fb_` are set by the server only and stripped from caller metadata: `fb_mode: "digest"`, `fb_skip: "source_off" \| "ignored"`, `fb_rule` (the ignore rule that matched), `fb_redacted` (how many secret-looking strings were removed), `fb_review_only: true` (queued by a caller that may never have a card added without review: an agent token, or someone else using the Slack shortcut) |
+| `raw_metadata` (server keys) | JSONB | Keys starting `fb_` are set by the server only and stripped from caller metadata: `fb_mode: "digest"`, `fb_skip: "source_off" \| "ignored"`, `fb_rule` (the ignore rule that matched), `fb_redacted` (how many secret-looking strings were removed), `fb_may_add: true` (queued by a caller that may have a card added without review: a signed-in session, the webhook secret, or the owner using the Slack shortcut. A queued row without it is review only) |
 | `parsed_cards` | JSONB | Array of suggestions. Each has an `id` (`s1`, `s2`, ...), a `title`, and optionally `notes`, `dueDate`, `swimlane`, `parsed`, `notTask`, `possibleRepeat`, and once decided `decision` (`accepted` or `dismissed`), `decidedAt`, `cardId`, `auto` |
 | `snoozed_until` | TIMESTAMPTZ | Optional user snooze expiry; hidden from Capture Inbox until this time |
 | `idempotency_key` | TEXT | Optional dedup key; a CLI/MCP retry with the same key must not double-insert |

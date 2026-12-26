@@ -1,0 +1,170 @@
+/**
+ * Secrets that got past redactSecrets because of what stood in front of them,
+ * and secrets that got past it because the text was cut first. From the
+ * security review of pull request 98. Every value is made up, and built at run
+ * time so the repo's secret scan has nothing to find in this file.
+ */
+import { describe, it, expect } from "vitest";
+import { cutText, redactAndCut, redactSecrets } from "./captureRules";
+
+/** CPU time, not wall-clock time: a paused or busy test worker does not count. */
+function cpuMs(): number {
+  const usage = (globalThis as unknown as { process: { cpuUsage(): { user: number; system: number } } }).process.cpuUsage();
+  return (usage.user + usage.system) / 1000;
+}
+
+const NOTE = "[removed: looked like a secret]";
+const plain = "sun" + "shine"; // a password with no digit, too short to look like one
+const mixed = "Zx9" + "kQ2" + "mP7w";
+const part = (n: number) => "a".repeat(n);
+
+describe("a secret name inside the value of a harmless one", () => {
+  it.each<[string, string, string]>([
+    ["a label in front", `Note: DB_PASSWORD=${plain}`, `Note: DB_PASSWORD=${NOTE}`],
+    ["a label in front, no space", `Note:DB_PASSWORD=${plain}`, `Note:DB_PASSWORD=${NOTE}`],
+    ["two labels in front", `To: Env: DB_PASSWORD=${plain}`, `To: Env: DB_PASSWORD=${NOTE}`],
+    ["an ordinary setting in front", `set a=DB_PASSWORD=${plain}`, `set a=DB_PASSWORD=${NOTE}`],
+    ["a web address", `https://api.example.test/cb?client_secret=${plain}`, `https://api.example.test/cb?client_secret=${NOTE}`],
+    [
+      "a web address with several parameters",
+      `https://api.example.test/cb?state=ab&page=2&client_secret=${plain}`,
+      `https://api.example.test/cb?state=ab&page=2&client_secret=${NOTE}`,
+    ],
+    ["compact nested JSON", `{"db":{"password":"${plain}"}}`, `{"db":{"password":${NOTE}}}`],
+    ["deeper compact JSON", `{"a":{"b":[{"client_secret":"${plain}"}]}}`, `{"a":{"b":[{"client_secret":${NOTE}}]}}`],
+    ["a pair before it in compact JSON", `{"user":"app","password":"${plain}"}`, `{"user":"app","password":${NOTE}}`],
+    ["JSON held in a JSON string", `{"body":"{\\"password\\":\\"${plain}\\"}"}`, `{"body":"{\\"password\\":${NOTE}}"}`],
+    ["a limit in front", `max_token=4096 API_TOKEN=${plain}`, `max_token=4096 API_TOKEN=${NOTE}`],
+    ["a quoted command", `run: "DB_PASSWORD=${plain}"`, `run: "DB_PASSWORD=${NOTE}"`],
+    ["a word that names a secret in a sentence", `secret: PWD=${plain}`, `secret: PWD=${NOTE}`],
+    ["the same, after 'is'", `the token is PWD=${plain}`, `the token is PWD=${NOTE}`],
+    ["a command line option", `run --db-password=${plain}`, `run --db-password=${NOTE}`],
+    ["a name that starts with a digit", `2FA_SECRET=${plain}`, `2FA_SECRET=${NOTE}`],
+  ])("is found after %s", (_what, input, expected) => {
+    expect(redactSecrets(input)).toEqual({ text: expected, removed: 1 });
+  });
+
+  it("finds every one of several on a line", () => {
+    const out = redactSecrets(`env: DB_PASSWORD=${plain} note:API_TOKEN=${mixed} x=1 CLIENT_SECRET=${plain}`);
+    expect(out).toEqual({ text: `env: DB_PASSWORD=${NOTE} note:API_TOKEN=${NOTE} x=1 CLIENT_SECRET=${NOTE}`, removed: 3 });
+  });
+
+  it("is not fooled by a value that only starts like the note", () => {
+    expect(redactSecrets(`DB_PASSWORD=[removed${mixed}`).text).toBe(`DB_PASSWORD=${NOTE}`);
+  });
+
+  it("gives the same answer when it is run on its own output", () => {
+    const once = redactSecrets(`Note: DB_PASSWORD=${plain} and password: "${mixed}" and {"db":{"password":"${plain}"}}`);
+    expect(once.removed).toBe(3);
+    expect(redactSecrets(once.text)).toEqual({ text: once.text, removed: 0 });
+  });
+
+  it.each([
+    "Note: call Sam at 3pm, room: 12",
+    "https://example.test/list?page=2&sort=name&state=open",
+    '{"db":{"host":"localhost","port":5432}}',
+    "Re: Fwd: the password is changing on Friday",
+  ])("leaves %s as it was", (input) => {
+    expect(redactSecrets(input)).toEqual({ text: input, removed: 0 });
+  });
+});
+
+describe("a password in an address with no user name", () => {
+  it("is removed", () => {
+    const url = ["redis://", mixed].join(":") + "@cache.example.test:6379/0";
+    expect(redactSecrets(`use ${url} now`)).toEqual({
+      text: `use redis://:${NOTE}@cache.example.test:6379/0 now`,
+      removed: 1,
+    });
+    expect(redactSecrets(["REDIS_URL=redis://", plain].join(":") + "@cache").text).toBe(`REDIS_URL=redis://:${NOTE}@cache`);
+  });
+});
+
+describe("cutText and the note left for a secret", () => {
+  it("cuts before the note, never through it", () => {
+    const text = `Rotate ${NOTE} today`;
+    for (let max = 8; max < 7 + NOTE.length; max++) expect(cutText(text, max).trim()).toBe("Rotate");
+    expect(cutText(text, 7 + NOTE.length)).toBe(`Rotate ${NOTE}`);
+    const card = "[removed: looked like a card number]";
+    expect(cutText(`Pay ${card} now`, 20).trim()).toBe("Pay");
+    expect(cutText(`Pay ${card} now`, 4 + card.length)).toBe(`Pay ${card}`);
+  });
+});
+
+describe("redactAndCut", () => {
+  const key = ["sk", "ant", "a1b2c3d4e5f6g7h8i9j0k1l2"].join("-");
+
+  it("is redactSecrets for a short text", () => {
+    expect(redactAndCut(`Rotate ${key} now`, 100)).toEqual({ text: `Rotate ${NOTE} now`, removed: 1 });
+  });
+
+  it("leaves nothing of a key that lies across the limit, wherever the limit falls", () => {
+    for (let before = 500 - key.length - 2; before <= 502; before++) {
+      const { text } = redactAndCut(`${"b".repeat(before - 1)} ${key} tail`, 500);
+      expect(text.length).toBeLessThanOrEqual(500);
+      expect(text).not.toContain("sk-");
+      expect(text).toMatch(/^b+ ?(?:\[removed: looked like a secret\](?: t?a?i?l?)?)?$/);
+    }
+  });
+
+  it("does not bring the start of a later secret into reach when earlier ones shrink", () => {
+    // The first is long and shrinks to the note, so text from past the limit moves up.
+    for (let gap = 0; gap < 700; gap += 7) {
+      const { text } = redactAndCut(`password: ${part(499)}1 ${"b ".repeat(gap)}${key} ${"c ".repeat(9000)}`, 500);
+      expect(text).not.toContain("sk-");
+    }
+  });
+
+  it("leaves nothing of a quoted phrase, a card number or a key block that lies across the end of what is searched", () => {
+    const phrase = ["correct", "horse", "battery", "staple42"].join(" ");
+    const card = ["4242", "4242", "4242", "4242"].join(" ");
+    const block = ["-----BEGIN ", "PRIVATE KEY-----"].join("") + "\nabcd efgh ".repeat(4000);
+    for (const [secret, trace] of [[`password: "${phrase}"`, "correct"], [`card ${card}`, "4242"], [block, "abcd"]]) {
+      for (let at = 800; at <= 960; at += 1) {
+        // A long value in front shrinks, so the end of the window can reach the result.
+        const { text } = redactAndCut(`token=${part(480)} ${"b ".repeat(at - 780)}${secret} ${"c ".repeat(9000)}`, 500);
+        expect(text).not.toContain(trace);
+      }
+    }
+  });
+
+  it("keeps the note when the whole text is one enormous secret", () => {
+    expect(redactAndCut("sk-" + part(100_000), 10_000).text).toBe(NOTE);
+    expect(redactAndCut(`a ${["sk", part(15_000)].join("-")} b`, 10_000).text).toBe(`a ${NOTE}`);
+    expect(redactAndCut(`secret="${part(15_000)}1" b`, 10_000).text).toBe(`secret=${NOTE}`);
+    expect(redactAndCut(`secret="${part(90_000)}`, 10_000).text).toBe(`secret=${NOTE}`);
+  });
+
+  it("fills the limit when there is nothing to remove", () => {
+    expect(redactAndCut("word ".repeat(5000), 10_000).text).toHaveLength(10_000);
+    expect(redactAndCut("x".repeat(50_000), 10_000).text).toHaveLength(10_000);
+    expect(redactAndCut("ab" + "\u{1F600}".repeat(9000), 501).text).toHaveLength(500);
+  });
+});
+
+describe("on 10,000 crafted characters", () => {
+  it.each<[string, string]>([
+    ["harmless names one after another", "a1:"],
+    ["harmless names with values", "ab=cd&"],
+    ["secret names with nothing after", "db_token="],
+    ["secret names with an open quote", "db_token='"],
+    ["secret names with an open quote and words", "db_token=\"a b "],
+    ["secret names with escaped quotes", 'db_token=\\"\\\\"'],
+    ["backslashes", "\\"],
+    ["backslashes and quotes", '\\\\\\\\"'],
+    ["names and spaces", `ab${" ".repeat(39)}`],
+    ["a name with a long gap before the separator", `db_token${" ".repeat(39)}=${" ".repeat(39)}`],
+    ["labels that chain", "the token is "],
+    ["address starts with no user", "ab://:"],
+    ["address starts with a long password", `ab://:${part(900)} `],
+    ["dots and dashes", "-."],
+    ["the start of the note", "password=[removed: looked like a "],
+  ])("finishes quickly on %s", (_name, unit) => {
+    for (const run of [redactSecrets, (text: string) => redactAndCut(text, 5000)]) {
+      const input = unit.repeat(Math.ceil(10_000 / unit.length)).slice(0, 10_000);
+      const before = cpuMs();
+      run(input);
+      expect(cpuMs() - before).toBeLessThan(250);
+    }
+  });
+});

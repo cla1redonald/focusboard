@@ -242,7 +242,8 @@ describe("weekday dates", () => {
     // 2026-12-29 and 2027-01-05 are both Tuesdays.
     expect(doubtWeekdayDates([clear("2026-12-29")], text, TODAY)[0].confidence).toBe(0.5);
     expect(doubtWeekdayDates([clear("2027-01-05")], text, TODAY)[0].confidence).toBe(0.5);
-    expect(doubtWeekdayDates([clear("2027-01-05")], "Next, book the dentist for Tuesday", TODAY)[0].confidence).toBe(0.9);
+    // Held since "next" counts wherever it stands. It used to stay clear.
+    expect(doubtWeekdayDates([clear("2027-01-05")], "Next, book the dentist for Tuesday", TODAY)[0].confidence).toBe(0.5);
     expect(doubtWeekdayDates([clear(undefined)], text, TODAY)[0].confidence).toBe(0.9);
     // A date written out settles it.
     expect(doubtWeekdayDates([clear("2027-01-05")], "book the dentist for next Tuesday, 5 January", TODAY)[0].confidence).toBe(0.9);
@@ -408,5 +409,95 @@ describe("short weekday names, and 'next' beside other dates", () => {
     ["Send the report next Tuesday. The last one went out on 3 December", "2026-12-29"],
   ])("marks unsure whichever week was chosen: %s", (text, due) => {
     expect(confidence(text, due)).toBe(0.5);
+  });
+});
+
+// From the third review of pull request 98. Each phrase was tried against a
+// list of "next" patterns and got through, so the rule is no longer about
+// phrases: a weekday, and any word that moves the week, anywhere in the text.
+describe("words that move a weekday to another week", () => {
+  const confidence = (text: string, dueDate: string) =>
+    doubtWeekdayDates([{ id: "s1", title: "Call the plumber", confidence: 0.9, parsed: true, dueDate }], text, TODAY)[0].confidence;
+  const NEAREST = { tue: "2026-12-29", fri: "2027-01-01", sat: "2027-01-02" };
+
+  it.each<[string, string]>([
+    ["Report on Tuesday next week", NEAREST.tue],
+    ["next week Tuesday, send the report", NEAREST.tue],
+    ["Send it a week on Friday", NEAREST.fri],
+    ["Send it Friday week", NEAREST.fri],
+    ["Send it the Friday after next", NEAREST.fri],
+    ["Send it the following Friday", NEAREST.fri],
+    ["Send it Friday fortnight", NEAREST.fri],
+    ["In two weeks, on Friday, send it", NEAREST.fri],
+    ["Send it 2wks Friday", NEAREST.fri],
+    ["Send it the week after, Friday", NEAREST.fri],
+    ["Every other Friday send the figures", NEAREST.fri],
+    ["Send it on the second Friday of the month", NEAREST.fri],
+    ["call Sam nxt sat", NEAREST.sat],
+    ["call Sam next *Sat*", NEAREST.sat],
+    ["call Sam *next* Sat", NEAREST.sat],
+    ["call Sam next (Sat)", NEAREST.sat],
+    ["call Sam next-Sat", NEAREST.sat],
+    ["call Sam _next_ _Sat_", NEAREST.sat],
+    ["call Sam NEXT\u00a0SAT", NEAREST.sat],
+    ["call Sam next\nSat", NEAREST.sat],
+    ["call Sam sat_next", NEAREST.sat],
+  ])("holds the nearer date for: %s", (text, due) => {
+    expect(confidence(text, due)).toBe(0.5);
+  });
+
+  it("reads a weekday with marks or digits against it", () => {
+    expect(confidence("_Sat_ call Sam", "2026-12-31")).toBe(0.5);
+    expect(confidence("_Sat_ call Sam", NEAREST.sat)).toBe(0.9);
+    expect(confidence("__Friday__ call Sam", "2026-12-31")).toBe(0.5);
+    expect(confidence("Sat27 call Sam", "2026-12-31")).toBe(0.5);
+  });
+
+  it("keeps a plain weekday clear, and does not find a weekday inside a word", () => {
+    expect(confidence("send it by Friday", NEAREST.fri)).toBe(0.9);
+    expect(confidence("send the weekly figures by Friday", NEAREST.fri)).toBe(0.9);
+    expect(confidence("send the context to the afternoon crew by Friday", NEAREST.fri)).toBe(0.9);
+    expect(confidence("\u00e9sat next month", "2026-12-31")).toBe(0.9);
+    expect(confidence("finish it next week", "2026-12-31")).toBe(0.9);
+  });
+
+  it("still trusts a date the text writes out", () => {
+    expect(confidence("Friday week, 8 January, send it", "2027-01-08")).toBe(0.9);
+  });
+
+  it("reads 10,000 crafted characters quickly", () => {
+    for (const piece of ["next ", "nex", "_sat_", "sat", "week-", "fortnigh", "saturda ", "\u00e9", "after sat ", "_"]) {
+      const text = piece.repeat(Math.ceil(10_000 / piece.length));
+      const start = process.cpuUsage();
+      confidence(text, "2026-12-31");
+      const used = process.cpuUsage(start);
+      expect((used.user + used.system) / 1000).toBeLessThan(250);
+    }
+  });
+
+  it("is given the day the caller says it is, not the server's own", async () => {
+    // "tomorrow" is the only thing that can clear this date, and only if the
+    // check counts from the caller's day. 2031-03-04 is a Tuesday.
+    const reply = { is_task: true, tasks: [task({ due_date: "2031-03-05" })] };
+    const create = vi.fn(async () => ({ stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify(reply) }] }));
+    const result = await extractSuggestions({ messages: { create } } as never, {
+      source: "slack",
+      text: "send the agenda tomorrow, not Friday",
+      today: "2031-03-04",
+    });
+    expect(result).toMatchObject({ ok: true, suggestions: [{ dueDate: "2031-03-05", confidence: 0.9 }] });
+  });
+});
+
+describe("cuts after secrets are removed", () => {
+  it("never cuts a title or a note through the words left for a secret", () => {
+    const key = "AK" + "IA" + "ABCDEFGHIJKLMNOP";
+    const result = validateExtraction({
+      is_task: true,
+      tasks: [task({ title: `${"b".repeat(185)} ${key}`, notes: `${"b".repeat(480)} ${key}` })],
+    });
+    if (!result.ok) throw new Error("rejected");
+    expect(result.suggestions[0].title).toMatch(/^b{185} ?\u2026$/);
+    expect(result.suggestions[0].notes).toMatch(/^b{480} ?\u2026$/);
   });
 });

@@ -65,13 +65,20 @@ function cleanString(value: unknown, max: number): string {
 /**
  * Cut text to a length without leaving half of a character behind. Emoji and
  * some other characters are stored as two units; a cut between them leaves a
- * unit that the database refuses, and the whole write fails.
+ * unit that the database refuses, and the whole write fails. The note left in
+ * place of a secret is not cut through either: the cut moves to before it.
  */
 export function cutText(value: string, max: number): string {
   if (value.length <= max) return value;
   let end = Math.max(0, max);
   const last = value.charCodeAt(end - 1);
   if (last >= 0xd800 && last <= 0xdbff) end--;
+  for (const note of NOTES) {
+    // Only a note that starts before the cut and ends after it fits in this stretch.
+    const from = Math.max(0, end - note.length + 1);
+    const at = value.slice(from, end + note.length - 1).indexOf(note);
+    if (at >= 0) end = from + at;
+  }
   return value.slice(0, end);
 }
 
@@ -250,57 +257,96 @@ export function matchIgnore(settings: CaptureSettings, source: CaptureSource, me
 
 const SECRET_NOTE = "[removed: looked like a secret]";
 const CARD_NOTE = "[removed: looked like a card number]";
+const NOTES = [SECRET_NOTE, CARD_NOTE];
 
 // Every repeat below has an upper bound, so the time taken grows in step with
 // the length of the text however it is written. Without one, text made to look
 // like the start of a token over and over ("-eyJ-eyJ-eyJ...") is read again
 // from each start to the end, which takes minutes for a megabyte.
 //
-// The bounds must not leave part of a secret behind either. A capture is cut
-// to 10,000 characters before it is searched (MAX_CONTENT in the API), so a
-// pattern that cannot fail once it has started reads up to 10,000: whatever
-// fits in a capture goes whole. Only two bounds are lower, because raising
-// them would bring the slow case back: the first part of a token (2,048), and
-// a key block (16,384, already past the limit). A token with a longer first
-// part is caught by the pattern after it.
+// The bounds must not leave part of a secret behind either. At most
+// 20,400 characters of a capture are searched (see redactAndCut), so a pattern
+// that cannot fail once it has started reads up to 32,768: whatever is searched
+// goes whole. Only the first part of a token has a lower bound (2,048), because
+// raising it would bring the slow case back. A token with a longer first part
+// is caught by the pattern after it.
 const SECRET_PATTERNS: RegExp[] = [
   // A key block to its end marker, or to the end of the text when it has none.
   // Past the bound with neither in reach, the bounded stretch is still removed.
-  /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----(?:[\s\S]{0,16384}?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)|[\s\S]{0,16384})/g,
-  /\beyJ[A-Za-z0-9_-]{10,2048}\.[A-Za-z0-9_-]{10,10000}\.[A-Za-z0-9_-]{6,10000}/g,
+  /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----(?:[\s\S]{0,32768}?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)|[\s\S]{0,32768})/g,
+  /\beyJ[A-Za-z0-9_-]{10,2048}\.[A-Za-z0-9_-]{10,32768}\.[A-Za-z0-9_-]{6,32768}/g,
   // What the pattern above cannot read: a token whose first part is longer
   // than its bound. Any unbroken run this long that starts like a token goes.
-  /\beyJ[A-Za-z0-9_.-]{2048,10000}/g,
-  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{20,10000}/g,
-  /\b[srp]k_(?:live|test)_[A-Za-z0-9]{16,10000}/g,
-  /\bgh[pousr]_[A-Za-z0-9]{30,10000}/g,
-  /\bgithub_pat_[A-Za-z0-9_]{30,10000}/g,
-  /\bxox[abeprs]-[A-Za-z0-9-]{10,10000}/g,
+  /\beyJ[A-Za-z0-9_.-]{2048,32768}/g,
+  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{20,32768}/g,
+  /\b[srp]k_(?:live|test)_[A-Za-z0-9]{16,32768}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{30,32768}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{30,32768}/g,
+  /\bxox[abeprs]-[A-Za-z0-9-]{10,32768}/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
-  /\bAIza[0-9A-Za-z_-]{30,10000}/g,
-  /\bfb_(?:pat|oat|ort)_[A-Za-z0-9_-]{16,10000}/g,
-  /\bwhsec_[A-Za-z0-9+/=_-]{16,10000}/g,
+  /\bAIza[0-9A-Za-z_-]{30,32768}/g,
+  /\bfb_(?:pat|oat|ort)_[A-Za-z0-9_-]{16,32768}/g,
+  /\bwhsec_[A-Za-z0-9+/=_-]{16,32768}/g,
 ];
 
 // A value after a label: in quotes (which may then hold spaces, on one line),
-// or an unbroken run. Every repeat is bounded, as above.
-const VALUE = String.raw`(?:(?<q>["'])(?<quoted>[^\s"']{1,10000}|[^"'\n]{1,200})\k<q>|(?<bare>[^\s"']{1,10000}))`;
+// or an unbroken run. A quote may be escaped, as in JSON held in a JSON string.
+// A quoted value the text ends inside counts too: its closing quote was cut
+// off. Every repeat is bounded, as above. Read from one fixed position only.
+const VALUE =
+  /(?:(?<q>\\{0,4}["'])(?<quoted>[^\s"']{1,32768}|[^"'\n]{1,200})(?:\k<q>|$)|(?<bare>[^\s"']{1,32768}))/y;
+
+// The two patterns below match a label and its separator, never the value. The
+// search goes on right after the separator unless the value is removed, so a
+// harmless label cannot hide a secret named inside its own value, as in
+// "Note: DB_PASSWORD=..." or a web address with several parameters.
 
 // "password: hunter2" and "the password is hunter2" keep the label and lose the
 // value. The value must look like a credential (a digit, or long) so "token:
 // please resend" and "the password is changing" are left alone.
-const LABELLED_SECRET = new RegExp(
-  String.raw`\b(?<label>pass(?:word|wd|code|phrase)?|pwd|secret|api[ _-]?key|(?:access|auth|bearer|refresh)[ _-]?token|token)\b(?<sep>\s{0,40}[:=]\s{0,40}|\s{1,5}(?:is|was)\s{1,5})${VALUE}`,
-  "gi"
-);
+const LABEL =
+  /\b(?<name>pass(?:word|wd|code|phrase)?|pwd|secret|api[ _-]?key|(?:access|auth|bearer|refresh)[ _-]?token|token)\b(?:\s{0,40}[:=]\s{0,40}|\s{1,5}(?:is|was)\s{1,5})/gi;
 
 // The same for a label written as a name in a config file, an environment
 // variable or JSON: DB_PASSWORD=..., client_secret: ..., "apiKey": "...".
 // A word edge is no use here, because an underscore is not one.
-const NAMED_SECRET = new RegExp(
-  String.raw`(?<before>^|[^A-Za-z0-9_.-])(?<kq>["']?)(?<name>[A-Za-z][A-Za-z0-9_.-]{1,80})\k<kq>(?<sep>\s{0,40}[:=]\s{0,40})${VALUE}`,
-  "g"
-);
+const CONFIG_NAME =
+  /(?<kq>\\{0,4}["'])?(?<![A-Za-z0-9_.-])(?<name>[A-Za-z0-9_.-]{2,81})\k<kq>(?<sep>\s{0,40}[:=]\s{0,40})/g;
+
+type LabelGroups = { name: string; kq?: string; sep?: string };
+
+/**
+ * Replace the values that follow a label, where isSecret says the value is one.
+ * A label that names no secret is passed over before its value is read: reading
+ * on from every "a:" in "a:a:a:..." would be slow.
+ */
+function removeLabelled(
+  text: string,
+  label: RegExp,
+  mayHold: (name: string) => boolean,
+  isSecret: (label: LabelGroups, value: string) => boolean
+): { text: string; removed: number } {
+  let removed = 0;
+  let out = "";
+  let copied = 0;
+  label.lastIndex = 0;
+  for (let found = label.exec(text); found; found = label.exec(text)) {
+    const names = found.groups as LabelGroups;
+    if (!mayHold(names.name)) continue;
+    const at = label.lastIndex;
+    VALUE.lastIndex = at;
+    const value = VALUE.exec(text)?.groups;
+    if (!value) continue;
+    const start = at + (value.q ?? "").length;
+    if (NOTES.some((note) => text.startsWith(note, start))) continue;
+    if (!isSecret(names, value.quoted ?? value.bare)) continue;
+    out += text.slice(copied, at) + SECRET_NOTE;
+    copied = VALUE.lastIndex;
+    label.lastIndex = copied;
+    removed++;
+  }
+  return { text: out + text.slice(copied), removed };
+}
 
 const SECRET_WORDS = new Set([
   "password",
@@ -343,7 +389,8 @@ function isTokenLimit(name: string, value: string): boolean {
 const AUTH_HEADER = /\b(authorization\s{0,5}[:=]\s{0,5}["']?(?:bearer|basic|token)\s{1,5})([^\s"',;]{6,10000})/gi;
 const BEARER = /\b(Bearer\s{1,5})([A-Za-z0-9._~+/=-]{20,10000})/g;
 // The password in scheme://user:password@host.
-const URL_PASSWORD = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:@/]{1,200}:)([^\s@/]{1,1000})@/gi;
+// The user name may be empty, as in redis://:password@host.
+const URL_PASSWORD = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:@/]{0,200}:)([^\s@/]{1,1000})@/gi;
 // A one-time code after the words that name it. These stop working in minutes
 // and are of no use in a task. A PIN or a door code is not touched: that is
 // something she may have meant to keep.
@@ -406,27 +453,20 @@ export function redactSecrets(input: string): { text: string; removed: number } 
   text = text.replace(AUTH_HEADER, (_whole, label: string) => note(label));
   text = text.replace(BEARER, (_whole, label: string) => note(label));
   text = text.replace(URL_PASSWORD, (_whole, start: string) => `${note(start)}@`);
-  type Groups = { label?: string; before?: string; kq?: string; name?: string; sep: string; quoted?: string; bare?: string };
-  const groupsOf = (args: unknown[]) => args[args.length - 1] as Groups;
   // In ordinary writing the value has to look like a credential.
   const looksSecret = (value: string) => value.length >= 6 && (/\d/.test(value) || value.length >= 16);
-  text = text.replace(LABELLED_SECRET, (whole: string, ...args: unknown[]) => {
-    const g = groupsOf(args);
-    const value = g.quoted ?? g.bare ?? "";
-    if (value.startsWith("[removed") || !looksSecret(value)) return whole;
-    return note(`${g.label}${g.sep}`);
-  });
-  text = text.replace(NAMED_SECRET, (whole: string, ...args: unknown[]) => {
-    const g = groupsOf(args);
-    const name = g.name ?? "";
-    const value = g.quoted ?? g.bare ?? "";
-    if (value.startsWith("[removed") || !namesSecret(name) || isTokenLimit(name, value)) return whole;
+  const labelled = removeLabelled(text, LABEL, () => true, (_label, value) => looksSecret(value));
+  const named = removeLabelled(labelled.text, CONFIG_NAME, namesSecret, ({ name, kq, sep }, value) => {
+    if (isTokenLimit(name, value)) return false;
+    // Only the start of a nested object or list: what is inside has its own names.
+    if (/^[{[(]{1,20}$/.test(value)) return false;
     // Written the way a machine reads it (NAME=value, an all-capitals name, or
     // a quoted key), the value is a credential whatever it looks like.
-    const machine = g.kq !== "" || g.sep === "=" || (/^[A-Z0-9_]+$/.test(name) && name.includes("_"));
-    if (!machine && !looksSecret(value)) return whole;
-    return note(`${g.before}${g.kq}${name}${g.kq}${g.sep}`);
+    const machine = Boolean(kq) || sep === "=" || (/^[A-Z0-9_]+$/.test(name) && name.includes("_"));
+    return machine || looksSecret(value);
   });
+  removed += labelled.removed + named.removed;
+  text = named.text;
   text = text.replace(ONE_TIME_CODE, (_whole, label: string) => note(label));
   text = text.replace(/\b\d(?:[ -]?\d){12,18}\b/g, (candidate) => {
     const digits = candidate.replace(/[ -]/g, "");
@@ -435,6 +475,43 @@ export function redactSecrets(input: string): { text: string; removed: number } 
     return CARD_NOTE;
   });
   return { text, removed };
+}
+
+/** The longest unbroken run followed past the limit, so a secret is seen whole. */
+const MAX_RUN = 10_000;
+/** Longer than a secret with spaces in it can be: a quoted phrase with its label, or a card number in groups. */
+const SPACED = 400;
+
+/**
+ * Remove secrets, then cut to a length: the only safe order. Cut first, and a
+ * key that lies across the limit is halved, no longer looks like one, and its
+ * first half is stored.
+ *
+ * Text from outside can be megabytes long, so only the part that can matter is
+ * searched: the limit, SPACED more characters, and on to the end of the word
+ * there (up to MAX_RUN). What is searched is at most max + 10,400 characters,
+ * inside the reach of every pattern above for the limits in use (10,000 at most).
+ */
+export function redactAndCut(input: string, max: number): { text: string; removed: number } {
+  let end = Math.min(input.length, max + SPACED);
+  const stop = Math.min(input.length, end + MAX_RUN);
+  while (end < stop && input.charCodeAt(end) > 32) end++;
+  const redacted = redactSecrets(input.slice(0, end));
+  let text = redacted.text;
+  if (end < input.length) {
+    // Something with spaces in it may be halved at the end of what was
+    // searched, and removals before it can bring it inside the limit. So the
+    // last stretch is dropped, back to the last note if there is one in it.
+    const tail = Math.max(0, text.length - SPACED);
+    text = text.slice(0, Math.max(tail, ...NOTES.map((note) => {
+      const at = text.lastIndexOf(note);
+      return at < 0 ? 0 : at + note.length;
+    })));
+  }
+  text = cutText(text, max);
+  // What was found past the limit was cut off, not replaced: it is not counted.
+  const kept = NOTES.reduce((sum, note) => sum + text.split(note).length - 1, 0);
+  return { text, removed: Math.min(redacted.removed, kept) };
 }
 
 // ── Suggestions ────────────────────────────────────────────────────────────────

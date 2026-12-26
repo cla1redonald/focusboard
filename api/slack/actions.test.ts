@@ -300,6 +300,29 @@ describe("Slack message action", () => {
     expect((await processCalls()).map((c) => c.allow_auto_add)).toEqual([false, false]);
   });
 
+  // From the security review of pull request 98.
+  it("records that the owner's own message may be added, and nobody else's", async () => {
+    await post(action());
+    expect(queue()[0].raw_metadata).toMatchObject({ fb_may_add: true });
+    await post(action({ user: { id: "U0OTHER001", username: "someone" }, message: { text: "Another one", ts: "2" } }));
+    expect(queue()[1].raw_metadata).not.toHaveProperty("fb_may_add");
+  });
+
+  it("keeps a stored message with no record review only, even when the owner repeats it", async () => {
+    await post(action());
+    queue()[0].raw_metadata = { channel: "ops" };
+    queue()[0].created_at = new Date(Date.now() - 10 * 60_000).toISOString();
+    await post(action());
+    expect((await processCalls()).map((c) => c.allow_auto_add)).toEqual([true, false]);
+  });
+
+  it("does not cut the reply through the words left for a secret", async () => {
+    const key = ["sk", "ant", "z9y8x7w6v5u4t3s2r1q0p9o8"].join("-");
+    const out = await post(action({ message: { text: `${"b".repeat(60)} ${key}`, ts: "1" } }));
+    expect(String(out.body.text)).not.toContain("[rem");
+    expect(JSON.stringify([out.body, queue()])).not.toContain("sk-");
+  });
+
   it("treats a message of characters that cannot be stored as empty", async () => {
     const out = await post(action({ message: { text: "\u0000", ts: "1" } }));
     expect(out.body.text).toBe("Nothing to capture: the message had no text.");

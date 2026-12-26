@@ -78,7 +78,9 @@ export async function stuckCapture(
     if (!row || (row.status !== "pending" && row.status !== "processing")) return null;
     const created = Date.parse(row.created_at ?? "");
     if (!Number.isFinite(created) || nowMs - created <= STUCK_AFTER_MS) return null;
-    return { mayAdd: row.raw_metadata?.fb_review_only !== true };
+    // Only the server's own record counts. A row without one (stored before the
+    // record existed, or by a route that does not set it) is review only.
+    return { mayAdd: row.raw_metadata?.fb_may_add === true };
   } catch {
     return null;
   }

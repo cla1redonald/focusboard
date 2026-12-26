@@ -572,6 +572,7 @@ describe("metadata keys that change when they are cleaned", () => {
     ["half a character before the prefix", "\ud800fb_skip"],
     ["the other half inside capitals", "FB\udc00_mode"],
     ["the marker for a review only caller", "fb_review_only\u0000"],
+    ["the marker for a caller that may add", "fb_may\u0000_add"],
   ])("does not let a marker through with %s", (_what, key) => {
     expect(cleanMetadata({ [key]: "digest", channel: "ops" })).toEqual({ channel: "ops" });
   });

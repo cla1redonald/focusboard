@@ -3,7 +3,7 @@ import { createClient } from "@supabase/supabase-js";
 import { createHmac, timingSafeEqual, createHash } from "crypto";
 import { waitUntil } from "@vercel/functions";
 import { loadCaptureSettings, prepareCapture } from "../_lib/capture-intake.js";
-import { storableText } from "../../src/app/captureRules.js";
+import { cutText, storableText } from "../../src/app/captureRules.js";
 import { captureProcessUrl } from "../_lib/own-address.js";
 import { stuckCapture, triggerProcessing } from "../_lib/capture-trigger.js";
 
@@ -162,7 +162,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     source: "slack",
     content: text,
     metadata,
-    reviewOnly: !fromOwner,
+    mayAdd: fromOwner,
     now: new Date().toISOString(),
   });
   const content = prepared.row.raw_content;
@@ -248,7 +248,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   // Slack shows this confirmation to the user who triggered the action.
-  const preview = content.length > 80 ? content.slice(0, 77) + "…" : content;
+  const preview = content.length > 80 ? cutText(content, 77) + "…" : content;
   res.status(200).json({
     response_type: "ephemeral",
     text: `✓ Captured to FocusBoard: "${preview}"`,

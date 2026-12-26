@@ -217,10 +217,13 @@ stored or sent, and the removed text is not kept. That covers:
   "secret" or "api key", whether the label is followed by a colon, an equals
   sign, or the words "is" or "was". A value in quotes may hold spaces,
 - a value given to a setting whose name ends in one of those words, as in
-  `DB_PASSWORD=...`, `"clientSecret": "..."` or `stripe.api_key = ...`. A plain
-  count given to a limit, as in `max_token=4096`, is kept,
+  `DB_PASSWORD=...`, `"clientSecret": "..."` or `stripe.api_key = ...`. It is
+  found wherever it stands: after another label ("Note: DB_PASSWORD=..."),
+  among the parameters of a web address, or inside nested JSON. A plain count
+  given to a limit, as in `max_token=4096`, is kept,
 - the value of an `Authorization` header and a long `Bearer` token,
-- the password in an address of the form `scheme://user:password@host`,
+- the password in an address of the form `scheme://user:password@host`, with or
+  without a user name,
 - a one-time code: 4 to 8 digits after "verification code", "security code",
   "login code", "one-time code", "2FA code" or "OTP".
 
@@ -229,6 +232,11 @@ code (they look like any other short number and are often the task itself), a
 booking or order confirmation code, and a secret written with no label and no
 known shape. The same removal is applied to every string in the metadata, at
 any depth, and to an item a caller has already split.
+
+Secrets are removed before text is cut to its length limit, on every route. Cut
+first, and a key that lies across the limit is halved, no longer looks like a
+key, and part of it is stored. A cut that would fall inside "[removed: looked
+like a secret]" moves to before it.
 
 A long number is removed as a
 card number only when it starts and is sized like a payment card (Visa,
@@ -249,9 +257,15 @@ a word that may be a weekday, a due date stays clear only if the text gives
 that date itself ("27 December", "2026-12-27"), or it is the "today" or
 "tomorrow" the text names, or it falls on a weekday the text names. Any other
 date is kept for you to see, but the suggestion is marked unsure, so Add when
-clear never puts it on the board. "Next" before a weekday can mean either of
-two weeks, so "next Tuesday" is always marked unsure unless the text also
-writes out the date that was chosen.
+clear never puts it on the board.
+
+When the text names a weekday and also holds, anywhere, a word that can move it
+to another week, every date the text does not write out is marked unsure. The
+words are next, nxt, following, after, week, wk, fortnight, days, month, other,
+alternate, later, subsequent, second, third, fourth and last (and their
+plurals). That covers "next Tuesday", "Friday week", "a week on Friday" and "the
+Friday after next" without a rule for each. It also holds "send it after lunch
+on Friday", on purpose: that costs one tap.
 
 "Sat", "sun" and "wed" always count as possible weekdays, in capitals or not.
 That means a text with "we sat down" or "sun cream" in it can be held for
@@ -271,7 +285,9 @@ Friday.
   died and something triggers it again after 15 minutes. Nothing retries it on
   a timer. A capture picked up through a repeat can have cards added for you
   only when both the first sender and the one repeating it are allowed to (see
-  "A mode for each source"). A capture an API token sent first always waits.
+  "A mode for each source"). The server records on the capture that its sender
+  may add. A capture with no such record always waits: one an API token sent
+  first, or one stored before the record existed.
 - Add when clear checks that you have not dismissed the capture before each
   card it adds. A dismissal that lands in the instant between that check and
   the card being added is missed, and the card is added. The undo is to delete

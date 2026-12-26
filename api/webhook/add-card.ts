@@ -9,7 +9,7 @@ import {
   DEFAULT_TAG_CATEGORIES,
   DEFAULT_TAGS,
 } from "../../src/app/defaults.js";
-import { cutText, modeFor, redactSecrets, storableText } from "../../src/app/captureRules.js";
+import { modeFor, redactAndCut, storableText } from "../../src/app/captureRules.js";
 import { defaultColumnId, loadCaptureSettings, prepareCapture } from "../_lib/capture-intake.js";
 import { setCorsHeaders, handlePreflight } from "../_lib/cors.js";
 
@@ -90,14 +90,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (typeof title !== "string" || !title.trim()) {
       return res.status(400).json({ error: "Title is required" });
     }
-    // Cut between characters, and without what the database refuses.
+    // Without what the database refuses, and with secrets removed before the
+    // cut: a key cut in half no longer looks like one.
     const clean = (value: string, max: number) =>
-      redactSecrets(cutText(storableText(value).replace(/\s+/g, " ").trim(), max)).text;
+      redactAndCut(storableText(value).replace(/\s+/g, " ").trim(), max).text;
     const cleanTitle = clean(title, MAX_TITLE) || "Untitled";
     const lane: SwimlaneId = swimlane === "personal" ? "personal" : "work";
     // The label goes onto the card, so it gets the same treatment as the title.
     const via = typeof source === "string" && source.trim() ? clean(source, 80) : undefined;
-    const wantedColumn = typeof column === "string" && column.trim() ? column.trim().slice(0, 64) : undefined;
+    const wantedColumn = typeof column === "string" && column.trim() ? clean(column, 64) : undefined;
 
     // Get user ID
     const userId = process.env.FOCUSBOARD_USER_ID;

@@ -14,12 +14,18 @@ const HOST = "focusboard.roami.help";
 const PAT = "Bearer fb_pat_" + "t".repeat(12);
 
 let db: FakeDb;
+let signedIn = false;
 let patScopes: string[] = ["capture:read", "capture:write"];
 
 vi.mock("@supabase/supabase-js", () => ({
   createClient: () => ({
     ...db.client(),
-    auth: { getUser: async () => ({ data: { user: null }, error: { message: "no session" } }) },
+    auth: {
+      getUser: async () =>
+        signedIn
+          ? { data: { user: { id: "11111111-1111-4111-8111-111111111111" } }, error: null }
+          : { data: { user: null }, error: { message: "no session" } },
+    },
   }),
 }));
 vi.mock("@vercel/functions", () => ({ waitUntil: vi.fn() }));
@@ -77,6 +83,7 @@ const queue = () => db.rows("capture_queue");
 
 beforeEach(() => {
   vi.clearAllMocks();
+  signedIn = false;
   patScopes = ["capture:read", "capture:write"];
   vi.stubEnv("SUPABASE_URL", "http://localhost");
   vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", "placeholder");
@@ -148,7 +155,7 @@ describe("POST /api/capture: what a capture becomes", () => {
   it("does not let the caller mark its own capture as a digest or as skipped", async () => {
     await post({ content: "Do the thing", source: "email", metadata: { fb_mode: "digest", fb_skip: "ignored" } });
     expect(queue()[0].status).toBe("pending");
-    expect(queue()[0].raw_metadata).toEqual({});
+    expect(queue()[0].raw_metadata).toEqual({ fb_may_add: true });
   });
 
   it("removes secret-looking text before the capture is stored", async () => {
@@ -627,9 +634,9 @@ describe("fixes after live testing", () => {
       expect((await processCalls()).map((c) => c.allow_auto_add)).toEqual([true, false]);
     });
 
-    it("does not let an agent overwrite or crowd out the review only mark", async () => {
+    it("does not let an agent overwrite or crowd out the record of who may add", async () => {
       for (const metadata of [
-        { fb_review_only: false, "\u0000fb_review_only": false },
+        { fb_may_add: true, "\u0000fb_may_add": true, fb_review_only: false },
         { blob: "x".repeat(6000) },
       ]) {
         db.tables.capture_queue = [];
@@ -639,7 +646,7 @@ describe("fixes after live testing", () => {
         const message = { content: "Send the agenda", source: "email", source_id: "m1", metadata };
         await post({ ...message, secret: undefined }, { Authorization: PAT });
         expect(queue()).toHaveLength(1);
-        expect(queue()[0].raw_metadata).toEqual({ fb_review_only: true });
+        expect(queue()[0].raw_metadata).toEqual({});
         queue()[0].created_at = new Date(Date.now() - 10 * 60_000).toISOString();
         await post(message);
         expect((await processCalls()).map((c) => c.allow_auto_add)).toEqual([false, false]);
@@ -654,5 +661,98 @@ describe("fixes after live testing", () => {
       await post({ content: "Send the agenda", source: "email", source_id: "m1" });
       expect(await processCalls()).toHaveLength(1);
     });
+  });
+});
+
+// From the security review of pull request 98: a stored capture with no marker
+// was treated as one that may be added without review.
+describe("the permission to add, kept with a capture", () => {
+  const message = { content: "Send the agenda", source: "email", source_id: "m1" };
+  const age = () => { queue()[0].created_at = new Date(Date.now() - 10 * 60_000).toISOString(); };
+  const allowed = async () => (await processCalls()).map((c) => c.allow_auto_add);
+
+  it("is recorded for the webhook secret, whatever source it names", async () => {
+    await post(message);
+    expect(queue()[0].raw_metadata).toEqual({ fb_may_add: true });
+    age();
+    await post(message);
+    expect(await allowed()).toEqual([true, true]);
+  });
+
+  it("is recorded for a signed-in session", async () => {
+    signedIn = true;
+    const session = { ...message, secret: undefined };
+    const headers = { Authorization: "Bearer session-value" };
+    await post(session, headers);
+    expect(queue()[0].raw_metadata).toEqual({ fb_may_add: true });
+    age();
+    await post(session, headers);
+    expect(await allowed()).toEqual([true, true]);
+  });
+
+  it("is refused for a stored capture with no marker, such as one from before this change", async () => {
+    for (const stored of [{}, null, { fb_may_add: false }, { fb_may_add: "true" }, { fb_may_add: 1 }]) {
+      db.tables.capture_queue = [];
+      fetchSpy.mockClear();
+      const { waitUntil } = await import("@vercel/functions");
+      vi.mocked(waitUntil).mockClear();
+      await post(message);
+      queue()[0].raw_metadata = stored;
+      age();
+      await post(message);
+      expect(await allowed()).toEqual([true, false]);
+    }
+  });
+
+  it("cannot be forged by an agent token, at the top level", async () => {
+    for (const metadata of [{ fb_may_add: true }, { "\u0000fb_may_add": true }, { FB_MAY_ADD: true }, { "fb_may_add\ud800": true }]) {
+      db.tables.capture_queue = [];
+      fetchSpy.mockClear();
+      const { waitUntil } = await import("@vercel/functions");
+      vi.mocked(waitUntil).mockClear();
+      await post({ ...message, metadata, secret: undefined }, { Authorization: PAT });
+      expect(queue()[0].raw_metadata).toEqual({});
+      age();
+      await post(message);
+      expect(await allowed()).toEqual([false, false]);
+    }
+  });
+});
+
+describe("a secret that lies across a length limit", () => {
+  const key = ["sk", "ant", "z9y8x7w6v5u4t3s2r1q0p9o8"].join("-");
+  const batch = (content: string) =>
+    app.request("/api/capture/batch", {
+      method: "POST",
+      headers: { Authorization: PAT, "Content-Type": "application/json" },
+      body: JSON.stringify({ items: [{ content }] }),
+    });
+  /** No part of the key, and the note is whole or absent. */
+  const clean = () => {
+    const stored = JSON.stringify(queue());
+    expect(stored).not.toContain("sk-");
+    expect(stored.replaceAll("[removed: looked like a secret]", "")).not.toContain("[rem");
+  };
+
+  it("is not stored in part in the text", async () => {
+    for (const at of [9_970, 9_980, 9_990, 9_995]) {
+      await post({ content: `${"b".repeat(at)} ${key} and more` });
+      await batch(`${"b".repeat(at)} ${key} and more`);
+    }
+    expect(queue()).toHaveLength(8);
+    clean();
+  });
+
+  it("is not stored in part in a batch item's title or notes", async () => {
+    for (const at of [90, 100, 110, 115, 1_980, 1_990, 1_995]) {
+      expect((await batch(`${"b".repeat(at)} ${key} and more`)).status).toBe(201);
+    }
+    clean();
+  });
+
+  it("says in the row that something was removed from a batch item", async () => {
+    await batch(`Rotate ${key}`);
+    expect(queue()[0].raw_metadata).toEqual({ fb_redacted: 1 });
+    expect((queue()[0].parsed_cards as Row[])[0]).toMatchObject({ title: "Rotate [removed: looked like a secret]", parsed: false });
   });
 });

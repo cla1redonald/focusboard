@@ -66,7 +66,6 @@ import {
   type RepeatContext,
 } from "./capture-intake.js";
 import {
-  fallbackSuggestion,
   isDigestItem,
   normalizeTitle,
   openSuggestions,
@@ -537,7 +536,7 @@ app.post("/capture", async (c: Context<AuthEnv>) => {
     source: captureSource,
     content: content as string,
     metadata: metadataObj,
-    reviewOnly: !mayAdd,
+    mayAdd,
     now: new Date().toISOString(),
   });
 
@@ -1529,7 +1528,7 @@ app.post("/capture/batch", async (c: Context<AuthEnv>) => {
         source: item.source,
         content: item.content,
         metadata: {},
-        preparsed: fallbackSuggestion(item.content),
+        asWritten: true,
         now,
       });
       const labelled = prepared.outcome === "ready" && !isDigestItem(prepared.row) && prepared.row.parsed_cards;

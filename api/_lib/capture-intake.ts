@@ -18,6 +18,7 @@ import {
   normalizeTitle,
   openSuggestions,
   provenanceOf,
+  redactAndCut,
   redactSecrets,
   shouldExpire,
   similarTitle,
@@ -216,7 +217,7 @@ function cleanPreparsed(card: ParsedCaptureCard): ParsedCaptureCard {
   const text = (value: string) => redactSecrets(storableText(value)).text;
   const out: ParsedCaptureCard = { ...card, title: text(card.title) || "Captured item" };
   if (typeof card.notes === "string") out.notes = text(card.notes);
-  if (typeof card.suggestedColumn === "string") out.suggestedColumn = storableText(card.suggestedColumn);
+  if (typeof card.suggestedColumn === "string") out.suggestedColumn = text(card.suggestedColumn);
   if (Array.isArray(card.tags)) out.tags = card.tags.filter((t) => typeof t === "string").map(storableText);
   return out;
 }
@@ -237,17 +238,29 @@ export function prepareCapture(input: {
   metadata: unknown;
   preparsed?: ParsedCaptureCard;
   /**
-   * True when the caller may never have a card added without review. Recorded
-   * on a queued row (fb_review_only), so a repeat by someone else cannot widen it.
+   * True when the caller already split the text into items and this is one of
+   * them. The suggestion is built here, from the text after secrets are
+   * removed: built from the text as sent, its shorter title can hold half a key.
    */
-  reviewOnly?: boolean;
+  asWritten?: boolean;
+  /**
+   * True only when the caller is one that may have a card added without
+   * review. Recorded on a queued row (fb_may_add), so a repeat by someone else
+   * cannot widen it. Left out or false, nothing is recorded, and a row with no
+   * record is review only.
+   */
+  mayAdd?: boolean;
   now: string;
 }): PreparedCapture {
-  // Cut between characters, never through one, and take out what the database
-  // refuses (a NUL, half an emoji): either used to lose the whole capture.
-  const redacted = redactSecrets(storableText(cutText(input.content.trim(), MAX_CONTENT)));
+  // Take out what the database refuses (a NUL, half an emoji), then secrets,
+  // and only then cut, between characters and never through one.
+  const redacted = redactAndCut(storableText(input.content.trim()), MAX_CONTENT);
   const metadata = cleanMetadata(input.metadata);
-  const preparsed = input.preparsed ? cleanPreparsed(input.preparsed) : undefined;
+  const preparsed = input.preparsed
+    ? cleanPreparsed(input.preparsed)
+    : input.asWritten
+      ? fallbackSuggestion(redacted.text)
+      : undefined;
   if (redacted.removed > 0) metadata.fb_redacted = redacted.removed;
   const mode = modeFor(input.settings, input.source);
   const base = { source: input.source, raw_content: redacted.text };
@@ -304,7 +317,7 @@ export function prepareCapture(input: {
     mode,
     outcome: "queued",
     needsProcessing: true,
-    row: { ...base, status: "pending", raw_metadata: input.reviewOnly ? { ...metadata, fb_review_only: true } : metadata },
+    row: { ...base, status: "pending", raw_metadata: input.mayAdd === true ? { ...metadata, fb_may_add: true } : metadata },
   };
 }
 

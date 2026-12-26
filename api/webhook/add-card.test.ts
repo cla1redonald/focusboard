@@ -217,3 +217,36 @@ describe("POST /api/webhook/add-card", () => {
     expect(out.body).not.toHaveProperty("success");
   });
 });
+
+// From the security review of pull request 98: the title was cut to 500 before
+// secrets were removed, so half a key no longer looked like one and was stored.
+describe("a secret that lies across the length limit", () => {
+  const key = ["sk", "ant", "z9y8x7w6v5u4t3s2r1q0p9o8"].join("-");
+
+  it.each(["review", "digest", "off", "add"])("is not stored in part, or sent back, when Shortcut is on %s", async (mode) => {
+    setMode(mode);
+    for (const at of [470, 480, 490, 495]) {
+      const out = await call({ title: `${"b".repeat(at)} ${key}`, source: `${"c".repeat(at - 425)} ${key}`, column: key, secret: HOOK });
+      expect(out.status).toBe(200);
+      expect(JSON.stringify(out.body)).not.toContain("sk-");
+    }
+    const stored = JSON.stringify([queue(), db.rows("cards")]);
+    expect(stored).not.toContain("sk-");
+    // The note is whole or absent, never cut short.
+    expect(stored.replaceAll("[removed: looked like a secret]", "")).not.toContain("[rem");
+  });
+
+  it("keeps an ordinary long title up to the limit", async () => {
+    await call({ title: "b".repeat(900), secret: HOOK });
+    expect(queue()[0].raw_content).toBe("b".repeat(500));
+  });
+
+  // The webhook never leaves a capture waiting for the model, so nothing here
+  // can be handed to processing by a repeat, and no permission is recorded.
+  it.each(["review", "digest", "off", "add"])("leaves nothing waiting for the model on %s", async (mode) => {
+    setMode(mode);
+    await call({ title: "Order the name badges", secret: HOOK });
+    expect(queue().filter((r) => r.status === "pending" || r.status === "processing")).toEqual([]);
+    expect(JSON.stringify(queue())).not.toContain("fb_may_add");
+  });
+});
