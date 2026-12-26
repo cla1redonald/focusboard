@@ -42,6 +42,12 @@ export function FilterBar({
   }, [filter, onChange]);
 
   const hasActiveFilters = isFilterActive(filter);
+  // Search text is not a filter kind, so it never adds to the number
+  const filterKindCount =
+    (filter.columns.length > 0 ? 1 : 0) +
+    (filter.tags.length > 0 ? 1 : 0) +
+    (filter.dueDate !== "all" ? 1 : 0) +
+    (filter.hasBlocker !== null ? 1 : 0);
   const isFiltered = resultCount !== totalCount;
 
   const clearAllFilters = () => {
@@ -103,12 +109,9 @@ export function FilterBar({
         >
           <Filter size={14} />
           Filters
-          {hasActiveFilters && !filter.search && (
+          {filterKindCount > 0 && (
             <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500 text-xs text-white">
-              {(filter.columns.length > 0 ? 1 : 0) +
-                (filter.tags.length > 0 ? 1 : 0) +
-                (filter.dueDate !== "all" ? 1 : 0) +
-                (filter.hasBlocker !== null ? 1 : 0)}
+              {filterKindCount}
             </span>
           )}
         </button>
