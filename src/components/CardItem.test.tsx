@@ -44,9 +44,7 @@ vi.mock("./RelationshipPicker", () => ({
 // Mock urgency functions
 vi.mock("../app/urgency", () => ({
   getUrgencyLevel: vi.fn(() => "none"),
-  getUrgencyColor: vi.fn(() => "#10b981"),
   getUrgencyLabel: vi.fn(() => ""),
-  getUrgencyBackgroundColor: vi.fn(() => null),
 }));
 
 // Mock metrics functions
@@ -67,7 +65,7 @@ vi.mock("../app/utils", () => ({
   }),
 }));
 
-import { getUrgencyLevel, getUrgencyBackgroundColor } from "../app/urgency";
+import { getUrgencyLevel } from "../app/urgency";
 import { getCardAgeLevel, getCardAgeDays } from "../app/metrics";
 
 // Helper to create a test card
@@ -292,9 +290,11 @@ describe("CardItem", () => {
         <CardItem card={card} onOpen={mockOnOpen} showAgingIndicator={true} />
       );
 
-      // Should have an aging dot
-      const agingDot = document.querySelector(".bg-orange-500");
+      // Should have an aging dot, in a quiet colour
+      const agingDot = document.querySelector('[title="5 days since last update"]');
       expect(agingDot).toBeInTheDocument();
+      expect(agingDot?.className).toContain("bg-gray-400");
+      expect(agingDot?.className).not.toMatch(/red|rose|orange/);
     });
 
     it("should not show aging indicator when level is none", () => {
@@ -305,7 +305,7 @@ describe("CardItem", () => {
         <CardItem card={card} onOpen={mockOnOpen} showAgingIndicator={true} />
       );
 
-      const agingDot = document.querySelector(".bg-orange-500, .bg-gray-400, .bg-rose-500");
+      const agingDot = document.querySelector('[title$="days since last update"]');
       expect(agingDot).not.toBeInTheDocument();
     });
 
@@ -317,7 +317,7 @@ describe("CardItem", () => {
         <CardItem card={card} onOpen={mockOnOpen} showAgingIndicator={false} />
       );
 
-      const agingDot = document.querySelector(".bg-orange-500");
+      const agingDot = document.querySelector('[title$="days since last update"]');
       expect(agingDot).not.toBeInTheDocument();
     });
   });
@@ -336,6 +336,25 @@ describe("CardItem", () => {
 
       expect(screen.getByText(/Stale/)).toBeInTheDocument();
       expect(screen.getByText(/14 days/)).toBeInTheDocument();
+    });
+
+    it("should not show the aging dot beside the stale line", () => {
+      vi.mocked(getCardAgeLevel).mockReturnValue("red");
+      vi.mocked(getCardAgeDays).mockReturnValue(40);
+
+      const card = makeCard();
+      render(
+        <CardItem
+          card={card}
+          onOpen={mockOnOpen}
+          showAgingIndicator={true}
+          isStaleBacklog={true}
+          staleBacklogDays={40}
+        />
+      );
+
+      expect(screen.getByText(/Stale/)).toBeInTheDocument();
+      expect(document.querySelector('[title$="days since last update"]')).not.toBeInTheDocument();
     });
 
     it("should not show stale warning when isStaleBacklog is false", () => {
@@ -373,29 +392,31 @@ describe("CardItem", () => {
     });
   });
 
-  describe("Urgency background color", () => {
-    it("should apply urgency background color when set", () => {
-      vi.mocked(getUrgencyBackgroundColor).mockReturnValue("#fef2f2");
+  describe("Urgency styling", () => {
+    it("should not tint the card for any urgency level", () => {
+      for (const level of ["critical", "high", "medium", "low"] as const) {
+        vi.mocked(getUrgencyLevel).mockReturnValue(level);
 
-      const card = makeCard({ dueDate: "2024-01-01" });
-      const { container } = render(<CardItem card={card} onOpen={mockOnOpen} />);
+        const card = makeCard({ dueDate: "2024-01-01" });
+        const { container, unmount } = render(<CardItem card={card} onOpen={mockOnOpen} />);
 
-      const cardElement = container.firstChild as HTMLElement;
-      expect(cardElement.style.backgroundColor).toBe("rgb(254, 242, 242)");
+        const cardElement = container.firstChild as HTMLElement;
+        expect(cardElement.style.backgroundColor).toBe("");
+        expect(cardElement.className).toContain("bg-white");
+        unmount();
+      }
     });
 
-    it("should not apply urgency background when card has background image", () => {
-      vi.mocked(getUrgencyBackgroundColor).mockReturnValue("#fef2f2");
+    it("should show an overdue date in heavier quiet text, not red", () => {
+      vi.mocked(getUrgencyLevel).mockReturnValue("critical");
 
-      const card = makeCard({
-        dueDate: "2024-01-01",
-        backgroundImage: "https://images.unsplash.com/photo-123",
-      });
-      const { container } = render(<CardItem card={card} onOpen={mockOnOpen} />);
+      const card = makeCard({ dueDate: "2024-06-15" });
+      render(<CardItem card={card} onOpen={mockOnOpen} />);
 
-      const cardElement = container.firstChild as HTMLElement;
-      // Should not have urgency background when has image
-      expect(cardElement.style.backgroundColor).not.toBe("rgb(254, 242, 242)");
+      const dateRow = screen.getByText(/Jun.*15|15.*Jun/).parentElement as HTMLElement;
+      expect(dateRow.className).toContain("font-semibold");
+      expect(dateRow.className).not.toMatch(/red|rose/);
+      expect(dateRow.style.color).toBe("");
     });
   });
 

@@ -203,7 +203,7 @@ export function FocusSuggestionPanel({
                         </button>
                         <button
                           onClick={() => setDismissed((prev) => new Set([...prev, card.id]))}
-                          className="flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-gray-600 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+                          className="flex items-center gap-1.5 rounded-md border border-edge bg-white px-3 py-1.5 text-sm text-gray-600 hover:bg-gray-50 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
                         >
                           <XCircle size={14} />
                           Not now

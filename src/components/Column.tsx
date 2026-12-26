@@ -54,12 +54,14 @@ export const Column = React.memo(function Column({
 
   const [text, setText] = React.useState("");
 
-  const headerClass =
+  // Near or over the limit is said on the count, not by filling the whole header.
+  const headerClass = "border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800";
+  const countClass =
     headerState === "full"
-      ? "border-red-200 bg-red-50 dark:border-red-800 dark:bg-red-950"
+      ? "font-semibold text-red-600 dark:text-red-400"
       : headerState === "near"
-      ? "border-gray-300 bg-gray-50 dark:border-gray-600 dark:bg-gray-700"
-      : "border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800";
+      ? "font-semibold text-gray-900 dark:text-gray-100"
+      : "font-medium text-gray-600 dark:text-gray-300";
 
   const headerFocusClass =
     columnFocused && focusedCardIndex === null
@@ -78,7 +80,7 @@ export const Column = React.memo(function Column({
               const IconComponent = ICON_MAP[icon];
               if (IconComponent) {
                 return (
-                  <div className="flex h-6 w-6 items-center justify-center rounded-md bg-emerald-100 text-emerald-600 dark:bg-emerald-900/50 dark:text-emerald-400">
+                  <div className="flex h-6 w-6 items-center justify-center rounded-md bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300">
                     <IconComponent size={14} />
                   </div>
                 );
@@ -90,7 +92,9 @@ export const Column = React.memo(function Column({
               {title}
             </div>
           </div>
-          <div className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium text-gray-600 dark:bg-gray-700 dark:text-gray-300">
+          <div
+            className={`rounded-full bg-gray-100 px-2 py-0.5 text-xs tabular-nums dark:bg-gray-700 ${countClass}`}
+          >
             {countLabel}
           </div>
         </div>
@@ -141,7 +145,7 @@ export const Column = React.memo(function Column({
               onChange={(e) => setText(e.target.value)}
               placeholder={onAIAdd ? "Add card or describe with AI…" : "Add a card…"}
               data-column-input={id}
-              className="flex-1 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-900 outline-none transition placeholder:text-gray-400 focus:border-emerald-500 focus:bg-white focus:ring-2 focus:ring-emerald-500/20 dark:border-gray-600 dark:bg-gray-700 dark:text-white dark:placeholder:text-gray-500 dark:focus:bg-gray-700"
+              className="flex-1 rounded-lg border border-edge bg-gray-50 px-3 py-2 text-sm text-gray-900 outline-none transition placeholder:text-gray-400 focus:border-emerald-500 dark:focus:border-emerald-400 focus:bg-white focus:ring-2 focus:ring-emerald-500/20 dark:bg-gray-700 dark:text-white dark:placeholder:text-gray-500 dark:focus:bg-gray-700"
             />
             {onAIAdd && text.trim() && (
               <button

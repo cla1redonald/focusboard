@@ -104,7 +104,7 @@ export function SetPasswordPage({ onComplete }: Props) {
                 placeholder="Min 8 chars, uppercase, lowercase, number"
                 disabled={status === "loading"}
                 autoComplete="new-password"
-                className="w-full rounded-xl border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-3 text-gray-900 dark:text-white placeholder:text-gray-400 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-50"
+                className="w-full rounded-xl border border-edge bg-white dark:bg-gray-700 px-4 py-3 text-gray-900 dark:text-white placeholder:text-gray-400 outline-none transition focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-50"
                 autoFocus
               />
               <div className="mt-1 text-xs text-gray-500 dark:text-gray-400">
@@ -121,7 +121,7 @@ export function SetPasswordPage({ onComplete }: Props) {
                 placeholder="Enter password again"
                 disabled={status === "loading"}
                 autoComplete="new-password"
-                className="w-full rounded-xl border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-3 text-gray-900 dark:text-white placeholder:text-gray-400 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-50"
+                className="w-full rounded-xl border border-edge bg-white dark:bg-gray-700 px-4 py-3 text-gray-900 dark:text-white placeholder:text-gray-400 outline-none transition focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-50"
               />
 
               {status === "error" && (

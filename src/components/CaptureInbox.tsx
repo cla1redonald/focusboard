@@ -130,10 +130,10 @@ export function CaptureInbox({
         <div className="flex items-center justify-between mb-2">
           <div className="flex items-center gap-2">
             <span className="text-sm">{source.icon}</span>
-            <span className="text-[10px] font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400">
+            <span className="text-xs font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400">
               {source.label}
             </span>
-            <span className="text-[10px] text-gray-400 dark:text-gray-500">
+            <span className="text-xs text-gray-400 dark:text-gray-500">
               {formatRelativeTime(item.created_at)}
             </span>
           </div>
@@ -154,14 +154,14 @@ export function CaptureInbox({
               type="text"
               value={editTitle}
               onChange={(e) => setEditTitle(e.target.value)}
-              className="w-full rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-2.5 py-1.5 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+              className="w-full rounded-lg border border-edge bg-white dark:bg-gray-700 px-2.5 py-1.5 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
               autoFocus
             />
             <div className="flex flex-wrap gap-2">
               <select
                 value={editColumn}
                 onChange={(e) => setEditColumn(e.target.value)}
-                className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-2 py-1 text-xs text-gray-700 dark:text-gray-300 outline-none focus:border-emerald-500"
+                className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-2 py-1 text-xs text-gray-700 dark:text-gray-300 outline-none focus:border-emerald-500 dark:focus:border-emerald-400"
               >
                 {sortedColumns.map((col) => (
                   <option key={col.id} value={col.id}>
@@ -172,7 +172,7 @@ export function CaptureInbox({
               <select
                 value={editSwimlane}
                 onChange={(e) => setEditSwimlane(e.target.value as "work" | "personal")}
-                className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-2 py-1 text-xs text-gray-700 dark:text-gray-300 outline-none focus:border-emerald-500"
+                className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-2 py-1 text-xs text-gray-700 dark:text-gray-300 outline-none focus:border-emerald-500 dark:focus:border-emerald-400"
               >
                 <option value="work">Work</option>
                 <option value="personal">Personal</option>
@@ -181,7 +181,7 @@ export function CaptureInbox({
                 type="date"
                 value={editDueDate}
                 onChange={(e) => setEditDueDate(e.target.value)}
-                className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-2 py-1 text-xs text-gray-700 dark:text-gray-300 outline-none focus:border-emerald-500"
+                className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-2 py-1 text-xs text-gray-700 dark:text-gray-300 outline-none focus:border-emerald-500 dark:focus:border-emerald-400"
               />
             </div>
             <textarea
@@ -189,7 +189,7 @@ export function CaptureInbox({
               onChange={(e) => setEditNotes(e.target.value)}
               rows={3}
               aria-label="Capture notes"
-              className="w-full rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-2.5 py-1.5 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+              className="w-full rounded-lg border border-edge bg-white dark:bg-gray-700 px-2.5 py-1.5 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
               placeholder="Notes or original context"
             />
             {/* Tag picker */}
@@ -204,7 +204,7 @@ export function CaptureInbox({
                         selected ? prev.filter((t) => t !== tag.id) : [...prev, tag.id]
                       )
                     }
-                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium transition ${
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium transition ${
                       selected
                         ? "ring-2 ring-emerald-500/40"
                         : "opacity-50 hover:opacity-80"
@@ -232,7 +232,7 @@ export function CaptureInbox({
               </button>
               <button
                 onClick={() => setEditingId(null)}
-                className="rounded-lg border border-gray-200 dark:border-gray-600 px-3 py-1 text-xs text-gray-600 dark:text-gray-400 transition hover:bg-gray-50 dark:hover:bg-gray-700"
+                className="rounded-lg border border-edge px-3 py-1 text-xs text-gray-600 dark:text-gray-400 transition hover:bg-gray-50 dark:hover:bg-gray-700"
               >
                 Cancel
               </button>
@@ -260,7 +260,7 @@ export function CaptureInbox({
                 return (
                   <span
                     key={tagId}
-                    className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                    className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-xs font-medium"
                     style={{
                       backgroundColor: `${tag.color}20`,
                       color: tag.color,
@@ -275,12 +275,12 @@ export function CaptureInbox({
                 );
               })}
               {card.suggestedColumn && (
-                <span className="rounded-full bg-gray-100 dark:bg-gray-700 px-2 py-0.5 text-[10px] text-gray-600 dark:text-gray-400">
+                <span className="rounded-full bg-gray-100 dark:bg-gray-700 px-2 py-0.5 text-xs text-gray-600 dark:text-gray-400">
                   {getColumnTitle(card.suggestedColumn)}
                 </span>
               )}
               {card.swimlane && card.swimlane !== "work" && (
-                <span className="rounded-full bg-purple-50 dark:bg-purple-900/30 px-2 py-0.5 text-[10px] text-purple-600 dark:text-purple-400">
+                <span className="rounded-full bg-purple-50 dark:bg-purple-900/30 px-2 py-0.5 text-xs text-purple-600 dark:text-purple-400">
                   Personal
                 </span>
               )}
@@ -288,7 +288,7 @@ export function CaptureInbox({
 
             {/* Missing field nudges */}
             {!card.dueDate && (
-              <div className="text-[10px] text-gray-400 dark:text-gray-500 mb-2 italic">
+              <div className="text-xs text-gray-400 dark:text-gray-500 mb-2 italic">
                 No due date — add one?
               </div>
             )}
@@ -305,7 +305,7 @@ export function CaptureInbox({
                         : "bg-red-400"
                   }`}
                 />
-                <span className="text-[10px] text-gray-400 dark:text-gray-500">
+                <span className="text-xs text-gray-400 dark:text-gray-500">
                   {Math.round(card.confidence * 100)}% confidence
                 </span>
               </div>
@@ -339,7 +339,7 @@ export function CaptureInbox({
 
             {/* Duplicate warning */}
             {card.duplicateOf && (
-              <div className="mt-2 rounded-lg bg-amber-50 dark:bg-amber-900/20 px-2 py-1 text-[10px] text-amber-700 dark:text-amber-400">
+              <div className="mt-2 rounded-lg bg-amber-50 dark:bg-amber-900/20 px-2 py-1 text-xs text-amber-700 dark:text-amber-400">
                 Possible duplicate of &ldquo;{card.duplicateOf}&rdquo;
               </div>
             )}
@@ -392,7 +392,7 @@ export function CaptureInbox({
           {/* Processing section */}
           {processingItems.length > 0 && (
             <div className="mb-4">
-              <div className="mb-2 text-[10px] font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">
+              <div className="mb-2 text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">
                 Processing
               </div>
               <div className="space-y-2">
@@ -407,7 +407,7 @@ export function CaptureInbox({
                         {item.raw_content.substring(0, 80)}
                         {item.raw_content.length > 80 ? "..." : ""}
                       </div>
-                      <div className="text-[10px] text-gray-400 dark:text-gray-500">
+                      <div className="text-xs text-gray-400 dark:text-gray-500">
                         {SOURCE_CONFIG[item.source].icon} {SOURCE_CONFIG[item.source].label} &middot; {formatRelativeTime(item.created_at)}
                       </div>
                     </div>
@@ -429,13 +429,13 @@ export function CaptureInbox({
           {reviewItems.length > 0 && (
             <div className="mb-4">
               <div className="mb-2 flex items-center justify-between">
-                <span className="text-[10px] font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">
+                <span className="text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">
                   Ready for Review
                 </span>
                 {reviewItems.length > 1 && (
                   <button
                     onClick={handleAddAll}
-                    className="rounded-lg bg-emerald-50 dark:bg-emerald-900/30 px-2.5 py-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 transition hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
+                    className="rounded-lg bg-emerald-50 dark:bg-emerald-900/30 px-2.5 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 transition hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
                   >
                     Add all ({reviewItems.length})
                   </button>
@@ -458,7 +458,7 @@ export function CaptureInbox({
             <div>
               <button
                 onClick={() => setAutoAddedExpanded((prev) => !prev)}
-                className="mb-2 flex w-full items-center gap-1.5 text-[10px] font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500 transition hover:text-gray-600 dark:hover:text-gray-300"
+                className="mb-2 flex w-full items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500 transition hover:text-gray-600 dark:hover:text-gray-300"
               >
                 {autoAddedExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                 Recently Auto-Added ({autoAddedItems.length})
@@ -480,7 +480,7 @@ export function CaptureInbox({
                             <span className="text-sm text-gray-700 dark:text-gray-300">{card.title}</span>
                           </div>
                           <div className="flex items-center gap-1.5">
-                            <span className="text-[10px] text-gray-400 dark:text-gray-500">
+                            <span className="text-xs text-gray-400 dark:text-gray-500">
                               {formatRelativeTime(item.created_at)}
                             </span>
                             <button
@@ -506,7 +506,7 @@ export function CaptureInbox({
         <div className="shrink-0 border-t border-gray-100 dark:border-gray-700 px-6 py-3">
           <button
             onClick={onClose}
-            className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
+            className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
           >
             Close
           </button>

@@ -168,7 +168,7 @@ export function FocusMode({ open, card, onClose, onComplete }: Props) {
             )}
             <button
               onClick={reset}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-edge bg-white px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800"
             >
               <RotateCcw size={16} />
               Reset
@@ -183,14 +183,14 @@ export function FocusMode({ open, card, onClose, onComplete }: Props) {
             value={note}
             onChange={(event) => setNote(event.target.value)}
             rows={3}
-            className="mt-2 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-gray-700 dark:bg-gray-950 dark:text-white"
+            className="mt-2 w-full rounded-lg border border-edge bg-white px-3 py-2 text-sm text-gray-900 outline-none transition focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20 dark:bg-gray-950 dark:text-white"
             placeholder="What changed, or what blocked you?"
           />
 
           <div className="mt-5 grid gap-2 sm:grid-cols-2">
             <button
               onClick={() => complete("progressed")}
-              className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800"
+              className="rounded-lg border border-edge bg-white px-3 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800"
             >
               Progress made
             </button>
@@ -202,7 +202,7 @@ export function FocusMode({ open, card, onClose, onComplete }: Props) {
             </button>
             <button
               onClick={() => complete("abandoned")}
-              className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800"
+              className="rounded-lg border border-edge bg-white px-3 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800"
             >
               Stop session
             </button>

@@ -5,11 +5,16 @@
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="description" content="A focused Kanban board with WIP limits, swimlanes, and smart card creation" />
-    <meta name="theme-color" content="#10B981" />
+    <meta name="theme-color" content="#EEF1F3" />
     <title>Focusboard</title>
     <script>
       // Prevent flash of wrong theme (FOUC prevention)
       (function() {
+        // The browser bar takes the page colour: #EEF1F3 light, #10171D dark.
+        function darkBar() {
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', '#10171D');
+        }
         try {
           var stored = localStorage.getItem('focusboard:v4');
           if (stored) {
@@ -17,9 +22,11 @@
             var theme = state.settings && state.settings.theme;
             if (theme === 'dark') {
               document.documentElement.classList.add('dark');
+              darkBar();
             } else if (theme === 'system') {
               if (window.matchMedia('(prefers-color-scheme: dark)').matches) {
                 document.documentElement.classList.add('dark');
+                darkBar();
               } else {
                 document.documentElement.classList.add('light');
               }

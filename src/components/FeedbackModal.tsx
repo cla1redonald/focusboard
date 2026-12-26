@@ -161,7 +161,7 @@ export function FeedbackModal({ open, onClose, onSuccess }: Props) {
                   ? "What's the bug?"
                   : "What feature would you like?"
               }
-              className="mt-1.5 w-full rounded-md border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+              className="mt-1.5 w-full rounded-md border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
               autoFocus
             />
           </div>
@@ -181,7 +181,7 @@ export function FeedbackModal({ open, onClose, onSuccess }: Props) {
                   : "Describe the feature and how it would help you..."
               }
               rows={4}
-              className="mt-1.5 w-full rounded-md border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 resize-none"
+              className="mt-1.5 w-full rounded-md border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20 resize-none"
             />
           </div>
 
@@ -197,7 +197,7 @@ export function FeedbackModal({ open, onClose, onSuccess }: Props) {
             <button
               type="button"
               onClick={onClose}
-              className="flex-1 rounded-md border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-600"
+              className="flex-1 rounded-md border border-edge bg-white dark:bg-gray-700 px-4 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-600"
             >
               Cancel
             </button>

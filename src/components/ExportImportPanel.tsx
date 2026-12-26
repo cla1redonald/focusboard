@@ -78,7 +78,7 @@ export function ExportImportPanel({
         <div className="flex flex-wrap gap-2">
           <button
             onClick={handleExportJson}
-            className="flex items-center gap-2 rounded-xl border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-800 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 transition hover:border-gray-300 dark:hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-700"
+            className="flex items-center gap-2 rounded-xl border border-edge bg-white dark:bg-gray-800 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 transition hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-700"
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -99,7 +99,7 @@ export function ExportImportPanel({
           </button>
           <button
             onClick={handleExportCsv}
-            className="flex items-center gap-2 rounded-xl border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-800 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 transition hover:border-gray-300 dark:hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-700"
+            className="flex items-center gap-2 rounded-xl border border-edge bg-white dark:bg-gray-800 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 transition hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-700"
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -189,7 +189,7 @@ export function ExportImportPanel({
                 </ul>
                 <button
                   onClick={handleCancel}
-                  className="mt-4 rounded-xl border border-gray-200 dark:border-gray-600 bg-gray-50 dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-600"
+                  className="mt-4 rounded-xl border border-edge bg-gray-50 dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-600"
                 >
                   Try Again
                 </button>
@@ -250,7 +250,7 @@ export function ExportImportPanel({
                       className={`rounded-lg px-3 py-2 text-sm transition ${
                         importMode === "replace"
                           ? "bg-emerald-600 text-white"
-                          : "border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-600"
+                          : "border border-edge bg-white dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-600"
                       }`}
                     >
                       Replace All
@@ -260,7 +260,7 @@ export function ExportImportPanel({
                       className={`rounded-lg px-3 py-2 text-sm transition ${
                         importMode === "merge"
                           ? "bg-emerald-600 text-white"
-                          : "border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-600"
+                          : "border border-edge bg-white dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-600"
                       }`}
                     >
                       Merge (Add New)
@@ -277,7 +277,7 @@ export function ExportImportPanel({
                 <div className="flex gap-2">
                   <button
                     onClick={handleCancel}
-                    className="rounded-xl border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-600"
+                    className="rounded-xl border border-edge bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-600"
                   >
                     Cancel
                   </button>

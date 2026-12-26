@@ -1,78 +1,310 @@
 @import "tailwindcss";
-@import url("https://fonts.googleapis.com/css2?family=Playfair+Display:wght@500;600;700&family=Inter:wght@400;500;600;700&display=swap");
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* =====================================================================
-   Roami "Deep Tay" palette mapped into Tailwind's emerald/gray scales.
-   This re-skins existing emerald and gray utility classes to the Roami
-   brand without touching component files.
+   Typeface: Atkinson Hyperlegible Next, one variable file per subset,
+   served from this repo (SIL Open Font License 1.1, see
+   src/assets/fonts/atkinson-hyperlegible-next/). No font host is called.
+   ===================================================================== */
+@font-face {
+  font-family: "Atkinson Hyperlegible Next";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 800;
+  src: url("./assets/fonts/atkinson-hyperlegible-next/atkinson-hyperlegible-next-latin-ext-wght-normal.woff2") format("woff2");
+  unicode-range: U+20, U+A0, U+100-107, U+10A-113, U+116-11B, U+11E-123, U+126-127, U+12A-12B, U+12E-130, U+132-133, U+136-137, U+139-13E, U+141-148, U+150-151, U+154-155, U+158-15B, U+15E-165, U+16A-16B, U+16E-17E, U+192, U+218-21B, U+237, U+2C7, U+2C9, U+2DD, U+300-301, U+303-304, U+308, U+1E80-1E85, U+1E9E, U+1EF2-1EF3, U+2020, U+20B9, U+2113;
+}
+@font-face {
+  font-family: "Atkinson Hyperlegible Next";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 800;
+  src: url("./assets/fonts/atkinson-hyperlegible-next/atkinson-hyperlegible-next-latin-wght-normal.woff2") format("woff2");
+  unicode-range: U+20-7E, U+A0-AC, U+AE-B4, U+B6-FF, U+131, U+152-153, U+2C6, U+2DA, U+2DC, U+300-301, U+303-304, U+308, U+2009, U+2013-2014, U+2018-201A, U+201C-201E, U+2022, U+2026, U+2039-203A, U+2044, U+20AC, U+2122, U+2212, U+2215;
+}
+@font-face {
+  font-family: "Atkinson Hyperlegible Next";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 800;
+  src: url("./assets/fonts/atkinson-hyperlegible-next/atkinson-hyperlegible-next-extra-wght-normal.woff2") format("woff2");
+  unicode-range: U+2D8-2D9, U+2DB, U+302, U+306-307, U+30A-30C, U+312, U+326-328, U+394, U+3A9, U+3BC, U+3C0, U+2021, U+2030, U+212E, U+2202, U+220F, U+2211, U+2219-221A, U+221E, U+222B, U+2248, U+2260, U+2264-2265, U+25CA, U+266A;
+}
+@font-face {
+  font-family: "Atkinson Hyperlegible Next";
+  font-style: italic;
+  font-display: swap;
+  font-weight: 200 800;
+  src: url("./assets/fonts/atkinson-hyperlegible-next/atkinson-hyperlegible-next-latin-wght-italic.woff2") format("woff2");
+  unicode-range: U+20-7E, U+A0-AC, U+AE-B4, U+B6-FF, U+131, U+152-153, U+2C6, U+2DA, U+2DC, U+300-301, U+303-304, U+308, U+2009, U+2013-2014, U+2018-201A, U+201C-201E, U+2022, U+2026, U+2039-203A, U+2044, U+20AC, U+2122, U+2212, U+2215;
+}
+
+/* =====================================================================
+   FocusBoard's own palette, mapped onto the Tailwind scales the
+   components already use. Components still say gray-* and emerald-*;
+   the roles are:
+
+     gray     slate neutrals: page, surface, rule, quiet text, ink
+     edge     the outline of a card, an input or a bordered button
+     emerald  river: the accent, anything you can press
+     red/rose alarm: a hard deadline and destructive actions
+     amber/yellow/orange  sand
+     blue/sky             firth
+     violet/purple        heather
+     green                river (same as emerald)
+
+   Anchor values come from the redesign mock-ups. Steps between the
+   anchors are interpolated. Steps 300 to 500 of gray mean different
+   things in light and dark, so the .dark block below overrides them.
    ===================================================================== */
 @theme {
-  /* Brand accent — replaces Tailwind emerald with Roami copper. */
-  --color-emerald-50:  #faf2e9;
-  --color-emerald-100: #f3e1cb;
-  --color-emerald-200: #e6c8a3;
-  --color-emerald-300: #d8ae7f;
-  --color-emerald-400: #cc9c6f;
-  --color-emerald-500: #c4956a; /* roami-copper — primary accent */
-  --color-emerald-600: #a87d55; /* roami-copper-dark */
-  --color-emerald-700: #8a6543;
-  --color-emerald-800: #6b4d33;
-  --color-emerald-900: #4a3624;
+  /* Slate neutrals. 50 page, 100 well, 200 rule, 400 to 600 quiet text, 900 ink. */
+  --color-gray-50:  #eef1f3;
+  --color-gray-100: #e3e8ec;
+  --color-gray-200: #c8d0d6;
+  --color-gray-300: #a9b4bc;
+  --color-gray-400: #5e6a75;
+  --color-gray-500: #535e68;
+  --color-gray-600: #47545f;
+  --color-gray-700: #2c3944;
+  --color-gray-800: #1b2630;
+  --color-gray-900: #16202a;
+  --color-gray-950: #090e12;
 
-  /* Warm neutrals — replaces Tailwind gray with Roami warm scale. */
-  --color-gray-50:  #faf6f1; /* roami-cream */
-  --color-gray-100: #f0eee8; /* roami-mist */
-  --color-gray-200: #e0d9cf; /* roami-stone */
-  --color-gray-300: #c4bdb2;
-  --color-gray-400: #a89880; /* roami-sand */
-  --color-gray-500: #8a7d6b;
-  --color-gray-600: #6b5d4f; /* roami-umber */
-  --color-gray-700: #4a3f35;
-  --color-gray-800: #2d2a26; /* roami-heading */
-  --color-gray-900: #111a24; /* roami-ink */
+  /* Edge: the outline of anything you can press or type in. gray-200 is a
+     hairline between regions and is too faint to mark a control (1.56:1).
+     Edge is 3:1 or better against the surface in both themes. Use border-edge. */
+  --color-edge: #8794a0;
 
-  /* Fonts. */
-  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system,
-    BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-display: "Playfair Display", Georgia, "Times New Roman", serif;
+  /* River: the accent. 600 carries white text, 400 is the accent on dark. */
+  --color-emerald-50:  #ecf5f3;
+  --color-emerald-100: #d8ebe7;
+  --color-emerald-200: #bfe0da;
+  --color-emerald-300: #9fd6cc;
+  --color-emerald-400: #7fcbbf;
+  --color-emerald-500: #137a70;
+  --color-emerald-600: #0e6a61;
+  --color-emerald-700: #0b544d;
+  --color-emerald-800: #0d4540;
+  --color-emerald-900: #0c3632;
+  --color-emerald-950: #08211f;
+
+  --color-green-50:  #ecf5f3;
+  --color-green-100: #d8ebe7;
+  --color-green-200: #bfe0da;
+  --color-green-300: #9fd6cc;
+  --color-green-400: #7fcbbf;
+  --color-green-500: #137a70;
+  --color-green-600: #0e6a61;
+  --color-green-700: #0b544d;
+  --color-green-800: #0d4540;
+  --color-green-900: #0c3632;
+  --color-green-950: #08211f;
+
+  /* Alarm. 600 is the alarm on light, 400 the alarm on dark. */
+  --color-red-50:  #fbefed;
+  --color-red-100: #f6dedb;
+  --color-red-200: #edc1bc;
+  --color-red-300: #ffb5ab;
+  --color-red-400: #ff9385;
+  --color-red-500: #c93a30;
+  --color-red-600: #b3261e;
+  --color-red-700: #932018;
+  --color-red-800: #751b15;
+  --color-red-900: #5c1a15;
+  --color-red-950: #3a100d;
+
+  --color-rose-50:  #fbefed;
+  --color-rose-100: #f6dedb;
+  --color-rose-200: #edc1bc;
+  --color-rose-300: #ffb5ab;
+  --color-rose-400: #ff9385;
+  --color-rose-500: #c93a30;
+  --color-rose-600: #b3261e;
+  --color-rose-700: #932018;
+  --color-rose-800: #751b15;
+  --color-rose-900: #5c1a15;
+  --color-rose-950: #3a100d;
+
+  /* Sand. Amber, yellow and orange all resolve here. */
+  --color-amber-50:  #f8f2e2;
+  --color-amber-100: #f0e4c4;
+  --color-amber-200: #e6d5a3;
+  --color-amber-300: #d9c07e;
+  --color-amber-400: #c4a24a;
+  --color-amber-500: #a47c1b;
+  --color-amber-600: #8a6510;
+  --color-amber-700: #745510;
+  --color-amber-800: #5e450c;
+  --color-amber-900: #4a3708;
+  --color-amber-950: #2e2205;
+
+  --color-yellow-50:  #f8f2e2;
+  --color-yellow-100: #f0e4c4;
+  --color-yellow-200: #e6d5a3;
+  --color-yellow-300: #d9c07e;
+  --color-yellow-400: #c4a24a;
+  --color-yellow-500: #a47c1b;
+  --color-yellow-600: #8a6510;
+  --color-yellow-700: #745510;
+  --color-yellow-800: #5e450c;
+  --color-yellow-900: #4a3708;
+  --color-yellow-950: #2e2205;
+
+  --color-orange-50:  #f8f2e2;
+  --color-orange-100: #f0e4c4;
+  --color-orange-200: #e6d5a3;
+  --color-orange-300: #d9c07e;
+  --color-orange-400: #c4a24a;
+  --color-orange-500: #a47c1b;
+  --color-orange-600: #8a6510;
+  --color-orange-700: #745510;
+  --color-orange-800: #5e450c;
+  --color-orange-900: #4a3708;
+  --color-orange-950: #2e2205;
+
+  /* Firth. */
+  --color-blue-50:  #eef3fa;
+  --color-blue-100: #dce7f5;
+  --color-blue-200: #bdd1ec;
+  --color-blue-300: #9bbcea;
+  --color-blue-400: #7ba3dd;
+  --color-blue-500: #3f73c0;
+  --color-blue-600: #2c5da6;
+  --color-blue-700: #244c88;
+  --color-blue-800: #1e3e6e;
+  --color-blue-900: #183258;
+  --color-blue-950: #0f2038;
+
+  --color-sky-50:  #eef3fa;
+  --color-sky-100: #dce7f5;
+  --color-sky-200: #bdd1ec;
+  --color-sky-300: #9bbcea;
+  --color-sky-400: #7ba3dd;
+  --color-sky-500: #3f73c0;
+  --color-sky-600: #2c5da6;
+  --color-sky-700: #244c88;
+  --color-sky-800: #1e3e6e;
+  --color-sky-900: #183258;
+  --color-sky-950: #0f2038;
+
+  /* Heather. */
+  --color-violet-50:  #f5eef7;
+  --color-violet-100: #eaddef;
+  --color-violet-200: #dcc6e3;
+  --color-violet-300: #d2a9dc;
+  --color-violet-400: #bc8ccb;
+  --color-violet-500: #8f4fa4;
+  --color-violet-600: #7b3f8f;
+  --color-violet-700: #663377;
+  --color-violet-800: #50295d;
+  --color-violet-900: #3c1f46;
+  --color-violet-950: #24122a;
+
+  --color-purple-50:  #f5eef7;
+  --color-purple-100: #eaddef;
+  --color-purple-200: #dcc6e3;
+  --color-purple-300: #d2a9dc;
+  --color-purple-400: #bc8ccb;
+  --color-purple-500: #8f4fa4;
+  --color-purple-600: #7b3f8f;
+  --color-purple-700: #663377;
+  --color-purple-800: #50295d;
+  --color-purple-900: #3c1f46;
+  --color-purple-950: #24122a;
+
+  /* One family. The display role is the same face at weight 600. */
+  --font-sans: "Atkinson Hyperlegible Next", "Atkinson Hyperlegible",
+    "Avenir Next", "Segoe UI Variable Text", "Segoe UI", system-ui,
+    -apple-system, sans-serif;
+  --font-display: var(--font-sans);
+
+  /* Type scale: 13, 15, 16, 18, 21, 24, 28, 40. Nothing under 13 px. */
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.4;
+  --text-sm: 0.9375rem;
+  --text-sm--line-height: 1.4;
+  --text-base: 1rem;
+  --text-base--line-height: 1.45;
+  --text-lg: 1.125rem;
+  --text-lg--line-height: 1.4;
+  --text-xl: 1.3125rem;
+  --text-xl--line-height: 1.3;
+  --text-2xl: 1.5rem;
+  --text-2xl--line-height: 1.25;
+  --text-3xl: 1.75rem;
+  --text-3xl--line-height: 1.2;
+  --text-4xl: 2.5rem;
+  --text-4xl--line-height: 1.1;
+
+  /* Corners: square and small. rounded-md 4, rounded-lg and rounded-xl 6,
+     rounded-2xl 8. rounded-full is unchanged. */
+  --radius-md: 4px;
+  --radius-lg: 6px;
+  --radius-xl: 6px;
+  --radius-2xl: 8px;
+
+  /* Shadows: things at rest are flat and drawn with an edge. Only things
+     that float (menus, toasts, dialogs) cast a shadow. */
+  --shadow-sm: 0 0 #0000;
+  --shadow-md: 0 4px 8px rgba(22, 32, 42, 0.08);
+  --shadow-lg: 0 12px 24px rgba(22, 32, 42, 0.12);
+  --shadow-xl: 0 24px 48px rgba(22, 32, 42, 0.16);
+  --shadow-2xl: 0 32px 64px rgba(22, 32, 42, 0.22);
 }
 
 :root {
   color-scheme: light;
 
-  /* Roami palette — direct CSS custom properties for components that
-     need brand colours outside the Tailwind class system. */
-  --roami-ink: #111a24;
-  --roami-tay: #1a2832;
-  --roami-midnight: #0d141c;
-  --roami-river: #2a5a5a;
-  --roami-copper: #c4956a;
-  --roami-copper-dark: #a87d55;
-  --roami-pine: #5a7247;
-  --roami-cream: #faf6f1;
-  --roami-mist: #f0eee8;
-  --roami-stone: #e0d9cf;
-  --roami-sand: #a89880;
-  --roami-umber: #6b5d4f;
-  --roami-heading: #2d2a26;
-  --roami-sage: #6a8a8a;
-  --roami-error: #a04040;
+  /* Semantic names for the same values, for CSS outside the Tailwind classes. */
+  --fb-ground: #eef1f3;
+  --fb-surface: #ffffff;
+  --fb-ink: #16202a;
+  --fb-quiet: #47545f;
+  --fb-rule: #c8d0d6;
+  --fb-accent: #0e6a61;
+  --fb-alarm: #b3261e;
 
-  /* Semantic. */
-  --success: var(--roami-pine);
-  --warning: var(--roami-copper);
-  --error: var(--roami-error);
+  /* The five outcomes of the decision screen. Not used by a component yet. */
+  --fb-do: #0e6a61;
+  --fb-date: #2c5da6;
+  --fb-later: #8a6510;
+  --fb-gone: #55606a;
+  --fb-merge: #7b3f8f;
 
-  /* Shadows (warm undertone). */
-  --shadow-sm: 0 1px 2px rgba(17, 26, 36, 0.06);
-  --shadow-md: 0 4px 8px rgba(17, 26, 36, 0.08);
-  --shadow-lg: 0 12px 24px rgba(17, 26, 36, 0.12);
-  --shadow-xl: 0 24px 48px rgba(17, 26, 36, 0.16);
+  --fb-edge: #8794a0;
 
   font-family: var(--font-sans);
-  background-color: var(--roami-cream);
-  color: var(--roami-heading);
+  background-color: var(--fb-ground);
+  color: var(--fb-ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Dark. The page is gray-900, surfaces gray-800, controls gray-700.
+   Quiet text has to be light here and dark on white, so 300 to 500 flip. */
+.dark {
+  color-scheme: dark;
+
+  --color-gray-300: #c3cdd4;
+  --color-gray-400: #a3b0ba;
+  --color-gray-500: #8794a0;
+  --color-gray-900: #10171d;
+  --color-edge: #74848f;
+
+  --fb-ground: #10171d;
+  --fb-surface: #1b2630;
+  --fb-ink: #e6ebee;
+  --fb-quiet: #a3b0ba;
+  --fb-rule: #2c3944;
+  --fb-edge: #74848f;
+  --fb-accent: #7fcbbf;
+  --fb-alarm: #ff9385;
+
+  --fb-do: #7fcbbf;
+  --fb-date: #9bbcea;
+  --fb-later: #d9c07e;
+  --fb-gone: #b4bec6;
+  --fb-merge: #d2a9dc;
 }
 
 html,
@@ -83,14 +315,7 @@ body,
 
 body {
   margin: 0;
-  background: var(--roami-cream);
-}
-
-.dark body,
-body.dark,
-.dark {
-  background: var(--roami-ink);
-  color-scheme: dark;
+  background: var(--fb-ground);
 }
 
 .app-bg {
@@ -111,12 +336,12 @@ body.dark,
 .bg-scrim {
   position: absolute;
   inset: 0;
-  background: rgba(250, 246, 241, 0.92);
+  background: rgba(238, 241, 243, 0.92);
   z-index: 1;
 }
 
 .dark .bg-scrim {
-  background: rgba(17, 26, 36, 0.95);
+  background: rgba(16, 23, 29, 0.95);
 }
 
 .app-shell {
@@ -136,8 +361,8 @@ body.dark,
   inset: 0;
   background-image: repeating-linear-gradient(
     0deg,
-    rgba(17, 26, 36, 0.012) 0px,
-    rgba(17, 26, 36, 0.012) 1px,
+    rgba(22, 32, 42, 0.012) 0px,
+    rgba(22, 32, 42, 0.012) 1px,
     transparent 1px,
     transparent 2px
   );
@@ -146,14 +371,14 @@ body.dark,
   z-index: 2;
 }
 
-/* Playfair Display wordmark — used for the Focusboard branding. */
+/* Wordmark and dialog titles: the same family, weight 600, set tight. */
 .display-font {
   font-family: var(--font-display);
   font-weight: 600;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.02em;
 }
 
-/* Date input styling — keep the calendar picker visible. */
+/* Date input styling: keep the calendar picker visible. */
 input[type="date"] {
   position: relative;
   cursor: pointer;
@@ -170,7 +395,7 @@ input[type="date"]::-webkit-calendar-picker-indicator {
 
 input[type="date"]::-webkit-calendar-picker-indicator:hover {
   opacity: 1;
-  background-color: rgba(196, 149, 106, 0.12); /* roami-copper @ 12% */
+  background-color: rgba(14, 106, 97, 0.12); /* accent at 12% */
 }
 
 .dark input[type="date"]::-webkit-calendar-picker-indicator {

@@ -5,7 +5,7 @@ import { GripVertical, Calendar, ExternalLink } from "lucide-react";
 import type { Card, CardLink } from "../app/types";
 import { RelationshipIndicators } from "./RelationshipPicker";
 import { getCardAgeLevel, getCardAgeDays } from "../app/metrics";
-import { getUrgencyLevel, getUrgencyColor, getUrgencyLabel, getUrgencyBackgroundColor } from "../app/urgency";
+import { getUrgencyLevel, getUrgencyLabel } from "../app/urgency";
 import { getSafeUrl, parseLocalDate } from "../app/utils";
 
 export const CardItem = React.memo(function CardItem({
@@ -40,14 +40,12 @@ export const CardItem = React.memo(function CardItem({
 
   const hasBackground = !!card.backgroundImage;
   const urgencyLevel = getUrgencyLevel(card);
-  const urgencyBgColor = getUrgencyBackgroundColor(urgencyLevel);
 
   const cardStyle: React.CSSProperties = {
     transform: CSS.Transform.toString(transform),
     transition,
     opacity: isDragging ? 0.5 : 1,
     zIndex: isDragging ? 1000 : undefined,
-    ...(urgencyBgColor && !hasBackground ? { backgroundColor: urgencyBgColor } : {}),
   };
 
   return (
@@ -57,11 +55,11 @@ export const CardItem = React.memo(function CardItem({
       onClick={() => onOpen(card)}
       {...listeners}
       {...attributes}
-      className={`group relative cursor-grab overflow-hidden rounded-xl border shadow-sm transition-shadow duration-150 hover:-translate-y-0.5 hover:shadow-md hover:shadow-emerald-100 active:cursor-grabbing dark:hover:shadow-emerald-900/20 ${
+      className={`group relative cursor-grab overflow-hidden rounded-xl border shadow-sm transition-shadow duration-150 hover:-translate-y-0.5 hover:shadow-md active:cursor-grabbing ${
         focused
           ? "border-emerald-500 ring-2 ring-emerald-500/20"
-          : "border-gray-200 hover:border-emerald-200 dark:border-gray-700 dark:hover:border-emerald-600"
-      } ${hasBackground ? "" : urgencyBgColor ? "hover:brightness-95" : "bg-white dark:bg-gray-800"}`}
+          : "border-edge hover:border-emerald-600 dark:hover:border-emerald-400"
+      } ${hasBackground ? "" : "bg-white dark:bg-gray-800"}`}
     >
       {/* Background Image */}
       {hasBackground && (
@@ -81,18 +79,15 @@ export const CardItem = React.memo(function CardItem({
             <span className="inline-flex items-center gap-2">
               {card.icon && <span className="text-base">{card.icon}</span>}
               <span>{card.title}</span>
-              {showAgingIndicator && (() => {
+              {/* The Stale line below already says the age in words, so no dot beside it. */}
+              {showAgingIndicator && !isStaleBacklog && (() => {
                 const ageLevel = getCardAgeLevel(card);
                 if (ageLevel === "none") return null;
                 const ageDays = getCardAgeDays(card);
-                const colors = {
-                  yellow: "bg-gray-400",
-                  orange: "bg-orange-500",
-                  red: "bg-rose-500",
-                };
+                // Age is not an alarm: one quiet dot, and the tooltip gives the days.
                 return (
                   <span
-                    className={`inline-block h-2 w-2 rounded-full ${colors[ageLevel]}`}
+                    className="inline-block h-2 w-2 shrink-0 rounded-full bg-gray-400 dark:bg-gray-500"
                     title={`${ageDays} days since last update`}
                   />
                 );
@@ -109,7 +104,12 @@ export const CardItem = React.memo(function CardItem({
 
         {/* Due date display */}
         {card.dueDate && (() => {
-          const urgencyColor = urgencyLevel !== "none" ? getUrgencyColor(urgencyLevel) : (hasBackground ? "white" : "#71717a");
+          // Lateness is said in words, in quiet text. Overdue is heavier, not red.
+          const dateClass = hasBackground
+            ? "text-white"
+            : urgencyLevel === "critical"
+            ? "font-semibold text-gray-700 dark:text-gray-300"
+            : "font-medium text-gray-600 dark:text-gray-400";
           const dueDate = parseLocalDate(card.dueDate);
           const today = new Date();
           const isThisYear = dueDate.getFullYear() === today.getFullYear();
@@ -119,15 +119,9 @@ export const CardItem = React.memo(function CardItem({
             ...(isThisYear ? {} : { year: "numeric" }),
           });
           return (
-            <div className="mt-2 flex items-center gap-1.5">
-              <Calendar
-                size={12}
-                style={{ color: urgencyColor }}
-              />
-              <span
-                className="text-[11px] font-medium"
-                style={{ color: hasBackground ? "white" : urgencyColor }}
-              >
+            <div className={`mt-2 flex items-center gap-1.5 ${dateClass}`}>
+              <Calendar size={12} />
+              <span className="text-xs tabular-nums">
                 {dateStr}
                 {urgencyLevel !== "none" && showUrgencyIndicator && (
                   <span className="ml-1 opacity-80">
@@ -141,16 +135,15 @@ export const CardItem = React.memo(function CardItem({
 
         {/* Stale backlog warning */}
         {isStaleBacklog && (
-          <div className={`mt-2 flex items-center gap-1.5 text-[11px] ${
+          <div className={`mt-2 flex items-center gap-1.5 text-xs ${
             hasBackground ? "text-gray-300" : "text-gray-600 dark:text-gray-400"
           }`}>
-            <span>⚠️</span>
             <span>Stale ({staleBacklogDays} days)</span>
           </div>
         )}
 
         {card.blockedReason && (
-          <div className={`mt-2 text-[11px] ${hasBackground ? "text-rose-300" : "text-red-600"}`}>
+          <div className={`mt-2 text-xs ${hasBackground ? "text-rose-300" : "text-gray-600 dark:text-gray-400"}`}>
             Blocked: {card.blockedReason}
           </div>
         )}
@@ -209,7 +202,7 @@ export const CardItem = React.memo(function CardItem({
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={(e) => e.stopPropagation()}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium transition hover:underline ${
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition hover:underline ${
                       hasBackground
                         ? "bg-white/20 text-white hover:bg-white/30"
                         : "bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-900/30 dark:text-emerald-400 dark:hover:bg-emerald-900/50"
@@ -223,7 +216,7 @@ export const CardItem = React.memo(function CardItem({
                 );
               })}
               {safeLinks.length > 3 && (
-                <span className={`inline-flex items-center px-2 py-1 text-[11px] ${
+                <span className={`inline-flex items-center px-2 py-1 text-xs ${
                   hasBackground ? "text-white/70" : "text-gray-500 dark:text-gray-400"
                 }`}>
                   +{safeLinks.length - 3} more

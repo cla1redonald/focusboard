@@ -138,22 +138,31 @@ describe("Column", () => {
       expect(header?.className).not.toContain("bg-red-50");
     });
 
-    it("should apply near-limit header class when headerState is near", () => {
+    it("should keep a plain header and make the count heavier when headerState is near", () => {
       const { container } = render(
-        <Column {...defaultProps} headerState="near" />
+        <Column {...defaultProps} headerState="near" countLabel="4/5" />
       );
 
       const header = container.querySelector(".border-l-4");
-      expect(header?.className).toContain("bg-gray-50");
+      expect(header?.className).toContain("bg-white");
+
+      const count = screen.getByText("4/5");
+      expect(count.className).toContain("font-semibold");
+      expect(count.className).not.toMatch(/red/);
     });
 
-    it("should apply full header class when headerState is full", () => {
+    it("should keep a plain header and mark only the count when headerState is full", () => {
       const { container } = render(
-        <Column {...defaultProps} headerState="full" />
+        <Column {...defaultProps} headerState="full" countLabel="92/12" />
       );
 
       const header = container.querySelector(".border-l-4");
-      expect(header?.className).toContain("bg-red-50");
+      expect(header?.className).toContain("bg-white");
+      expect(header?.className).not.toMatch(/bg-red|border-red/);
+
+      const count = screen.getByText("92/12");
+      expect(count.className).toContain("text-red-600");
+      expect(count.className).toContain("font-semibold");
     });
   });
 

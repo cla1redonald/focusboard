@@ -143,7 +143,7 @@ export function ArchivePanel({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search archived cards..."
-              className="w-full rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 pl-9 pr-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 placeholder:text-gray-400 dark:placeholder:text-gray-500"
+              className="w-full rounded-lg border border-edge bg-white dark:bg-gray-700 pl-9 pr-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20 placeholder:text-gray-400 dark:placeholder:text-gray-500"
             />
           </div>
 
@@ -153,7 +153,7 @@ export function ArchivePanel({
               <select
                 value={monthFilter}
                 onChange={(e) => setMonthFilter(e.target.value)}
-                className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-2 py-1 text-xs text-gray-900 dark:text-white outline-none focus:border-emerald-500"
+                className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-2 py-1 text-xs text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400"
               >
                 <option value="all">All months</option>
                 {months.map((m) => (
@@ -223,7 +223,7 @@ export function ArchivePanel({
                               return (
                                 <span
                                   key={tagId}
-                                  className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                                  className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-xs font-medium"
                                   style={{
                                     backgroundColor: `${tag.color}20`,
                                     color: tag.color,
@@ -238,7 +238,7 @@ export function ArchivePanel({
                               );
                             })}
                             {card.tags.length > 3 && (
-                              <span className="text-[10px] text-gray-400">
+                              <span className="text-xs text-gray-400">
                                 +{card.tags.length - 3}
                               </span>
                             )}
@@ -251,7 +251,7 @@ export function ArchivePanel({
                     <div className="shrink-0 relative">
                       {restorePickerCardId === card.id ? (
                         <div className="absolute right-0 top-0 z-10 w-48 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 py-1 shadow-lg">
-                          <div className="px-3 py-1.5 text-[10px] font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">
+                          <div className="px-3 py-1.5 text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">
                             Restore to column
                           </div>
                           {allColumns.map((col) => (
@@ -282,7 +282,7 @@ export function ArchivePanel({
                       ) : (
                         <button
                           onClick={() => setRestorePickerCardId(card.id)}
-                          className="flex items-center gap-1.5 rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-2.5 py-1.5 text-xs text-gray-600 dark:text-gray-400 transition hover:border-emerald-300 dark:hover:border-emerald-500 hover:text-emerald-700 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-900/30"
+                          className="flex items-center gap-1.5 rounded-lg border border-edge bg-white dark:bg-gray-700 px-2.5 py-1.5 text-xs text-gray-600 dark:text-gray-400 transition hover:border-emerald-600 dark:hover:border-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-900/30"
                           title="Restore card"
                         >
                           <RotateCcw size={14} />
@@ -302,7 +302,7 @@ export function ArchivePanel({
         <div className="shrink-0 border-t border-gray-100 dark:border-gray-700 px-6 py-3">
           <button
             onClick={onClose}
-            className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
+            className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
           >
             Close
           </button>

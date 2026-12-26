@@ -41,7 +41,7 @@ function ReasonChips({ recommendation }: { recommendation: TodayRecommendation }
       {recommendation.reasons.map((reason) => (
         <span
           key={`${recommendation.card.id}-${reason.kind}`}
-          className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
+          className="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
         >
           {reason.label}
         </span>
@@ -339,7 +339,7 @@ export function TodayView({
                       <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
                         <button
                           onClick={() => onOpenCard(recommendation.card)}
-                          className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-sm text-gray-700 transition hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-200 dark:hover:bg-gray-800"
+                          className="rounded-lg border border-edge bg-white px-3 py-1.5 text-sm text-gray-700 transition hover:bg-gray-50 dark:bg-gray-900 dark:text-gray-200 dark:hover:bg-gray-800"
                         >
                           Open
                         </button>
@@ -351,7 +351,7 @@ export function TodayView({
                         ) : (
                           <button
                             onClick={() => onSetMainFocus(recommendation.card)}
-                            className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-sm text-gray-700 transition hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-200 dark:hover:bg-gray-800"
+                            className="rounded-lg border border-edge bg-white px-3 py-1.5 text-sm text-gray-700 transition hover:bg-gray-50 dark:bg-gray-900 dark:text-gray-200 dark:hover:bg-gray-800"
                           >
                             Main
                           </button>
@@ -387,7 +387,7 @@ export function TodayView({
             <div className="grid grid-cols-2 gap-2">
               {attentionItems.map((item) => (
                 <div key={item.label} className="rounded-xl border border-gray-200 bg-white p-3 dark:border-gray-700 dark:bg-gray-900">
-                  <div className={`text-2xl font-semibold ${item.tone}`}>{item.value}</div>
+                  <div className={`text-2xl font-semibold tabular-nums ${item.tone}`}>{item.value}</div>
                   <div className="mt-1 text-xs font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400">{item.label}</div>
                 </div>
               ))}
@@ -395,7 +395,7 @@ export function TodayView({
 
             <button
               onClick={onOpenCapture}
-              className="mt-4 flex w-full items-center justify-between rounded-xl border border-gray-200 bg-white p-4 text-left transition hover:border-emerald-300 hover:bg-emerald-50 dark:border-gray-700 dark:bg-gray-900 dark:hover:border-emerald-600 dark:hover:bg-emerald-900/20"
+              className="mt-4 flex w-full items-center justify-between rounded-xl border border-edge bg-white p-4 text-left transition hover:border-emerald-600 hover:bg-emerald-50 dark:bg-gray-900 dark:hover:border-emerald-400 dark:hover:bg-emerald-900/20"
             >
               <span className="flex items-center gap-3">
                 <span className="rounded-lg bg-emerald-100 p-2 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">

@@ -19,6 +19,10 @@ export function useTheme(theme: ThemeMode) {
         root.classList.remove("dark");
         root.classList.add("light");
       }
+      // The browser bar takes the page colour (--fb-ground in index.css).
+      document
+        .querySelector('meta[name="theme-color"]')
+        ?.setAttribute("content", isDark ? "#10171D" : "#EEF1F3");
     };
 
     if (theme === "dark") {

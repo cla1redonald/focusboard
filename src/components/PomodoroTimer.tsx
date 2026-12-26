@@ -171,7 +171,7 @@ export function PomodoroTimer() {
             <span className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
           )}
         </div>
-        <span className="text-sm font-medium">{formatTime(timeLeft)}</span>
+        <span className="text-sm font-medium tabular-nums">{formatTime(timeLeft)}</span>
       </button>
     );
   }

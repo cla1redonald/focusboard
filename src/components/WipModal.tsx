@@ -78,7 +78,7 @@ export function WipModal({
                     {onOpenCard && (
                       <button
                         onClick={() => onOpenCard(card)}
-                        className="rounded-md border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800"
+                        className="rounded-md border border-edge bg-white px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-50 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800"
                       >
                         Open
                       </button>
@@ -86,7 +86,7 @@ export function WipModal({
                     {fallbackColumnId && onMoveCardBack && (
                       <button
                         onClick={() => onMoveCardBack(card, fallbackColumnId, card.swimlane)}
-                        className="rounded-md border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800"
+                        className="rounded-md border border-edge bg-white px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-50 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800"
                       >
                         Move back
                       </button>
@@ -116,7 +116,7 @@ export function WipModal({
               autoFocus
               value={reason}
               onChange={(e) => setReason(e.target.value)}
-              className="mt-1.5 w-full rounded-md border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-gray-700 dark:bg-gray-950 dark:text-white"
+              className="mt-1.5 w-full rounded-md border border-edge bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20 dark:bg-gray-950 dark:text-white"
               placeholder="One line"
             />
           </div>
@@ -125,7 +125,7 @@ export function WipModal({
         <div className="mt-5 flex justify-end gap-2">
           <button
             onClick={onCancel}
-            className="rounded-md border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800"
+            className="rounded-md border border-edge bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800"
           >
             Cancel
           </button>

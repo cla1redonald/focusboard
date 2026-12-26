@@ -154,7 +154,7 @@ export function RelationshipIndicators({
     <div className="flex flex-wrap gap-1">
       {blockingCount > 0 && (
         <span
-          className="rounded bg-red-100 dark:bg-red-900/30 px-1 py-0.5 text-[10px] text-red-700 dark:text-red-400"
+          className="rounded bg-red-100 dark:bg-red-900/30 px-1 py-0.5 text-xs text-red-700 dark:text-red-400"
           title={`Blocks ${blockingCount} card${blockingCount > 1 ? "s" : ""}`}
         >
           🚫 {blockingCount}
@@ -162,7 +162,7 @@ export function RelationshipIndicators({
       )}
       {blockedByCount > 0 && (
         <span
-          className="rounded bg-orange-100 dark:bg-orange-900/30 px-1 py-0.5 text-[10px] text-orange-700 dark:text-orange-400"
+          className="rounded bg-orange-100 dark:bg-orange-900/30 px-1 py-0.5 text-xs text-orange-700 dark:text-orange-400"
           title={`Blocked by ${blockedByCount} card${blockedByCount > 1 ? "s" : ""}`}
         >
           ⛔ {blockedByCount}
@@ -170,7 +170,7 @@ export function RelationshipIndicators({
       )}
       {parentCount > 0 && (
         <span
-          className="rounded bg-blue-100 dark:bg-blue-900/30 px-1 py-0.5 text-[10px] text-blue-700 dark:text-blue-400"
+          className="rounded bg-blue-100 dark:bg-blue-900/30 px-1 py-0.5 text-xs text-blue-700 dark:text-blue-400"
           title={`Parent of ${parentCount} card${parentCount > 1 ? "s" : ""}`}
         >
           📦 {parentCount}
@@ -178,7 +178,7 @@ export function RelationshipIndicators({
       )}
       {childCount > 0 && (
         <span
-          className="rounded bg-purple-100 dark:bg-purple-900/30 px-1 py-0.5 text-[10px] text-purple-700 dark:text-purple-400"
+          className="rounded bg-purple-100 dark:bg-purple-900/30 px-1 py-0.5 text-xs text-purple-700 dark:text-purple-400"
           title={`Child of ${childCount} card${childCount > 1 ? "s" : ""}`}
         >
           📄 {childCount}
@@ -186,7 +186,7 @@ export function RelationshipIndicators({
       )}
       {relatedCount > 0 && (
         <span
-          className="rounded bg-gray-100 dark:bg-gray-700 px-1 py-0.5 text-[10px] text-gray-700 dark:text-gray-300"
+          className="rounded bg-gray-100 dark:bg-gray-700 px-1 py-0.5 text-xs text-gray-700 dark:text-gray-300"
           title={`Related to ${relatedCount} card${relatedCount > 1 ? "s" : ""}`}
         >
           🔗 {relatedCount}

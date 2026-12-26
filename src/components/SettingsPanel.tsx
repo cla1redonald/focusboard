@@ -248,7 +248,7 @@ export function SettingsPanel({
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <label
                 htmlFor={fileInputId}
-                className="cursor-pointer rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-2 text-xs text-gray-700 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
+                className="cursor-pointer rounded-lg border border-edge bg-white dark:bg-gray-700 px-4 py-2 text-xs text-gray-700 dark:text-gray-300 hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
               >
                 Upload image
               </label>
@@ -271,7 +271,7 @@ export function SettingsPanel({
               {settings.backgroundImage && (
                 <button
                   onClick={() => set({ backgroundImage: null })}
-                  className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-2 text-xs text-gray-700 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
+                  className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-4 py-2 text-xs text-gray-700 dark:text-gray-300 hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
                 >
                   Remove
                 </button>
@@ -330,7 +330,7 @@ export function SettingsPanel({
                 <button
                   type="button"
                   onClick={handleResetColors}
-                  className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-1 text-[11px] text-gray-600 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
+                  className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-3 py-1 text-xs text-gray-600 dark:text-gray-300 hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
                 >
                   Reset colors
                 </button>
@@ -345,7 +345,7 @@ export function SettingsPanel({
                     isTerminal: false,
                     order: sortedColumns.length,
                   })}
-                  className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-900/30 px-3 py-1 text-[11px] text-emerald-700 dark:text-emerald-400 hover:border-emerald-300 dark:hover:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
+                  className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-900/30 px-3 py-1 text-xs text-emerald-700 dark:text-emerald-400 hover:border-emerald-300 dark:hover:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
                 >
                   + Add column
                 </button>
@@ -410,7 +410,7 @@ export function SettingsPanel({
                     <button
                       type="button"
                       onClick={() => setDeleteConfirm({ column: col, migrateToId: sortedColumns.find((c) => c.id !== col.id)?.id ?? "" })}
-                      className="rounded-lg px-2 py-1 text-xs text-red-500 hover:bg-red-50 dark:hover:bg-red-900/30 hover:text-red-600 dark:hover:text-red-400"
+                      className="rounded-lg px-2 py-1 text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/30 hover:text-red-700 dark:hover:text-red-300"
                     >
                       Delete
                     </button>
@@ -434,7 +434,7 @@ export function SettingsPanel({
                         name: "New Category",
                         order: (state.tagCategories?.length ?? 0),
                       })}
-                      className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-1 text-[11px] text-gray-600 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
+                      className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-3 py-1 text-xs text-gray-600 dark:text-gray-300 hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
                     >
                       + Category
                     </button>
@@ -447,7 +447,7 @@ export function SettingsPanel({
                       color: TAG_COLOR_PALETTE[0],
                       categoryId: state.tagCategories?.[0]?.id ?? "",
                     })}
-                    className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-900/30 px-3 py-1 text-[11px] text-emerald-700 dark:text-emerald-400 hover:border-emerald-300 dark:hover:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
+                    className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-900/30 px-3 py-1 text-xs text-emerald-700 dark:text-emerald-400 hover:border-emerald-300 dark:hover:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
                   >
                     + Tag
                   </button>
@@ -471,7 +471,7 @@ export function SettingsPanel({
                               <button
                                 type="button"
                                 onClick={() => setEditingCategory(category)}
-                                className="rounded px-1.5 py-0.5 text-[10px] text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-600 hover:text-gray-700 dark:hover:text-gray-200"
+                                className="rounded px-1.5 py-0.5 text-xs text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-600 hover:text-gray-700 dark:hover:text-gray-200"
                               >
                                 Edit
                               </button>
@@ -480,7 +480,7 @@ export function SettingsPanel({
                               <button
                                 type="button"
                                 onClick={() => onDeleteTagCategory(category.id)}
-                                className="rounded px-1.5 py-0.5 text-[10px] text-red-500 hover:bg-red-50 dark:hover:bg-red-900/30 hover:text-red-600 dark:hover:text-red-400"
+                                className="rounded px-1.5 py-0.5 text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/30 hover:text-red-700 dark:hover:text-red-300"
                               >
                                 Delete
                               </button>
@@ -506,14 +506,14 @@ export function SettingsPanel({
                               <button
                                 type="button"
                                 onClick={() => setEditingTag(tag)}
-                                className="ml-1 opacity-0 group-hover:opacity-100 text-[10px] text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200"
+                                className="ml-1 opacity-0 group-hover:opacity-100 text-xs text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200"
                               >
                                 ✎
                               </button>
                               <button
                                 type="button"
                                 onClick={() => onDeleteTag(tag.id)}
-                                className="opacity-0 group-hover:opacity-100 text-[10px] text-red-500 hover:text-red-600 dark:hover:text-red-400"
+                                className="opacity-0 group-hover:opacity-100 text-xs text-red-600 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300"
                               >
                                 ×
                               </button>
@@ -590,7 +590,7 @@ export function SettingsPanel({
                 <select
                   value={settings.staleCardThreshold}
                   onChange={(e) => set({ staleCardThreshold: Number(e.target.value) as 3 | 7 | 14 })}
-                  className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-1.5 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                  className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-3 py-1.5 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
                 >
                   <option value={3}>3 days</option>
                   <option value={7}>7 days</option>
@@ -625,7 +625,7 @@ export function SettingsPanel({
                 <select
                   value={settings.staleBacklogThreshold}
                   onChange={(e) => set({ staleBacklogThreshold: Number(e.target.value) as 3 | 7 | 14 })}
-                  className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-1.5 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                  className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-3 py-1.5 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
                 >
                   <option value={3}>3 days</option>
                   <option value={7}>7 days</option>
@@ -714,7 +714,7 @@ export function SettingsPanel({
                   onKeyDown={(e) => { if (e.key === "Enter") void handleCreateToken(); }}
                   placeholder="Token name (e.g. My CLI)"
                   maxLength={100}
-                  className="flex-1 rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-1.5 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 placeholder:text-gray-400 dark:placeholder:text-gray-500"
+                  className="flex-1 rounded-lg border border-edge bg-white dark:bg-gray-700 px-3 py-1.5 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20 placeholder:text-gray-400 dark:placeholder:text-gray-500"
                 />
                 <button
                   type="button"
@@ -754,12 +754,12 @@ export function SettingsPanel({
                         <div className="flex items-center gap-2">
                           <span className="text-sm font-medium text-gray-900 dark:text-white truncate">{t.name}</span>
                           {t.revoked_at && (
-                            <span className="shrink-0 rounded-full bg-red-100 dark:bg-red-900/40 px-1.5 py-0.5 text-[10px] font-medium text-red-600 dark:text-red-400">
+                            <span className="shrink-0 rounded-full bg-red-100 dark:bg-red-900/40 px-1.5 py-0.5 text-xs font-medium text-red-600 dark:text-red-400">
                               revoked
                             </span>
                           )}
                         </div>
-                        <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-gray-500 dark:text-gray-400">
+                        <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-gray-500 dark:text-gray-400">
                           <span>{t.scopes.join(", ")}</span>
                           <span>created {new Date(t.created_at).toLocaleDateString()}</span>
                           {t.last_used_at && (
@@ -773,7 +773,7 @@ export function SettingsPanel({
                           onClick={() => void handleRevokeToken(t.id)}
                           disabled={revokingId === t.id}
                           aria-label={`Revoke token ${t.name}`}
-                          className="shrink-0 rounded-lg px-2 py-1 text-xs text-red-500 hover:bg-red-50 dark:hover:bg-red-900/30 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-50"
+                          className="shrink-0 rounded-lg px-2 py-1 text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/30 hover:text-red-700 dark:hover:text-red-300 disabled:opacity-50"
                         >
                           {revokingId === t.id ? "Revoking…" : "Revoke"}
                         </button>
@@ -809,7 +809,7 @@ export function SettingsPanel({
         <div className="mt-6 flex justify-end">
           <button
             onClick={onClose}
-            className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
+            className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
           >
             Close
           </button>
@@ -832,7 +832,7 @@ export function SettingsPanel({
                   type="text"
                   value={editingColumn.title}
                   onChange={(e) => setEditingColumn({ ...editingColumn, title: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                  className="mt-1 w-full rounded-lg border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
                 />
               </div>
 
@@ -843,7 +843,7 @@ export function SettingsPanel({
                     type="text"
                     value={editingColumn.icon}
                     onChange={(e) => setEditingColumn({ ...editingColumn, icon: e.target.value })}
-                    className="mt-1 w-full rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                    className="mt-1 w-full rounded-lg border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
                   />
                   <div className="mt-2 flex flex-wrap gap-1">
                     {DEFAULT_COLUMN_ICONS.map((iconName) => {
@@ -880,7 +880,7 @@ export function SettingsPanel({
                     <input
                       value={editingColumn.color}
                       onChange={(e) => setEditingColumn({ ...editingColumn, color: e.target.value })}
-                      className="w-24 rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-2 py-1 text-xs text-gray-700 dark:text-gray-300 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                      className="w-24 rounded-lg border border-edge bg-white dark:bg-gray-700 px-2 py-1 text-xs text-gray-700 dark:text-gray-300 outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
                     />
                   </div>
                 </div>
@@ -897,7 +897,7 @@ export function SettingsPanel({
                     wipLimit: e.target.value ? Math.max(1, Number(e.target.value)) : null,
                   })}
                   placeholder="Unlimited"
-                  className="mt-1 w-full rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 placeholder:text-gray-400 dark:placeholder:text-gray-500"
+                  className="mt-1 w-full rounded-lg border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20 placeholder:text-gray-400 dark:placeholder:text-gray-500"
                 />
               </div>
 
@@ -918,7 +918,7 @@ export function SettingsPanel({
             <div className="mt-6 flex justify-end gap-2">
               <button
                 onClick={() => setEditingColumn(null)}
-                className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
+                className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
               >
                 Cancel
               </button>
@@ -959,7 +959,7 @@ export function SettingsPanel({
               <select
                 value={deleteConfirm.migrateToId}
                 onChange={(e) => setDeleteConfirm({ ...deleteConfirm, migrateToId: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                className="mt-1 w-full rounded-lg border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
               >
                 <option value="">Delete cards too</option>
                 {sortedColumns
@@ -975,7 +975,7 @@ export function SettingsPanel({
             <div className="mt-6 flex justify-end gap-2">
               <button
                 onClick={() => setDeleteConfirm(null)}
-                className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
+                className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
               >
                 Cancel
               </button>
@@ -1012,7 +1012,7 @@ export function SettingsPanel({
                   type="text"
                   value={editingTag.name}
                   onChange={(e) => setEditingTag({ ...editingTag, name: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                  className="mt-1 w-full rounded-lg border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
                 />
               </div>
 
@@ -1021,7 +1021,7 @@ export function SettingsPanel({
                 <select
                   value={editingTag.categoryId}
                   onChange={(e) => setEditingTag({ ...editingTag, categoryId: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                  className="mt-1 w-full rounded-lg border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
                 >
                   {(state.tagCategories ?? []).map((cat) => (
                     <option key={cat.id} value={cat.id}>
@@ -1058,7 +1058,7 @@ export function SettingsPanel({
                   <input
                     value={editingTag.color}
                     onChange={(e) => setEditingTag({ ...editingTag, color: e.target.value })}
-                    className="w-24 rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-2 py-1 text-xs text-gray-700 dark:text-gray-300 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                    className="w-24 rounded-lg border border-edge bg-white dark:bg-gray-700 px-2 py-1 text-xs text-gray-700 dark:text-gray-300 outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
                   />
                 </div>
               </div>
@@ -1087,7 +1087,7 @@ export function SettingsPanel({
             <div className="mt-6 flex justify-end gap-2">
               <button
                 onClick={() => setEditingTag(null)}
-                className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
+                className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
               >
                 Cancel
               </button>
@@ -1128,7 +1128,7 @@ export function SettingsPanel({
                   type="text"
                   value={editingCategory.name}
                   onChange={(e) => setEditingCategory({ ...editingCategory, name: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                  className="mt-1 w-full rounded-lg border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
                 />
               </div>
             </div>
@@ -1136,7 +1136,7 @@ export function SettingsPanel({
             <div className="mt-6 flex justify-end gap-2">
               <button
                 onClick={() => setEditingCategory(null)}
-                className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-300 dark:hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
+                className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:border-gray-500 hover:bg-gray-50 dark:hover:bg-gray-600"
               >
                 Cancel
               </button>

@@ -657,7 +657,7 @@ export function MetricsDashboard({
             <button
               onClick={handleDownloadPNG}
               disabled={isDownloading}
-              className="flex items-center gap-1.5 rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-700 dark:text-gray-300 transition hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-50"
+              className="flex items-center gap-1.5 rounded-lg border border-edge bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-700 dark:text-gray-300 transition hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-50"
               aria-label="Download as PNG"
             >
               <Download size={16} />
@@ -847,7 +847,7 @@ export function MetricsDashboard({
                     >
                       <div className="flex items-center justify-between gap-3">
                         <span className="min-w-0 truncate text-sm font-medium text-gray-900 dark:text-white">{session.cardTitle}</span>
-                        <span className="shrink-0 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium uppercase text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
+                        <span className="shrink-0 rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-medium uppercase text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
                           {session.outcome}
                         </span>
                       </div>
@@ -886,7 +886,7 @@ export function MetricsDashboard({
         <div className="mt-6 flex justify-end">
           <button
             onClick={onClose}
-            className="rounded-full border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-800 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 transition hover:bg-gray-200 dark:hover:bg-gray-700"
+            className="rounded-full border border-edge bg-gray-100 dark:bg-gray-800 px-4 py-2 text-sm text-gray-700 dark:text-gray-300 transition hover:bg-gray-200 dark:hover:bg-gray-700"
           >
             Close
           </button>

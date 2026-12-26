@@ -24,7 +24,7 @@ function CardList({ cards, onOpenCard, empty }: { cards: Card[]; onOpenCard: (ca
         <button
           key={card.id}
           onClick={() => onOpenCard(card)}
-          className="flex w-full items-center justify-between rounded-lg border border-gray-200 bg-white px-3 py-2 text-left text-sm text-gray-800 transition hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-100 dark:hover:bg-gray-800"
+          className="flex w-full items-center justify-between rounded-lg border border-edge bg-white px-3 py-2 text-left text-sm text-gray-800 transition hover:bg-gray-50 dark:bg-gray-950 dark:text-gray-100 dark:hover:bg-gray-800"
         >
           <span className="min-w-0 truncate">{card.title}</span>
           <ArrowRight size={14} className="ml-2 shrink-0 text-gray-400" />
@@ -91,7 +91,7 @@ export function DailyShutdownPanel({ open, cards, columns, metrics, onClose, onO
               Shutdown complete
             </span>
           )}
-          <button onClick={onClose} className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800">
+          <button onClick={onClose} className="rounded-lg border border-edge bg-white px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-gray-800">
             Close
           </button>
           <button onClick={() => onComplete(summary.date)} className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-700">

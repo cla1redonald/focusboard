@@ -86,7 +86,7 @@ function ChecklistSection({
     <div>
       <div className="flex items-center justify-between">
         <label className="text-xs text-gray-500 dark:text-gray-400">Checklist</label>
-        <span className="text-[10px] text-gray-400">Drag to reorder • Enter to add</span>
+        <span className="text-xs text-gray-400">Drag to reorder • Enter to add</span>
       </div>
       <div className="mt-2 space-y-2">
         <DndContext
@@ -201,7 +201,7 @@ function SortableChecklistItem({
         onKeyDown={onKeyDown}
         data-checklist-input
         placeholder="Type here..."
-        className="flex-1 rounded-xl border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500"
+        className="flex-1 rounded-xl border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400"
       />
       <button
         onClick={onDelete}
@@ -474,7 +474,7 @@ export function CardModal({
             <input
               value={draft.title}
               onChange={(e) => update({ title: e.target.value })}
-              className="mt-1.5 w-full rounded-md border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+              className="mt-1.5 w-full rounded-md border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
             />
           </div>
 
@@ -487,25 +487,25 @@ export function CardModal({
                   value={draft.icon ?? ""}
                   onChange={(e) => update({ icon: e.target.value })}
                   placeholder="Type or paste emoji"
-                  className="w-32 rounded-md border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-center text-lg text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                  className="w-32 rounded-md border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-center text-lg text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
                 />
                 {draft.icon && (
                   <button
                     type="button"
                     onClick={() => update({ icon: undefined })}
-                    className="rounded-md border border-gray-200 dark:border-gray-600 bg-gray-50 dark:bg-gray-700 px-3 py-2 text-xs text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-600"
+                    className="rounded-md border border-edge bg-gray-50 dark:bg-gray-700 px-3 py-2 text-xs text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-600"
                   >
                     Clear
                   </button>
                 )}
-                <span className="text-[10px] text-gray-400">
+                <span className="text-xs text-gray-400">
                   Tip: Press {navigator.platform.includes("Mac") ? "⌘+Ctrl+Space" : "Win+."} for full emoji keyboard
                 </span>
               </div>
               {/* Recent emojis */}
               {recentEmojis.length > 0 && (
                 <div>
-                  <div className="text-[10px] text-gray-400 mb-1">Recently used</div>
+                  <div className="text-xs text-gray-400 mb-1">Recently used</div>
                   <div className="flex flex-wrap gap-1">
                     {recentEmojis.map((emoji) => (
                       <button
@@ -553,7 +553,7 @@ export function CardModal({
                 trimNotesEdit(draft.notes ?? "", e.target, (e.nativeEvent as InputEvent).inputType);
                 update({ notes: e.target.value });
               }}
-              className="mt-1.5 w-full min-h-[90px] rounded-md border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+              className="mt-1.5 w-full min-h-[90px] rounded-md border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
             />
             {/* Always rendered, so screen readers announce the message when it appears. */}
             <div role="status">
@@ -575,7 +575,7 @@ export function CardModal({
                   const newLink: CardLink = { id: nanoid(), url: "", label: "" };
                   update({ links: [...(draft.links ?? []), newLink] });
                 }}
-                className="flex items-center gap-1 text-xs text-emerald-600 hover:text-emerald-700"
+                className="flex items-center gap-1 text-xs text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300"
               >
                 <Plus size={12} />
                 Add link
@@ -596,7 +596,7 @@ export function CardModal({
                         update({ links: newLinks });
                       }}
                       placeholder="https://..."
-                      className="w-full rounded-md border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                      className="w-full rounded-md border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
                     />
                     <input
                       value={link.label ?? ""}
@@ -606,7 +606,7 @@ export function CardModal({
                         update({ links: newLinks });
                       }}
                       placeholder="Label (optional)"
-                      className="w-full rounded-md border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-1.5 text-xs text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                      className="w-full rounded-md border border-edge bg-white dark:bg-gray-700 px-3 py-1.5 text-xs text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
                     />
                   </div>
                   <button
@@ -639,7 +639,7 @@ export function CardModal({
                 update({ dueDate: e.target.value ? new Date(e.target.value).toISOString() : undefined })
               }
               onClick={(e) => (e.target as HTMLInputElement).showPicker?.()}
-              className="mt-1.5 w-full rounded-md border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+              className="mt-1.5 w-full rounded-md border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
             />
           </div>
 
@@ -676,7 +676,7 @@ export function CardModal({
                 <button
                   type="button"
                   onClick={() => update({ backgroundImage: undefined })}
-                  className="text-xs text-rose-600 hover:text-rose-700"
+                  className="text-xs text-rose-600 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300"
                 >
                   Remove
                 </button>
@@ -696,7 +696,7 @@ export function CardModal({
                   <button
                     type="button"
                     onClick={() => { setShowUnsplashPicker(true); setShowUrlInput(false); }}
-                    className="text-xs text-emerald-600 hover:text-emerald-700"
+                    className="text-xs text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300"
                   >
                     Search Unsplash
                   </button>
@@ -704,7 +704,7 @@ export function CardModal({
                   <button
                     type="button"
                     onClick={() => { setShowUrlInput(true); setShowUnsplashPicker(false); }}
-                    className="text-xs text-emerald-600 hover:text-emerald-700"
+                    className="text-xs text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300"
                   >
                     Paste URL
                   </button>
@@ -741,7 +741,7 @@ export function CardModal({
                     value={customUrl}
                     onChange={(e) => setCustomUrl(e.target.value)}
                     placeholder="https://..."
-                    className="flex-1 rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-600 px-3 py-1.5 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500"
+                    className="flex-1 rounded-lg border border-edge bg-white dark:bg-gray-600 px-3 py-1.5 text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400"
                   />
                   <button
                     type="button"
@@ -760,12 +760,12 @@ export function CardModal({
                   <button
                     type="button"
                     onClick={() => { setShowUrlInput(false); setCustomUrl(""); }}
-                    className="rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-1.5 text-xs text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-600"
+                    className="rounded-lg border border-edge bg-white dark:bg-gray-700 px-3 py-1.5 text-xs text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-600"
                   >
                     Cancel
                   </button>
                 </div>
-                <div className="mt-2 text-[10px] text-gray-400">
+                <div className="mt-2 text-xs text-gray-400">
                   Tip: For Google Drive, use "Get link" → "Anyone with the link" and change /file/d/ID/view to /uc?id=ID
                 </div>
               </div>
@@ -791,7 +791,7 @@ export function CardModal({
                 <button
                   type="button"
                   onClick={() => setShowAddTag(!showAddTag)}
-                  className="text-xs text-emerald-600 hover:text-emerald-700"
+                  className="text-xs text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300"
                 >
                   {showAddTag ? "Cancel" : "+ Add custom tag"}
                 </button>
@@ -806,7 +806,7 @@ export function CardModal({
                     value={newTagName}
                     onChange={(e) => setNewTagName(e.target.value)}
                     placeholder="Tag name"
-                    className="flex-1 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-sm text-gray-900 outline-none focus:border-emerald-500"
+                    className="flex-1 rounded-lg border border-edge bg-white px-3 py-1.5 text-sm text-gray-900 outline-none focus:border-emerald-500 dark:focus:border-emerald-400"
                   />
                   <button
                     type="button"
@@ -855,7 +855,7 @@ export function CardModal({
                     if (categoryTags.length === 0) return null;
                     return (
                       <div key={category.id}>
-                        <div className="text-[10px] font-medium uppercase tracking-wide text-gray-400 mb-1.5">
+                        <div className="text-xs font-medium uppercase tracking-wide text-gray-400 mb-1.5">
                           {category.name}
                         </div>
                         <div className="flex flex-wrap gap-1.5">
@@ -876,16 +876,12 @@ export function CardModal({
                                 className={`
                                   inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium
                                   transition-all duration-150
+                                  bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300
                                   ${isSelected
-                                    ? "ring-2 ring-offset-1"
-                                    : "opacity-60 hover:opacity-100"
+                                    ? "ring-2 ring-gray-900 dark:ring-gray-100"
+                                    : "hover:bg-gray-200 dark:hover:bg-gray-600"
                                   }
                                 `}
-                                style={{
-                                  backgroundColor: `${tag.color}20`,
-                                  color: tag.color,
-                                  ...(isSelected ? { ringColor: tag.color } : {}),
-                                }}
                               >
                                 <span
                                   className="h-2 w-2 rounded-full"
@@ -906,7 +902,7 @@ export function CardModal({
                   if (customTags.length === 0) return null;
                   return (
                     <div>
-                      <div className="text-[10px] font-medium uppercase tracking-wide text-gray-400 mb-1.5">
+                      <div className="text-xs font-medium uppercase tracking-wide text-gray-400 mb-1.5">
                         Custom
                       </div>
                       <div className="flex flex-wrap gap-1.5">
@@ -927,16 +923,12 @@ export function CardModal({
                               className={`
                                 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium
                                 transition-all duration-150
+                                bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300
                                 ${isSelected
-                                  ? "ring-2 ring-offset-1"
-                                  : "opacity-60 hover:opacity-100"
+                                  ? "ring-2 ring-gray-900 dark:ring-gray-100"
+                                  : "hover:bg-gray-200 dark:hover:bg-gray-600"
                                 }
                               `}
-                              style={{
-                                backgroundColor: `${tag.color}20`,
-                                color: tag.color,
-                                ...(isSelected ? { ringColor: tag.color } : {}),
-                              }}
                             >
                               <span
                                 className="h-2 w-2 rounded-full"
@@ -1042,14 +1034,14 @@ export function CardModal({
                             });
                             setAiSuggestions(aiSuggestions.filter((_, i) => i !== idx));
                           }}
-                          className="text-emerald-500 hover:text-emerald-600"
+                          className="text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300"
                           title="Add to checklist"
                         >
                           +
                         </button>
                         <span className="flex-1 text-gray-700 dark:text-gray-300">{suggestion.text}</span>
                         {suggestion.estimatedEffort && (
-                          <span className={`text-[10px] px-1.5 py-0.5 rounded ${
+                          <span className={`text-xs px-1.5 py-0.5 rounded ${
                             suggestion.estimatedEffort === "quick"
                               ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400"
                               : suggestion.estimatedEffort === "medium"
@@ -1096,7 +1088,7 @@ export function CardModal({
                 <label className="text-xs text-gray-500">Relationships</label>
                 <button
                   onClick={() => setShowRelationPicker(!showRelationPicker)}
-                  className="text-xs text-emerald-600 hover:text-emerald-700"
+                  className="text-xs text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300"
                 >
                   {showRelationPicker ? "Cancel" : "+ Add relationship"}
                 </button>
@@ -1166,8 +1158,8 @@ export function CardModal({
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <Upload size={24} className="mx-auto text-gray-400" />
-                  <p className="mt-1 text-sm text-gray-600">
-                    Drop files here or <span className="text-emerald-600">browse</span>
+                  <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">
+                    Drop files here or <span className="text-emerald-600 dark:text-emerald-400">browse</span>
                   </p>
                   <p className="text-xs text-gray-400">Max 10MB per file</p>
                   <input
@@ -1181,7 +1173,7 @@ export function CardModal({
 
                 {/* Upload error */}
                 {uploadError && (
-                  <div className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-600">
+                  <div className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-600 dark:border-red-800 dark:bg-red-900/20 dark:text-red-400">
                     {uploadError}
                   </div>
                 )}
@@ -1273,7 +1265,7 @@ export function CardModal({
             {onArchive && (
               <button
                 onClick={() => onArchive(draft.id)}
-                className="flex items-center justify-center gap-2 rounded-md border border-gray-200 dark:border-gray-600 bg-gray-50 dark:bg-gray-700 px-4 py-2 text-sm text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-600"
+                className="flex items-center justify-center gap-2 rounded-md border border-edge bg-gray-50 dark:bg-gray-700 px-4 py-2 text-sm text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-600"
               >
                 <Archive size={16} />
                 Archive
@@ -1293,7 +1285,7 @@ export function CardModal({
           <div className="order-1 flex gap-2 sm:order-2">
             <button
               onClick={onClose}
-              className="flex-1 rounded-md border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-700 px-4 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-600 sm:flex-none"
+              className="flex-1 rounded-md border border-edge bg-white dark:bg-gray-700 px-4 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-600 sm:flex-none"
             >
               Cancel
             </button>

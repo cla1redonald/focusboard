@@ -195,7 +195,7 @@ export function CommandPalette({
                 placeholder="Search cards, columns, or actions..."
                 className="flex-1 bg-transparent text-sm text-gray-900 dark:text-white outline-none placeholder:text-gray-400 dark:placeholder:text-gray-500"
               />
-              <kbd className="rounded border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 px-1.5 py-0.5 text-[10px] text-gray-500 dark:text-gray-400">
+              <kbd className="rounded border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 px-1.5 py-0.5 text-xs text-gray-500 dark:text-gray-400">
                 ESC
               </kbd>
             </div>
@@ -239,7 +239,7 @@ export function CommandPalette({
                             {item.column.title}
                           </div>
                         </div>
-                        <span className="text-[10px] text-gray-400 dark:text-gray-500 uppercase">Card</span>
+                        <span className="text-xs text-gray-400 dark:text-gray-500 uppercase">Card</span>
                       </div>
                     )}
 
@@ -251,7 +251,7 @@ export function CommandPalette({
                             Jump to {item.column.title}
                           </div>
                         </div>
-                        <span className="text-[10px] text-gray-400 dark:text-gray-500 uppercase">Column</span>
+                        <span className="text-xs text-gray-400 dark:text-gray-500 uppercase">Column</span>
                       </div>
                     )}
 
@@ -261,7 +261,7 @@ export function CommandPalette({
                         <div className="flex-1">
                           <div className="text-sm font-medium text-gray-900 dark:text-white">{item.label}</div>
                         </div>
-                        <span className="text-[10px] text-gray-400 dark:text-gray-500 uppercase">Action</span>
+                        <span className="text-xs text-gray-400 dark:text-gray-500 uppercase">Action</span>
                       </div>
                     )}
                   </div>
@@ -270,7 +270,7 @@ export function CommandPalette({
             </div>
 
             {/* Footer hints */}
-            <div className="flex items-center justify-between border-t border-gray-200 dark:border-gray-700 px-4 py-2 text-[10px] text-gray-500 dark:text-gray-400">
+            <div className="flex items-center justify-between border-t border-gray-200 dark:border-gray-700 px-4 py-2 text-xs text-gray-500 dark:text-gray-400">
               <div className="flex items-center gap-3">
                 <span className="flex items-center gap-1">
                   <kbd className="rounded border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 px-1 py-0.5">↑</kbd>

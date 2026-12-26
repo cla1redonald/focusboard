@@ -47,7 +47,8 @@ export function getDaysUntilDue(card: Card): number | null {
 }
 
 /**
- * Get urgency color for visual indicators
+ * Urgency colour for the timeline chart bars and legend.
+ * Cards on the board do not use it: a card says lateness in words, in quiet text.
  */
 export function getUrgencyColor(level: UrgencyLevel): string {
   switch (level) {
@@ -61,24 +62,6 @@ export function getUrgencyColor(level: UrgencyLevel): string {
       return "#3B82F6"; // Blue
     default:
       return "transparent";
-  }
-}
-
-/**
- * Get subtle background color for card based on urgency
- */
-export function getUrgencyBackgroundColor(level: UrgencyLevel): string | undefined {
-  switch (level) {
-    case "critical":
-      return "rgba(220, 38, 38, 0.08)"; // Very subtle red
-    case "high":
-      return "rgba(249, 115, 22, 0.08)"; // Very subtle orange
-    case "medium":
-      return "rgba(234, 179, 8, 0.06)"; // Very subtle yellow
-    case "low":
-      return "rgba(59, 130, 246, 0.05)"; // Very subtle blue
-    default:
-      return undefined;
   }
 }
 
