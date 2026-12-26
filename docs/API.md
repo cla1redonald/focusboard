@@ -474,7 +474,7 @@ Break a task into 3–8 ordered, actionable subtasks for the board. Body: `{ tit
 
 #### `POST /api/ai/daily-focus`
 
-Pick the top 3–5 cards to focus on today. Body: `{ cards*: CardInput[], completedToday?, avgCycleTime?, wipLimit? }` — blocked/done cards are filtered out first. Returns `{ success, suggestions: [{ cardId, reason, priority: 1|2|3 }], insight? }`; suggestions are validated to reference real card ids. Empty board → friendly insight, no LLM call. `max_tokens` 400.
+Pick the top 3–5 cards to focus on today. Body: `{ cards*: CardInput[], completedToday?, avgCycleTime?, wipLimit? }` — blocked/done cards are filtered out first. The route works out each card's days overdue or days left and sends them to the model, which is told to use them as given in its reasons. Returns `{ success, suggestions: [{ cardId, reason, priority: 1|2|3 }], insight? }`; suggestions are validated to reference real card ids. Empty board → friendly insight, no LLM call. `max_tokens` 400.
 
 #### `POST /api/ai/parse-card`
 

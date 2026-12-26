@@ -432,7 +432,9 @@ type Settings = {
 
 ## Card Mutation Functions
 
-External writes (CLI / MCP / API) go through two `SECURITY DEFINER` RPC functions, called with the **service-role key** (the API layer owns auth + validation). After Phase 4b they operate on the `cards` table directly.
+External writes (CLI / MCP / API) go through two RPC functions, called with the **service-role key** (the API layer owns auth + validation). After Phase 4b they operate on the `cards` table directly.
+
+Both functions are `SECURITY INVOKER`. The API calls them with the service role, which **bypasses** row level security, so for API calls the only check on `p_user` is the API's own: it must pass the id of the authenticated caller. For a direct call with the anon key or a user session, the owner policies on `app_state` and `cards` apply, so a `p_user` that is not the caller's own finds no board or card. (Migration `20261226143032_card_functions_security_invoker.sql`.)
 
 ### `fb_add_card(p_user uuid, p_card jsonb) → jsonb`
 
