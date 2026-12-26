@@ -297,7 +297,11 @@ The atomic claim — `UPDATE … WHERE used_at IS NULL AND expires_at > now() AN
 
 #### `ai_usage` and `agent_runs`
 
-Both come from `20261225120000_ai_usage_and_agent_runs.sql`. Both have **RLS enabled with no policies**, all rights revoked from `anon` and `authenticated`, and are written only through functions that `service_role` alone may execute. The browser never touches them.
+Both come from `20261225120000_ai_usage_and_agent_runs.sql`. Both have **RLS enabled with no policies** and all rights revoked from `anon` and `authenticated`. The API writes them through the functions below with the service-role key. The browser never touches them.
+
+**The tables are the protection, not the functions.** The functions are `SECURITY INVOKER`, so they run with the caller's own rights. `anon` and `authenticated` may call them, but the first table a function touches answers `permission denied`, so nothing is read or written. The one answer that touches no table is `fb_ai_consume` with a limit of null, 0 or less, which is always `(false, 0)`. Do not make any of them `SECURITY DEFINER`.
+
+**Do not revoke `EXECUTE` on them.** Where `supautils.hint_roles` is set (seen on the Supabase image `postgres:17.6.1.106`), a call by one of the listed roles to a function it may not execute crashes the database backend, and Postgres then drops every connection and restarts. An earlier version of the migration did revoke it. The current file grants it back, so running it again repairs a database that has the earlier version.
 
 **The API works without this migration.** If the functions are missing it counts AI requests and records command bar runs in memory, per server instance, and logs that it is doing so. That is weaker in two ways: the daily limit is per instance, not per user across instances, and a retry or an Undo that lands on a different instance does not find the run. Apply the migration to make both durable.
 
@@ -506,7 +510,7 @@ RLS is enabled on every table. Two patterns are used:
 
 ### Service-Role-Only RLS Pattern
 
-`api_tokens`, `mcp_confirmations`, and the four `oauth_*` tables enable RLS **with zero user policies**. With RLS on and no policy granting access, the anon and authenticated roles can read/write **nothing**. Only the service-role key — which bypasses RLS — can touch these tables. Agents never hit Supabase directly; they go through the API layer (Hono), which uses the service-role key exclusively. This is the intended contract for a future hosted-MCP endpoint.
+`api_tokens`, `mcp_confirmations`, `ai_usage`, `agent_runs`, and the four `oauth_*` tables enable RLS **with zero user policies**. With RLS on and no policy granting access, the anon and authenticated roles can read/write **nothing**. Only the service-role key, which bypasses RLS, can touch these tables. Agents never hit Supabase directly; they go through the API layer (Hono), which uses the service-role key exclusively. This is the intended contract for a future hosted-MCP endpoint.
 
 ```sql
 ALTER TABLE mcp_confirmations ENABLE ROW LEVEL SECURITY;

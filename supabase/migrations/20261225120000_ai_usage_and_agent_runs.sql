@@ -13,8 +13,17 @@
 --                second run, and Undo reads the journal.
 --
 -- Design notes:
---   - RLS is enabled with NO policies, and the functions can only be executed by
---     service_role. Browsers never touch these tables: they go through the API.
+--   - The tables are the protection. RLS is enabled with NO policies and every right on
+--     them is revoked from anon and authenticated. Browsers go through the API, which
+--     uses service_role.
+--   - The functions are SECURITY INVOKER (the default), so they run with the caller's own
+--     rights: anon and authenticated may call them, but the first table they touch refuses
+--     with "permission denied". Never make one SECURITY DEFINER. The one answer that
+--     touches no table is fb_ai_consume with a limit of null, 0 or less: a fixed (false, 0).
+--   - EXECUTE is deliberately NOT revoked from anon and authenticated. On Supabase images
+--     where supautils.hint_roles is set (seen on postgres 17.6.1.106), a call by one of
+--     those roles to a function it may not execute crashes the backend, and Postgres then
+--     restarts every connection. Anyone with the public anon key could do that at will.
 --   - Every write to a run is conditional on the run's status, inside one statement or
 --     under a row lock, so two server instances cannot both own a run.
 --   - Journals can hold card text (the notes a change replaced). Rows are deleted when
@@ -77,7 +86,6 @@ begin
 end;
 $$;
 
-revoke execute on function public.fb_ai_consume(uuid, integer) from public, anon, authenticated;
 grant execute on function public.fb_ai_consume(uuid, integer) to service_role;
 
 -- ── agent_runs ────────────────────────────────────────────────────────────────
@@ -291,13 +299,20 @@ begin
 end;
 $$;
 
-revoke execute on function public.fb_agent_run_claim(uuid, text, text, integer, integer) from public, anon, authenticated;
-revoke execute on function public.fb_agent_run_append(uuid, text, jsonb) from public, anon, authenticated;
-revoke execute on function public.fb_agent_run_finish(uuid, text, jsonb) from public, anon, authenticated;
-revoke execute on function public.fb_agent_run_begin_undo(uuid, text, integer, integer) from public, anon, authenticated;
-revoke execute on function public.fb_agent_run_finish_undo(uuid, text, jsonb) from public, anon, authenticated;
-revoke execute on function public.fb_agent_run_abandon(uuid, text) from public, anon, authenticated;
-revoke execute on function public.fb_agent_run_release_undo(uuid, text) from public, anon, authenticated;
+-- An earlier version of this file revoked EXECUTE from the three roles named here. Put it
+-- back for a database that ran it, because "create or replace" keeps a function's old
+-- rights. The design notes at the top say why it must not be revoked.
+grant execute on function
+  public.fb_ai_consume(uuid, integer),
+  public.fb_agent_run_claim(uuid, text, text, integer, integer),
+  public.fb_agent_run_append(uuid, text, jsonb),
+  public.fb_agent_run_finish(uuid, text, jsonb),
+  public.fb_agent_run_begin_undo(uuid, text, integer, integer),
+  public.fb_agent_run_finish_undo(uuid, text, jsonb),
+  public.fb_agent_run_abandon(uuid, text),
+  public.fb_agent_run_release_undo(uuid, text)
+to public, anon, authenticated;
+
 grant execute on function public.fb_agent_run_claim(uuid, text, text, integer, integer) to service_role;
 grant execute on function public.fb_agent_run_append(uuid, text, jsonb) to service_role;
 grant execute on function public.fb_agent_run_finish(uuid, text, jsonb) to service_role;

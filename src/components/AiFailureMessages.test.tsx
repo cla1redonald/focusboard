@@ -148,7 +148,7 @@ describe("Weekly Plan panel", () => {
     expect(ai.getWeeklyPlan).toHaveBeenCalledTimes(1);
   });
 
-  describe("changing week", () => {
+  describe("changing week or refreshing", () => {
     type Pending = { week: string; answer: (value: unknown) => Promise<void> };
     /** Every request stays open until the test answers it. */
     function holdAnswers(): Pending[] {
@@ -166,7 +166,7 @@ describe("Weekly Plan panel", () => {
     };
     const plan = (goal: string) => ({ suggestions: [{ cardId: "c1", suggestedDate: "2026-01-01", reason: goal }], weeklyGoal: goal });
 
-    it("while a plan is loading ends with the new week's plan, and never shows the old week's", async () => {
+    it("changing week while a plan is loading ends with the new week's plan, and never shows the old week's", async () => {
       const requests = holdAnswers();
       const user = userEvent.setup();
       render(<WeeklyPlanPanel {...props} />);
@@ -184,7 +184,7 @@ describe("Weekly Plan panel", () => {
       expect(requests).toHaveLength(2);
     });
 
-    it("while a plan is loading does not show the old week's failure either", async () => {
+    it("changing week while a plan is loading does not show the old week's failure either", async () => {
       const requests = holdAnswers();
       const user = userEvent.setup();
       render(<WeeklyPlanPanel {...props} />);
@@ -194,7 +194,7 @@ describe("Weekly Plan panel", () => {
       expect(requests).toHaveLength(2);
     });
 
-    it("and back again while a plan is loading keeps the one request, whose answer still fits", async () => {
+    it("changing week and back again while a plan is loading keeps the one request, whose answer still fits", async () => {
       const requests = holdAnswers();
       const user = userEvent.setup();
       render(<WeeklyPlanPanel {...props} />);
@@ -205,7 +205,7 @@ describe("Weekly Plan panel", () => {
       expect(requests).toHaveLength(1);
     });
 
-    it("after a plan has loaded takes the old plan off the screen, even if the new week fails", async () => {
+    it("changing week after a plan has loaded takes the old plan off the screen, even if the new week fails", async () => {
       const requests = holdAnswers();
       const user = userEvent.setup();
       render(<WeeklyPlanPanel {...props} />);
@@ -215,6 +215,20 @@ describe("Weekly Plan panel", () => {
       await requests[1].answer(null);
       expect(screen.getByRole("alert")).toBeInTheDocument();
       expect(screen.queryByText(/Old week goal/)).toBeNull();
+    });
+
+    it("refreshing takes the old suggestions, goal and warning off the screen, even if it fails", async () => {
+      const requests = holdAnswers();
+      const user = userEvent.setup();
+      render(<WeeklyPlanPanel {...props} />);
+      await requests[0].answer({ ...plan("Old goal"), capacityWarning: "Old warning" });
+      expect(screen.getByText("Old warning")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Refresh suggestions" }));
+      expect(requests).toHaveLength(2);
+      await requests[1].answer(null);
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+      expect(screen.queryByText(/Old goal/)).toBeNull();
+      expect(screen.queryByText("Old warning")).toBeNull();
     });
   });
 });

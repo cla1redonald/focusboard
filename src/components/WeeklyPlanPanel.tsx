@@ -423,6 +423,8 @@ export function WeeklyPlanPanel({
               onClick={() => {
                 setHasLoaded(false);
                 setSuggestions([]);
+                setWeeklyGoal(undefined);
+                setCapacityWarning(undefined);
                 setAppliedSuggestions(new Set());
                 setLoadFailed(false);
               }}

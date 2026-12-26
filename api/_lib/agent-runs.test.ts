@@ -154,6 +154,27 @@ describe("MemoryRunStore", () => {
     expect(cleanUp).toContain("and (undo_status is distinct from 'running' or undo_started_at <= now() - make_interval(secs => p_stale_seconds))");
   });
 
+  it("leaves the migration's functions callable, and keeps callers out at the tables", () => {
+    // On the hosted Postgres image a refused function call by anon or authenticated crashes the
+    // database, so the tables must do the refusing. Text only: no test database runs the SQL.
+    const sql = readFileSync(new URL("../../supabase/migrations/20261225120000_ai_usage_and_agent_runs.sql", import.meta.url), "utf8")
+      .replace(/--.*$/gm, "").replace(/\s+/g, " ").toLowerCase();
+    const functions = [...sql.matchAll(/create or replace function (public\.\w+)/g)].map((m) => m[1]);
+    expect(functions).toHaveLength(8);
+    expect(sql).not.toMatch(/revoke [^;]* on (all )?(function|routine)/);
+    expect(sql).not.toContain("security definer");
+    const restored = /grant execute on function ([^;]*) to public, anon, authenticated;/.exec(sql)?.[1] ?? "";
+    for (const name of functions) {
+      expect(restored).toContain(`${name}(`);
+      expect(sql).toMatch(new RegExp(`grant execute on function ${name}\\([^)]*\\) to service_role;`));
+    }
+    for (const table of ["public.ai_usage", "public.agent_runs"]) {
+      expect(sql).toContain(`alter table ${table} enable row level security;`);
+      expect(sql).toContain(`revoke all on ${table} from anon, authenticated;`);
+    }
+    expect(sql).not.toContain("create policy");
+  });
+
   describe("undo", () => {
     const entries = [intent(1, "add_card"), outcome(1, [card("n1", "added", 1)])];
     beforeEach(async () => {
