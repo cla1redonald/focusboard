@@ -26,6 +26,24 @@ type DailyFocusResponse = {
   insight?: string;
 };
 
+// The calendar days between today and the due date's date part, in words.
+// Null when the due date does not start with a real YYYY-MM-DD date.
+function dayCount(dueDate: string, today: string): string | null {
+  const key = /^\d{4}-\d{2}-\d{2}(?=$|[T ])/.exec(dueDate)?.[0];
+  if (!key) return null;
+
+  const due = new Date(`${key}T00:00:00Z`);
+  // Date rolls 2026-02-30 over into March, so check that it reads back unchanged.
+  if (Number.isNaN(due.getTime()) || !due.toISOString().startsWith(key)) return null;
+
+  const days = (due.getTime() - Date.parse(today)) / 86_400_000;
+  if (days === 0) return "Due today";
+
+  const count = Math.abs(days);
+  const unit = count === 1 ? "day" : "days";
+  return days < 0 ? `Overdue by ${count} ${unit}` : `Due in ${count} ${unit}`;
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   // CORS headers
   setCorsHeaders(req, res);
@@ -77,7 +95,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const cardList = availableCards
       .map((c) => {
         const parts = [`- ID: ${c.id}`, `Title: "${c.title}"`, `Column: ${c.column}`];
-        if (c.dueDate) parts.push(`Due: ${c.dueDate}`);
+        if (c.dueDate) {
+          parts.push(`Due: ${c.dueDate}`);
+          const count = dayCount(c.dueDate, today);
+          if (count) parts.push(count);
+        }
         if (c.urgencyLevel && c.urgencyLevel !== "none") parts.push(`Urgency: ${c.urgencyLevel}`);
         if (c.tags?.length) parts.push(`Tags: ${c.tags.join(", ")}`);
         return parts.join(" | ");
@@ -98,6 +120,8 @@ Average task completion time: ${avgCycleTime ? `${Math.round(avgCycleTime / 8640
 
 Available tasks:
 ${cardList}
+
+Use the day counts given on each card's line. Do not work them out from the dates.
 
 Select the top 3-5 tasks to focus on today. Consider:
 1. OVERDUE tasks (due date < today) - highest priority
