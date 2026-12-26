@@ -83,9 +83,25 @@ jobs:
             fi
           fi
 
-          # Changed files, excluding lockfiles.
+          # Paths this repo keeps out of the review: one git glob a line in .github/review-skip. It is read from
+          # the BASE branch, so a pull request cannot excuse itself. What was left out is named in the log and the comment.
+          SKIP=(); LEFT=(); SKIPPED=""
+          while IFS= read -r glob || [ -n "$glob" ]; do   # the second half keeps a last line with no line break
+            # A comment, and spaces at either end, are dropped. A line that is still not a plain path, or that git
+            # cannot use, is refused aloud. Passed on, it would break the file list below and nothing would be reviewed.
+            glob="$(printf '%s' "${glob%%#*}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+            [ -n "$glob" ] || continue
+            if [[ "$glob" =~ ^[A-Za-z0-9_.*/-]+$ ]] && git diff --name-only "$base...HEAD" -- ":(glob)$glob" >/dev/null 2>&1; then
+              SKIP+=(":(exclude,glob)$glob"); LEFT+=(":(glob)$glob")
+            else echo "::warning title=.github/review-skip::A line was ignored, so its files are reviewed. Use a path inside this repo, with only letters, digits and _ . * / -"; fi
+          done < <(git show "$base:.github/review-skip" 2>/dev/null)
+          if [ "${#LEFT[@]}" -gt 0 ]; then SKIPPED="$(git diff --name-only "$base...HEAD" -- "${LEFT[@]}" | tr '`' "'")"; fi
+          nskip="$(printf '%s' "$SKIPPED" | grep -c . || true)"
+          if [ "$nskip" -gt 0 ]; then echo "Left out by .github/review-skip on $BASE_REF, not sent to the model:"; printf '%s\n' "$SKIPPED" | sed 's/^/| /'; fi
+
+          # Changed files, excluding lockfiles and the paths above.
           FILES=()
-          while IFS= read -r -d '' f; do FILES+=("$f"); done < <(git diff -z --name-only "$base...HEAD" -- . ':(exclude,glob)**/package-lock.json' ':(exclude,glob)**/*.lock')
+          while IFS= read -r -d '' f; do FILES+=("$f"); done < <(git diff -z --name-only "$base...HEAD" -- . ':(exclude,glob)**/package-lock.json' ':(exclude,glob)**/*.lock' "${SKIP[@]}")
           # Lockfiles are long, machine-written and paid for by the token, so they are left out. The comment says so.
           locks="$(git diff --name-only "$base...HEAD" -- ':(glob)**/package-lock.json' ':(glob)**/*.lock' | tr -d '`')"; nlocks="$(printf '%s' "$locks" | grep -c .)"
           if [ "$nlocks" -gt 0 ]; then echo "Lockfiles not sent to the model:"; printf '%s\n' "$locks" | sed 's/^/| /'; fi
@@ -215,6 +231,7 @@ jobs:
             else
               echo "_Mode: advisory — blocks only on a \`VERDICT: MUST-FIX\` line._"
             fi
+            if [ "$nskip" -gt 0 ]; then echo; echo "_$nskip file(s) are under paths this repo keeps out of the review (\`.github/review-skip\`) and were not sent to the model (all named in the log):_"; printf '%s\n' "$SKIPPED" | head -20 | sed 's/.*/- `&`/'; fi
             if [ "$nlocks" -gt 0 ]; then echo; echo "_$nlocks lockfile(s) changed. They are not sent to the model, so check them by hand (all named in the log):_"; printf '%s\n' "$locks" | head -20 | sed 's/.*/- `&`/'; fi
             echo
             cat "$W/findings.md"

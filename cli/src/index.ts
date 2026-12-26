@@ -7,7 +7,7 @@ import { snoozeCommand } from "./commands/snooze.js";
 import { loginCommand, statusCommand, logoutCommand } from "./commands/auth.js";
 import { todayCommand, listCommand, searchCommand, wipCommand } from "./commands/board.js";
 import { focusStartCommand, focusStopCommand, focusStatusCommand, focusHistoryCommand } from "./commands/focus.js";
-import { addCommand, moveCommand, doneCommand, blockCommand } from "./commands/cards.js";
+import { addCommand, moveCommand, doneCommand, blockCommand, editCommand } from "./commands/cards.js";
 import { shutdownCommand, weekCommand } from "./commands/review.js";
 import { mcpCommand } from "./commands/mcp.js";
 
@@ -127,6 +127,18 @@ program
   .argument("<id>", "card id or c-N alias from fb list")
   .option("--reason <reason>", "why it's blocked (required)")
   .action(run(blockCommand));
+
+program
+  .command("edit")
+  .description("change a card's title, notes, due date, tags or blocked reason")
+  .argument("<id>", "card id or c-N alias from fb list")
+  .option("--title <text>", "new title")
+  .option("--notes <text>", "new notes")
+  .option("--due <when>", "today | tomorrow | YYYY-MM-DD | none")
+  .option("--tag <tag>", "tag name (repeatable; replaces all tags)", (v: string, prev: string[]) => [...prev, v], [] as string[])
+  .option("--clear-tags", "remove every tag")
+  .option("--block-reason <text>", "set the blocked reason, or none to remove it (does not move the card)")
+  .action(run(editCommand));
 
 const focus = program.command("focus").description("focus sessions — protect attention, log outcomes");
 
