@@ -66,6 +66,9 @@ function dayCount(dueDate: string, today: string): string | undefined {
   return days < 0 ? `Overdue by ${count} ${unit}` : `Due in ${count} ${unit}`;
 }
 
+/** The board's urgency levels, most urgent first. */
+const URGENCY_ORDER = ["critical", "high", "medium", "low"];
+
 /**
  * How early a card should be offered when the board has more cards than fit: the order
  * the prompt asks the model to prefer. Lower comes first.
@@ -74,7 +77,11 @@ function rank(card: FocusCard, today: string): number {
   const due = card.dueDate?.slice(0, 10);
   if (due && due < today) return 0; // overdue
   if (due === today) return 1;
-  if (card.urgency) return 2;
+  if (card.urgency) {
+    // 2 to 2.4: the most urgent first, a level this code does not know last.
+    const level = URGENCY_ORDER.indexOf(card.urgency);
+    return 2 + (level === -1 ? URGENCY_ORDER.length : level) / 10;
+  }
   if (card.column === "doing") return 3;
   if (due) return 4;
   return 5;

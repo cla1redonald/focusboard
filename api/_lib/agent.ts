@@ -39,7 +39,7 @@ import { BATCH_MOVE_MAX, NOTES_MAX_LENGTH } from "./constants.js";
 import { executeConfirmedOp } from "./confirm-executor.js";
 import { loadBoard, slimCard, tagNameResolver, type BoardData } from "./board.js";
 import { describeAiError, type AiErrorCode } from "./ai-errors.js";
-import { changesFrom, incompleteSummary, type AgentOutcome, type CardChange, type JournalEntry, type JournalIntent, type StepCard } from "./agent-runs.js";
+import { changesFrom, incompleteSummary, sameJson, type AgentOutcome, type CardChange, type JournalEntry, type JournalIntent, type StepCard } from "./agent-runs.js";
 import { MODELS, createMessageHealing, type MessagesClient } from "./models.js";
 import { filterCards, DEFAULT_FILTER } from "../../src/app/filters.js";
 import { getActiveCards } from "../../src/app/today.js";
@@ -537,8 +537,8 @@ export async function runBoardAgent(opts: RunBoardAgentOptions): Promise<AgentRe
   let errorCode: AiErrorCode | undefined;
   let unsure = false;
   let seq = 0;
-  // Mutating calls whose result is unknown, as tool name and arguments.
-  const maybeApplied = new Set<string>();
+  // Mutating calls whose result is unknown.
+  const maybeApplied: { tool: string; input: Record<string, unknown> }[] = [];
 
   // Later pages of a search come from the board its first page was read from. If the board
   // changes in between, a fresh read could shift the pages and skip a card.
@@ -636,15 +636,15 @@ export async function runBoardAgent(opts: RunBoardAgentOptions): Promise<AgentRe
     for (const tu of toolUses) {
       const input = (tu.input ?? {}) as Record<string, unknown>;
       const mutating = tu.name !== READ_TOOL;
-      const signature = `${tu.name}\n${JSON.stringify(input)}`;
       if (now() - startedAt >= TOOL_CUTOFF_MS) {
         outcome = "out_of_time";
         break run;
       }
       if (mutating) {
-        // The same call, word for word, as one whose result is unknown. Running it again
-        // could make the change twice, so it is refused here whatever the model decides.
-        if (maybeApplied.has(signature)) {
+        // The same call as one whose result is unknown, whatever order its arguments come
+        // in. Running it again could make the change twice, so it is refused here whatever
+        // the model decides.
+        if (maybeApplied.some((call) => call.tool === tu.name && sameJson(call.input, input))) {
           steps.push({ tool: tu.name, args: input, ok: false, error: NOT_REPEATED });
           toolResults.push({ type: "tool_result", tool_use_id: tu.id, content: toolResultText({ ok: false, error: NOT_REPEATED }), is_error: true });
           continue;
@@ -678,7 +678,7 @@ export async function runBoardAgent(opts: RunBoardAgentOptions): Promise<AgentRe
         const cards = stepCards(tu.name, input, executed);
         if (cards.some((card) => card.applied === "unknown")) {
           unsure = true;
-          maybeApplied.add(signature);
+          maybeApplied.push({ tool: tu.name, input });
         }
         if (!(await record({ type: "outcome", seq, ok: executed.ok, ...(executed.error ? { error: executed.error } : {}), cards }))) {
           outcome = "stopped";

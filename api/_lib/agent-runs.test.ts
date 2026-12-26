@@ -193,6 +193,8 @@ describe("MemoryRunStore", () => {
     for (const table of ["public.ai_usage", "public.agent_runs"]) {
       expect(sql).toContain(`alter table ${table} enable row level security;`);
       expect(sql).toContain(`revoke all on ${table} from anon, authenticated;`);
+      // Supabase no longer grants new tables to service_role by itself.
+      expect(sql).toContain(`grant select, insert, update, delete on ${table} to service_role;`);
     }
     expect(sql).not.toContain("create policy");
   });

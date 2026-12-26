@@ -88,6 +88,19 @@ describe("ignoreThingsLikeThis", () => {
     expect(h.deps.onWriteFailed).not.toHaveBeenCalled();
   });
 
+  it("undo takes the rule out for a long address too", async () => {
+    const h = harness();
+    ignoreThingsLikeThis(item({ raw_metadata: { from: "notifications.no-reply.customer-orders@mail.shop.example.com" } }), h.deps);
+    await h.flush();
+    expect(h.settings().ignore).toHaveLength(1);
+    // As an earlier version stored it, with the id cut short.
+    h.set({ ...h.settings(), ignore: h.settings().ignore.map((r) => ({ ...r, id: r.id.slice(0, 64) })) });
+
+    h.toasts[0].undoAction?.();
+    await h.flush();
+    expect(h.settings().ignore).toEqual([]);
+  });
+
   it("undo keeps a rule she added in the meantime", async () => {
     const h = harness();
     ignoreThingsLikeThis(item(), h.deps);

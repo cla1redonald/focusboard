@@ -614,3 +614,43 @@ describe("fixes from the final review", () => {
     expect(expired.sort()).toEqual(["due", "snooze-long-over"]);
   });
 });
+
+// From the paid review of pull request 104.
+describe("metadata the caller sent that is not stored as sent", () => {
+  const settings = normalizeCaptureSettings({
+    modes: { email: "add" },
+    ignore: [
+      { id: "r1", source: "email", kind: "sender", value: "news@shop.example" },
+      { id: "r2", source: "email", kind: "channel", value: "offers" },
+    ],
+  });
+  const big = "h".repeat(MAX_METADATA_BYTES);
+
+  it.each([
+    ["sender", { from: "Shop News <news@shop.example>", headers: big }, "r1"],
+    ["channel", { channel: "#Offers", headers: big }, "r2"],
+  ])("still ignores a %s when the metadata is too large to keep", (_kind, metadata, rule) => {
+    const out = prepare({ settings, metadata, mayAdd: true });
+    expect(out).toMatchObject({ outcome: "skipped", skipped: "ignored", needsProcessing: false });
+    expect(out.row.status).toBe("dismissed");
+    // The metadata itself is still dropped whole.
+    expect(out.row.raw_metadata).toEqual({ fb_skip: "ignored", fb_rule: rule });
+  });
+
+  it("does not ignore anyone else because their metadata was too large", () => {
+    const out = prepare({ settings, metadata: { from: "dana@studio.example", headers: big } });
+    expect(out.outcome).toBe("queued");
+    expect(out.row.raw_metadata).toEqual({});
+  });
+
+  it("takes a secret out of a metadata name, at any depth, and keeps ordinary names", () => {
+    const key = ["sk", "ant", "z9y8x7w6v5u4t3s2r1q0p9o8"].join("-");
+    const out = cleanMetadata({ [key]: "a", list: [{ [`key ${key}`]: "b" }], message_id: "m1", "X-Mailer": "c" });
+    expect(out).toEqual({
+      "[removed: looked like a secret]": "a",
+      list: [{ "key [removed: looked like a secret]": "b" }],
+      message_id: "m1",
+      "X-Mailer": "c",
+    });
+  });
+});

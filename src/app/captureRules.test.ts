@@ -680,6 +680,17 @@ describe("addIgnoreRule", () => {
     expect(addIgnoreRule(full, { source: "email", kind: "sender", value: "one-more@list.example" }, "t")).toBeNull();
   });
 
+  it("keeps two long senders with the same beginning apart once stored", () => {
+    const start = `${"notifications.".repeat(5)}customer-orders@`;
+    let next = empty;
+    for (const host of ["one.example", "two.example"]) {
+      next = addIgnoreRule(next, { source: "email", kind: "sender", value: start + host }, "t")!;
+    }
+    const stored = normalizeCaptureSettings(next);
+    expect(stored).toEqual(next);
+    expect(new Set(stored.ignore.map((r) => r.id)).size).toBe(2);
+  });
+
   it("survives a round trip through stored settings, whatever order the keys come back in", () => {
     const next = addIgnoreRule(empty, { source: "email", kind: "sender", value: "news@shop.example" }, "2026-12-25T10:00:00.000Z")!;
     const rule = next.ignore[0];

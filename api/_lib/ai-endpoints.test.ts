@@ -448,6 +448,17 @@ describe("ai/daily-focus", () => {
     expect(reply.body.suggestions).toEqual([{ cardId: "overdue", reason: "Overdue", priority: 1 }]);
   });
 
+  it("keeps the most urgent cards when more are marked urgent than fit", async () => {
+    const low = Array.from({ length: 160 }, (_, i) => ({ id: `l${i}`, title: `Low ${i}`, column: "todo", tags: [], dueDate: "2026-03-23", urgencyLevel: "low" }));
+    const medium = { id: "medium", title: "Book the room", column: "todo", tags: [], dueDate: "2026-03-16", urgencyLevel: "medium" };
+    const high = { id: "high", title: "Send the slides", column: "todo", tags: [], dueDate: "2026-03-12", urgencyLevel: "high" };
+    create.mockResolvedValue(answer({ suggestions: [{ reason: "Due soon", priority: "1", cardId: "high" }], insight: null }));
+    const reply = await call(dailyFocus, { cards: [...low, medium, high] });
+    expect(reply.body.suggestions).toEqual([{ cardId: "high", reason: "Due soon", priority: 1 }]);
+    const sent = JSON.parse((create.mock.calls[0][0].messages[0].content as string).match(/<cards>\n(.*)\n<\/cards>/s)![1]) as { id: string }[];
+    expect(sent.slice(0, 3).map((c) => c.id)).toEqual(["high", "medium", "l0"]);
+  });
+
   it("answers an empty board itself: no model call and nothing counted", async () => {
     const reply = await call(dailyFocus, { cards: [cards[2], cards[3]] });
     expect(reply.status).toBe(200);

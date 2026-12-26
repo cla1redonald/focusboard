@@ -916,6 +916,23 @@ describe("runBoardAgent: the journal", () => {
     expect(result.outcome).toBe("done");
   });
 
+  it("knows a repeated call when its arguments come in another order", async () => {
+    const posts: string[] = [];
+    const app = fakeApp((req) => {
+      if (req.method === "POST") posts.push(new URL(req.url).pathname);
+      return new Response(JSON.stringify({ ok: false, error: { code: "INTERNAL", message: "Internal server error" } }), { status: 500 });
+    });
+    const create = vi.fn()
+      .mockResolvedValueOnce(asst([toolUse("t1", "add_card", { title: "Book the venue", notes: "By Friday" })], "tool_use"))
+      .mockResolvedValueOnce(asst([toolUse("t2", "add_card", { notes: "By Friday", title: "Book the venue" })], "tool_use"))
+      // Different arguments are a different change, so this one does run.
+      .mockResolvedValueOnce(asst([toolUse("t3", "add_card", { notes: "By Monday", title: "Book the venue" })], "tool_use"))
+      .mockResolvedValueOnce(asst([textBlock("Please check the board.")], "end_turn"));
+    const result = await run(create, { app });
+    expect(result.steps[1].error).toMatch(/^NOT_REPEATED/);
+    expect(posts).toEqual(["/api/cards", "/api/cards"]);
+  });
+
   it("does not say nothing was changed when a change may have been made and the model wrote no reply", async () => {
     const app = fakeApp(() => new Response(JSON.stringify({ ok: false, error: { code: "INTERNAL", message: "Internal server error" } }), { status: 500 }));
     const create = vi.fn()

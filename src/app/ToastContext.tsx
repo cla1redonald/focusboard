@@ -10,6 +10,12 @@ export type Toast = {
   duration?: number;
   undoAction?: () => void;
   /**
+   * Set when undoAction is not the board's undo but takes back exactly what
+   * this toast names, whatever has happened since. Its button then stays for
+   * as long as the toast does.
+   */
+  independentUndo?: boolean;
+  /**
    * The board step this toast offers to undo: the action dispatched just
    * before the toast was shown. Set here, not by callers.
    */
@@ -38,7 +44,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     // (With no board step ever dispatched there is nothing to tie it to, and
     // the action is left as it was given.)
     const step = lastDispatchedStep();
-    if (toast.undoAction && step > 0) {
+    if (toast.undoAction && !toast.independentUndo && step > 0) {
       const undo = toast.undoAction;
       newToast.undoStep = step;
       newToast.undoAction = () => {

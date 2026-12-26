@@ -142,7 +142,8 @@ export function normalizeCaptureSettings(raw: unknown): CaptureSettings {
       if (!value) continue;
       if (ignore.some((r) => r.source === source && r.kind === kind && r.value === value)) continue;
       ignore.push({
-        id: cleanString(entry.id, 64) || `${source}:${kind}:${value}`,
+        // Room for the longest id addIgnoreRule makes: source, kind and a 200-character value.
+        id: cleanString(entry.id, 300) || `${source}:${kind}:${value}`,
         source: source as CaptureSource,
         kind,
         value,

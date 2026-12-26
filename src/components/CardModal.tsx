@@ -327,7 +327,16 @@ function conflictingFields(draft: Card, base: Card, card: Card): string[] {
   return out;
 }
 
+export type CardModalHandle = {
+  /**
+   * Asked before another card is opened over this one. True means no: there
+   * are unsaved changes, and the dialog now says so.
+   */
+  refuseSwitch: (cardId: string) => boolean;
+};
+
 type Props = {
+  handleRef?: React.Ref<CardModalHandle>;
   open: boolean;
   card: Card | null;
   allCards?: Card[];
@@ -347,6 +356,7 @@ type Props = {
 };
 
 export function CardModal({
+  handleRef,
   open,
   card,
   allCards,
@@ -550,6 +560,20 @@ export function CardModal({
   React.useEffect(() => {
     if (unsavedNotice) noticeRef.current?.focus();
   }, [unsavedNotice]);
+
+  const draftId = draft?.id;
+  React.useImperativeHandle(
+    handleRef,
+    () => ({
+      refuseSwitch: (cardId) => {
+        if (!shown || !hasUnsavedChanges || cardId === draftId) return false;
+        setUnsavedNotice(true);
+        noticeRef.current?.focus();
+        return true;
+      },
+    }),
+    [shown, hasUnsavedChanges, draftId]
+  );
 
   // Closing by the backdrop, the X or Escape is easy to do by accident. With
   // unsaved changes it is refused and says why; discarding them is a choice of

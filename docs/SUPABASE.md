@@ -323,7 +323,7 @@ The atomic claim — `UPDATE … WHERE used_at IS NULL AND expires_at > now() AN
 
 #### `ai_usage` and `agent_runs`
 
-Both come from `20261225120000_ai_usage_and_agent_runs.sql`. Both have **RLS enabled with no policies** and all rights revoked from `anon` and `authenticated`. The API writes them through the functions below with the service-role key. The browser never touches them.
+Both come from `20261225120000_ai_usage_and_agent_runs.sql`. Both have **RLS enabled with no policies** and all rights revoked from `anon` and `authenticated`. The migration grants `service_role` its rights on them by name, because Supabase no longer does that for new tables. The API writes them through the functions below with the service-role key. The browser never touches them.
 
 **The tables are the protection, not the functions.** The functions are `SECURITY INVOKER`, so they run with the caller's own rights. `anon` and `authenticated` may call them, but the first table a function touches answers `permission denied`, so nothing is read or written. The one answer that touches no table is `fb_ai_consume` with a limit of null, 0 or less, which is always `(false, 0)`. Do not make any of them `SECURITY DEFINER`.
 

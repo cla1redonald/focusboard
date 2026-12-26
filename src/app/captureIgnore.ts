@@ -22,7 +22,13 @@ export type IgnoreDeps = {
   setCapture: (next: CaptureSettings) => void;
   dismissMatching: (rule: Rule) => Promise<{ undo: DismissUndo[]; failed: number }>;
   undoDismiss: (undo: DismissUndo) => Promise<{ ok: boolean; reason?: string }>;
-  showToast: (toast: { type: "info" | "warning"; message: string; duration?: number; undoAction?: () => void }) => void;
+  showToast: (toast: {
+    type: "info" | "warning";
+    message: string;
+    duration?: number;
+    undoAction?: () => void;
+    independentUndo?: boolean;
+  }) => void;
   /** Called once when a write did not save. */
   onWriteFailed: () => void;
   now: () => string;
@@ -60,12 +66,16 @@ export function ignoreThingsLikeThis(item: CaptureQueueItem, deps: IgnoreDeps): 
     type: "info",
     message: `Ignoring ${rule.kind === "channel" ? "channel" : "sender"} ${rule.value}.`,
     duration: IGNORE_UNDO_MS,
+    // Takes back this rule and these captures only, so it is safe after any other step.
+    independentUndo: true,
     undoAction: () => {
       // Only take the rule out if this tap put it in, and it is still the one
       // this tap put in.
       if (added) {
         const now = normalizeCaptureSettings(deps.getCapture());
-        const stored = now.ignore.find((r) => r.id === added.id);
+        const stored = now.ignore.find(
+          (r) => r.source === added.source && r.kind === added.kind && r.value === added.value
+        );
         if (stored?.createdAt === added.createdAt) deps.setCapture(removeIgnoreRule(now, rule));
       }
       // Waits for the dismissals, so an early undo still puts every one back.

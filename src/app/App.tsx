@@ -22,6 +22,7 @@ import { dateKey } from "./today";
 import { Board } from "../components/Board";
 import { KeyboardShortcutsModal } from "../components/KeyboardShortcutsModal";
 import { ToastContainer } from "../components/ToastContainer";
+import type { CardModalHandle } from "../components/CardModal";
 import { LoginPage } from "../components/LoginPage";
 import { SetPasswordPage } from "../components/SetPasswordPage";
 import { ErrorBoundary } from "../components/ErrorBoundary";
@@ -81,7 +82,8 @@ function AppContent() {
   const [metrics, setMetrics] = React.useState<MetricsState>(() => loadMetrics());
   // Demo mode never touches the cloud, so its inbox runs on sample captures held
   // in memory. They are loaded on demand to keep them out of the main bundle.
-  const demoMode = isDemoMode();
+  // Someone signed in has their own board and inbox, even with the demo flag set.
+  const demoMode = isDemoMode() && !user;
   const [demoCaptureClient, setDemoCaptureClient] = React.useState<CaptureClient | null>(null);
   React.useEffect(() => {
     if (!demoMode) return;
@@ -122,7 +124,14 @@ function AppContent() {
   }, [state]);
 
   // --- Stable callbacks (never change identity) ---
-  const handleOpenCard = React.useCallback((c: Card) => setOpenCard(c), []);
+  // Every way of opening a card goes through here. Another card would replace
+  // what is typed in the open editor, so with unsaved changes it is refused
+  // and the editor says why.
+  const editorRef = React.useRef<CardModalHandle>(null);
+  const handleOpenCard = React.useCallback((c: Card) => {
+    if (editorRef.current?.refuseSwitch(c.id)) return;
+    setOpenCard(c);
+  }, []);
   const handleSettings = React.useCallback(() => setSettingsOpen(true), []);
   const handleOpenMetrics = React.useCallback(() => setMetricsDashboardOpen(true), []);
   const handleOpenTimeline = React.useCallback(() => setTimelinePanelOpen(true), []);
@@ -355,9 +364,9 @@ function AppContent() {
         return;
       }
       setCaptureInboxOpen(false);
-      setOpenCard(card);
+      handleOpenCard(card);
     },
-    [showToast]
+    [showToast, handleOpenCard]
   );
 
   const handleMove = React.useCallback(
@@ -733,7 +742,7 @@ function AppContent() {
 
       <div className="app-shell h-full px-3 py-4 sm:px-6 sm:py-8">
         <div className="mx-auto flex h-full w-full max-w-[1500px] flex-col">
-          {isDemoMode() && <DemoBanner supabaseConfigured={isSupabaseConfigured()} />}
+          {demoMode && <DemoBanner supabaseConfigured={isSupabaseConfigured()} />}
           <SyncStatus />
           <Board
             cards={activeCards}
@@ -777,6 +786,7 @@ function AppContent() {
         <Suspense fallback={<PanelLoadingFallback />}>
           <ErrorBoundary>
             <CardModal
+              handleRef={editorRef}
               open={!!openCard}
               card={state.cards.find((c) => c.id === openCard.id) ?? openCard}
               allCards={activeCards}
@@ -864,7 +874,7 @@ function AppContent() {
               onClose={() => setMetricsDashboardOpen(false)}
               onOpenCard={(card) => {
                 setMetricsDashboardOpen(false);
-                setOpenCard(card);
+                handleOpenCard(card);
               }}
             />
           </ErrorBoundary>
@@ -881,7 +891,7 @@ function AppContent() {
               onClose={() => setTimelinePanelOpen(false)}
               onOpenCard={(card) => {
                 setTimelinePanelOpen(false);
-                setOpenCard(card);
+                handleOpenCard(card);
               }}
             />
           </ErrorBoundary>
@@ -901,7 +911,7 @@ function AppContent() {
               onClose={() => setTodayOpen(false)}
               onOpenCard={(card) => {
                 setTodayOpen(false);
-                setOpenCard(card);
+                handleOpenCard(card);
               }}
               onSetMainFocus={handleSetMainFocus}
               onToggleSupportTask={handleToggleSupportTask}
@@ -999,7 +1009,7 @@ function AppContent() {
               }}
               onOpenCard={(card) => {
                 setArchivePanelOpen(false);
-                setOpenCard(card);
+                handleOpenCard(card);
               }}
             />
           </ErrorBoundary>
@@ -1017,7 +1027,7 @@ function AppContent() {
               onClose={() => setDailyShutdownOpen(false)}
               onOpenCard={(card) => {
                 setDailyShutdownOpen(false);
-                setOpenCard(card);
+                handleOpenCard(card);
               }}
               onComplete={handleDailyShutdownComplete}
             />
@@ -1036,7 +1046,7 @@ function AppContent() {
               onClose={() => setWeeklyReviewOpen(false)}
               onOpenCard={(card) => {
                 setWeeklyReviewOpen(false);
-                setOpenCard(card);
+                handleOpenCard(card);
               }}
               onComplete={handleWeeklyReviewComplete}
             />
@@ -1096,7 +1106,7 @@ function AppContent() {
               onClose={() => setCommandPaletteOpen(false)}
               onOpenCard={(card) => {
                 setCommandPaletteOpen(false);
-                setOpenCard(card);
+                handleOpenCard(card);
               }}
               onOpenSettings={() => {
                 setCommandPaletteOpen(false);

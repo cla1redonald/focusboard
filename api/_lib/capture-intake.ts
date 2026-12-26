@@ -125,16 +125,17 @@ function jsonBytes(value: unknown): number {
 const DROP = Symbol("drop");
 
 /**
- * An object's entries under the names they will be stored with. Cleaning can
+ * An object's entries under the names they will be stored with: a name is text
+ * from outside too, so secrets are taken out of it like any value. Cleaning can
  * change a name, so anything decided by name must look at the cleaned one. When
  * two names become the same, the one that was sent clean is kept, else the first.
  */
 function cleanedEntries(value: object): [string, unknown][] {
   const entries = Object.entries(value);
-  const taken = new Set(entries.map(([key]) => key).filter((key) => storableText(key) === key));
+  const taken = new Set(entries.map(([key]) => key).filter((key) => redactSecrets(storableText(key)).text === key));
   const out: [string, unknown][] = [];
   for (const [key, entry] of entries) {
-    const name = storableText(key);
+    const name = redactSecrets(storableText(key)).text;
     if (name !== key) {
       if (taken.has(name)) continue;
       taken.add(name);
@@ -166,8 +167,8 @@ function cleanValue(value: unknown, depth: number): unknown {
 
 /**
  * Caller metadata, cleaned: plain object only, no fb_ keys (those are the
- * server's own markers and must not be forgeable), secrets removed from string
- * values at any depth, and dropped whole when it is larger than the column
+ * server's own markers and must not be forgeable), secrets removed from names
+ * and string values at any depth, and dropped whole when it is larger than the column
  * should hold.
  *
  * The size limit comes first, on the value as the caller sent it, so the
@@ -274,7 +275,10 @@ export function prepareCapture(input: {
       row: { ...base, status: "dismissed", raw_metadata: { ...metadata, fb_skip: "source_off" } },
     };
   }
-  const rule = matchIgnore(input.settings, input.source, metadata);
+  // Metadata too large to keep is dropped, but who sent it still counts: the
+  // rules are then read against what was sent (which is not stored).
+  const rule =
+    matchIgnore(input.settings, input.source, metadata) ?? matchIgnore(input.settings, input.source, input.metadata);
   if (rule) {
     return {
       mode,

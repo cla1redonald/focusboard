@@ -1,6 +1,6 @@
 import React from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { AppState, Card, MetricsState } from "./types";
 
 // What App.tsx itself does for the owner's data, tested on the whole App with
@@ -237,6 +237,91 @@ describe("App", () => {
     (await screen.findByRole("button", { name: "Settings" })).click();
     (await screen.findByRole("button", { name: "Sign out" })).click();
     expect(await screen.findByText(/you are still signed in/i)).toBeInTheDocument();
+  });
+
+  describe("the demo flag", () => {
+    async function openWithDemoFlag(account: string | null) {
+      mockEdges();
+      const { useCaptureQueue } = await import("./useCaptureQueue");
+      const queue = vi.fn(useCaptureQueue);
+      vi.doMock("./useCaptureQueue", () => ({ useCaptureQueue: queue }));
+      localStorage.setItem("focusboard:demo_mode", "true");
+      signedIn = account ? { id: account } : null;
+      const { default: App } = await import("./App");
+      render(<App />);
+      await act(async () => {});
+      return queue.mock.calls;
+    }
+
+    it("does not give a signed-in owner the sample inbox, or the banner that says nothing leaves the browser", async () => {
+      const calls = await openWithDemoFlag("user-a");
+      expect(calls.length).toBeGreaterThan(0);
+      for (const [userId, options] of calls) {
+        expect(userId).toBe("user-a");
+        expect(options?.client).toBeUndefined();
+      }
+      expect(screen.queryByText("Demo mode.")).not.toBeInTheDocument();
+    });
+
+    it("still gives a visitor the sample inbox and the banner", async () => {
+      // The sign-in stand-in has no demo route, so the board is let in here.
+      mockEdges();
+      const auth = await import("./AuthContext");
+      vi.doMock("./AuthContext", () => ({ ...auth, useRequireAuth: () => ({ user: null, isAuthenticated: true, loading: false }) }));
+      const queue = vi.fn((await import("./useCaptureQueue")).useCaptureQueue);
+      vi.doMock("./useCaptureQueue", () => ({ useCaptureQueue: queue }));
+      localStorage.setItem("focusboard:demo_mode", "true");
+      const { default: App } = await import("./App");
+      render(<App />);
+      expect(await screen.findByText("Demo mode.")).toBeInTheDocument();
+      await waitFor(() => expect(queue.mock.calls.at(-1)?.[1]?.client).toBeTruthy());
+      expect(queue.mock.calls.at(-1)?.[0]).toBe("demo-user");
+    });
+  });
+
+  describe("opening another card over the editor", () => {
+    async function openTwoCards() {
+      Element.prototype.scrollIntoView = vi.fn();
+      const sync = mockEdges();
+      const { loadState } = await import("./storage");
+      const defaults = loadState();
+      sync.loadCloudState.mockResolvedValue({ kind: "loaded", state: boardWith([card("a-1", "Card A"), card("b-1", "Card B")], defaults) });
+      signedIn = { id: "user-a" };
+      const { markOnboardingSeen } = await import("./storage");
+      markOnboardingSeen();
+      const { default: App } = await import("./App");
+      render(<App />);
+      await screen.findByText("Card A");
+      await pick("Card A");
+      expect(await screen.findByDisplayValue("Card A", {}, { timeout: 5000 })).toBeInTheDocument();
+    }
+    async function pick(title: string) {
+      fireEvent.keyDown(window, { key: "k", metaKey: true });
+      const search = await screen.findByPlaceholderText(/search cards/i, {}, { timeout: 5000 });
+      fireEvent.change(search, { target: { value: title } });
+      fireEvent.keyDown(search, { key: "Enter" });
+      await waitFor(() => expect(screen.queryByPlaceholderText(/search cards/i)).not.toBeInTheDocument());
+    }
+
+    it("is refused while there are unsaved changes: they stay, and the editor says so", async () => {
+      await openTwoCards();
+      fireEvent.change(screen.getByDisplayValue("Card A"), { target: { value: "Card A, typed and not saved" } });
+      await pick("Card B");
+      expect(screen.getByDisplayValue("Card A, typed and not saved")).toBeInTheDocument();
+      expect(screen.getByTestId("card-modal-notice")).toHaveTextContent(/unsaved changes/i);
+
+      // Discarding them is still one press away, and then the other card opens.
+      fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+      await pick("Card B");
+      expect(await screen.findByDisplayValue("Card B")).toBeInTheDocument();
+    });
+
+    it("goes ahead when there is nothing to lose", async () => {
+      await openTwoCards();
+      await pick("Card B");
+      expect(await screen.findByDisplayValue("Card B")).toBeInTheDocument();
+      expect(screen.queryByDisplayValue("Card A")).not.toBeInTheDocument();
+    });
   });
 
   describe("metrics held on the server", () => {

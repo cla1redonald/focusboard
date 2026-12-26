@@ -4,6 +4,8 @@ import { act, render, screen } from "@testing-library/react";
 import { ToastProvider, useToast, useToastData } from "./ToastContext";
 import { useAppState } from "./state";
 import { getUndoableStep, resetUndoSteps } from "./undoStep";
+import { ignoreThingsLikeThis } from "./captureIgnore";
+import { normalizeCaptureSettings } from "./captureRules";
 
 vi.mock("nanoid", () => ({
   nanoid: vi.fn(() => "id-" + Math.random().toString(36).slice(2)),
@@ -143,6 +145,51 @@ describe("a toast's Undo undoes the step it names", () => {
       toasts.showToast({ type: "info", message: "Nothing", duration: 0, undoAction: () => board.dispatch({ type: "UNDO" }) });
     });
     expect(screen.queryByRole("button", { name: "Undo Nothing" })).not.toBeInTheDocument();
+  });
+});
+
+describe("the Undo of \"Ignore things like this\"", () => {
+  it("stays and works after another board step, because it takes back only its own rule and captures", async () => {
+    localStorage.clear();
+    resetUndoSteps();
+    render(
+      <ToastProvider>
+        <Harness />
+      </ToastProvider>
+    );
+    const put = { captureId: "cap-1", at: "t", status: "ready" as const, processedAt: null, hadSuggestions: true };
+    const undoDismiss = vi.fn(async () => ({ ok: true }));
+    const ignored = () => normalizeCaptureSettings(board.state.settings.capture).ignore.map((r) => r.value);
+    const ignore = (from: string) =>
+      act(async () =>
+        ignoreThingsLikeThis(
+          {
+            id: "cap-1", user_id: "user-1", status: "ready", confidence: null, source: "email", raw_content: "Sale",
+            raw_metadata: { from }, parsed_cards: [], created_at: "t", processed_at: null, snoozed_until: null,
+          },
+          {
+            getCapture: () => board.state.settings.capture,
+            setCapture: (capture) => board.dispatch({ type: "SET_SETTINGS", settings: { ...board.state.settings, capture } }),
+            dismissMatching: async () => ({ undo: [put], failed: 0 }),
+            undoDismiss,
+            showToast: toasts.showToast,
+            onWriteFailed: vi.fn(),
+            now: () => "2026-12-25T10:00:00.000Z",
+          }
+        )
+      );
+
+    await ignore("a@shop.example");
+    addCard("Later step", false);
+    await ignore("b@shop.example");
+    expect(ignored()).toEqual(["a@shop.example", "b@shop.example"]);
+
+    await act(async () => screen.getByRole("button", { name: "Undo Ignoring sender a@shop.example." }).click());
+    expect(ignored()).toEqual(["b@shop.example"]);
+    expect(undoDismiss).toHaveBeenCalledTimes(1);
+    expect(undoDismiss).toHaveBeenCalledWith(put);
+    // The step in between is not touched.
+    expect(titles()).toEqual(["Later step"]);
   });
 });
 

@@ -46,6 +46,9 @@ create table if not exists public.ai_usage (
 
 alter table public.ai_usage enable row level security;
 revoke all on public.ai_usage from anon, authenticated;
+-- Named because Supabase stopped granting new tables to service_role by default (changelog
+-- 45329, existing projects from 30 October 2026). The functions run with its rights.
+grant select, insert, update, delete on public.ai_usage to service_role;
 
 -- Count one AI request for p_user today (UTC), unless that would pass p_limit.
 -- Returns whether the request may go ahead and the count after this call.
@@ -111,6 +114,7 @@ alter table public.agent_runs add column if not exists undo_token uuid;
 
 alter table public.agent_runs enable row level security;
 revoke all on public.agent_runs from anon, authenticated;
+grant select, insert, update, delete on public.agent_runs to service_role;
 
 -- Claim a run id, or say what already happened to it.
 --   claimed      the id is new: the caller now owns the run

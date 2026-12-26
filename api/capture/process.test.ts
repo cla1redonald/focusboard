@@ -443,13 +443,15 @@ describe("fixes after live testing", () => {
 
   it("stamps the claim, so a second trigger in the same minute does not run the model again", async () => {
     let stampedAt: unknown;
+    let second: Awaited<ReturnType<typeof run>> | undefined;
     mockCreate.mockImplementation(async () => {
       stampedAt = capture().processed_at;
-      const second = await run();
-      expect(second.body).toMatchObject({ skipped: true, status: "processing" });
+      second = await run();
       return modelReply([{ title: "Book the boiler service" }]);
     });
     await run();
+    // Checked out here: the handler catches whatever is thrown inside the model call.
+    expect(second?.body).toMatchObject({ skipped: true, status: "processing" });
     expect(typeof stampedAt).toBe("string");
     expect(mockCreate).toHaveBeenCalledTimes(1);
   });
