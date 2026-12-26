@@ -360,16 +360,26 @@ function skipClosing(text: string, nameAt: number, name: string, at: number): nu
   return end === at ? at : end + read(GAP, end).length;
 }
 
-// A setting name with its own separator and value, as in "OAUTH2_TOKEN = ...".
-// A gap must follow the name or the separator: "NAME=value" with none is one
-// unbroken run, and goes whole. "==" is how some keys end, not a separator.
-const SETTING = /(?<setting>[A-Za-z0-9][A-Za-z0-9_.-]{1,80})(?:\s{1,40}[:=]|[:=]\s)\s{0,40}[^\s=]/y;
+// A setting's name where a value was expected, plain, quoted or formatted, as
+// in "Password:" above a line "OAUTH2_TOKEN = ...". Read from one fixed position.
+const SETTING = new RegExp(
+  String.raw`(?:<[A-Za-z][A-Za-z0-9]{0,9}>){0,3}[*_~\x60]{0,6}(?<label>${CONFIG_NAME.source})`,
+  "y"
+);
 
-/** Whether what follows a label is not its value but the name of a secret setting. */
-function startsSetting(text: string, at: number): boolean {
-  SETTING.lastIndex = at;
-  const name = SETTING.exec(text)?.groups?.setting;
-  return name !== undefined && namesSecret(name);
+/** The value of the secret setting named at this position, if there is one. */
+function settingValue(text: string, nameAt: number): { at: number; end: number } | null {
+  SETTING.lastIndex = nameAt;
+  const found = SETTING.exec(text);
+  if (!found) return null;
+  const names = found.groups as LabelGroups & { label: string };
+  if (!namesSecret(names.name)) return null;
+  const labelAt = found.index + found[0].length - names.label.length;
+  const at = skipClosing(text, labelAt + (names.kq ?? "").length, names.name, SETTING.lastIndex);
+  VALUE.lastIndex = at;
+  const value = VALUE.exec(text)?.groups;
+  if (!value || NOTES.some((note) => text.startsWith(note, at + (value.q ?? "").length))) return null;
+  return isSettingSecret(names, value.quoted ?? value.bare) ? { at, end: VALUE.lastIndex } : null;
 }
 
 type LabelGroups = { name: string; kq?: string; sep?: string };
@@ -399,12 +409,17 @@ function removeLabelled(
     const start = at + (value.q ?? "").length;
     if (NOTES.some((note) => text.startsWith(note, start))) continue;
     if (!isSecret(names, value.quoted ?? value.bare)) continue;
-    // The search goes on from here, and finds the setting by its own name.
-    if (value.bare !== undefined && startsSetting(text, start)) continue;
     out += text.slice(copied, at) + SECRET_NOTE;
     copied = VALUE.lastIndex;
-    label.lastIndex = copied;
     removed++;
+    // What was removed may have been the name of a setting, whose own value
+    // comes next. A password can look like such a name, so both go.
+    for (let next = settingValue(text, at); next && next.at >= copied; next = settingValue(text, next.at)) {
+      out += text.slice(copied, next.at) + SECRET_NOTE;
+      copied = next.end;
+      removed++;
+    }
+    label.lastIndex = copied;
   }
   return { text: out + text.slice(copied), removed };
 }
@@ -444,6 +459,20 @@ function namesSecret(name: string): boolean {
  */
 function isTokenLimit(name: string, value: string): boolean {
   return /(?:^|[_.-])(?:max|min)[_-]?token$/i.test(name) && /^\d{1,7}[,;.)}\]]{0,5}$/.test(value);
+}
+
+/** In ordinary writing the value has to look like a credential. */
+const looksSecret = (value: string) => value.length >= 6 && (/\d/.test(value) || value.length >= 16);
+
+/** Whether the value of a setting whose name says "secret" is one. */
+function isSettingSecret({ name, kq, sep }: LabelGroups, value: string): boolean {
+  if (isTokenLimit(name, value)) return false;
+  // Only the start of a nested object or list: what is inside has its own names.
+  if (/^[{[(]{1,20}$/.test(value)) return false;
+  // Written the way a machine reads it (NAME=value, an all-capitals name, or
+  // a quoted key), the value is a credential whatever it looks like.
+  const machine = Boolean(kq) || /^(?::=|=>?)$/.test(sep ?? "") || (/^[A-Z0-9_]+$/.test(name) && name.includes("_"));
+  return machine || looksSecret(value);
 }
 
 // "Authorization: Bearer ..." and a bare "Bearer ..." followed by a long token.
@@ -514,18 +543,8 @@ export function redactSecrets(input: string): { text: string; removed: number } 
   text = text.replace(AUTH_HEADER, (_whole, label: string) => note(label));
   text = text.replace(BEARER, (_whole, label: string) => note(label));
   text = text.replace(URL_PASSWORD, (_whole, start: string) => `${note(start)}@`);
-  // In ordinary writing the value has to look like a credential.
-  const looksSecret = (value: string) => value.length >= 6 && (/\d/.test(value) || value.length >= 16);
   const labelled = removeLabelled(text, LABEL, () => true, (_label, value) => looksSecret(value));
-  const named = removeLabelled(labelled.text, CONFIG_NAME, namesSecret, ({ name, kq, sep }, value) => {
-    if (isTokenLimit(name, value)) return false;
-    // Only the start of a nested object or list: what is inside has its own names.
-    if (/^[{[(]{1,20}$/.test(value)) return false;
-    // Written the way a machine reads it (NAME=value, an all-capitals name, or
-    // a quoted key), the value is a credential whatever it looks like.
-    const machine = Boolean(kq) || /^(?::=|=>?)$/.test(sep ?? "") || (/^[A-Z0-9_]+$/.test(name) && name.includes("_"));
-    return machine || looksSecret(value);
-  });
+  const named = removeLabelled(labelled.text, CONFIG_NAME, namesSecret, isSettingSecret);
   removed += labelled.removed + named.removed;
   text = named.text;
   text = text.replace(ONE_TIME_CODE, (_whole, label: string) => note(label));

@@ -128,15 +128,32 @@ describe("a secret label with a secret setting after it", () => {
   const labels = ["*Password:*", "**Token:**", "Password:", "The password is:", "<b>Secret:</b>"];
   const names = ["OAUTH2_TOKEN", "S3_SECRET", "PRODUCTION_DATABASE_PASSWORD"];
   const separators = [" = ", ": ", " : ", "= "];
-  it.each(labels)("loses the setting's value, not its name, after %s", (label) => {
+  it.each(labels)("loses the setting's value after %s", (label) => {
     for (const name of names) {
-      for (const separator of separators) {
-        for (const gap of [" ", "\n"]) {
-          const out = redactSecrets(`${label}${gap}${name}${separator}${mixed}`);
-          expect(out).toEqual({ text: `${label}${gap}${name}${separator}${NOTE}`, removed: 1 });
+      for (const written of [name, `"${name}"`, `*${name}*`, `<b>${name}</b>`, `_${name}_`]) {
+        for (const separator of separators) {
+          for (const value of [mixed, `"${mixed}"`]) {
+            for (const gap of [" ", "\n"]) {
+              expect(redactSecrets(`${label}${gap}${written}${separator}${value}`).text).not.toContain(mixed);
+            }
+          }
         }
       }
+      expect(redactSecrets(`${label}\n*${name}:* ${mixed}`).text).not.toContain(mixed);
+      expect(redactSecrets(`${label}\nA1_TOKEN: ${name}: ${mixed}`).text).not.toContain(mixed);
     }
+  });
+
+  // From the security reviews of the first version of this, which kept them.
+  it.each([
+    ["password is ", "Summer" + "2024Secret", ": do not share it"],
+    ["Password: ", "Winter" + "2024_Secret", " : use for the wifi"],
+    ["Password: ", "blue-42" + "-pass", " : guest network"],
+    ["Password: ", "WINTER_2024" + "_SECRET", " : guest network"],
+  ])("loses a password that looks like a setting's name: %s", (before, value, after) => {
+    const out = redactSecrets(before + value + after).text;
+    expect(out).not.toContain(value);
+    expect(out.startsWith(before + NOTE)).toBe(true);
   });
 
   it("loses a quoted value whole, whatever is in it", () => {
