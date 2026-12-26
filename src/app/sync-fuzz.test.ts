@@ -82,7 +82,7 @@ async function runSeed(seed: number, o: Opts) {
   let joined = o.joinAt === undefined;
   // The last value each writer gave its own board setting.
   // Held in an object: both are set from inside the step functions.
-  const last: { boardB: number | null; boardA: number | null } = { boardB: null, boardA: null };
+  const last: { boardB: number | null; toggleB: boolean | null; boardA: number | null } = { boardB: null, toggleB: null, boardA: null };
 
   const pushCardEvent = (kind: "INSERT" | "UPDATE" | "DELETE", id: string, who: string) => {
     if (!connected || !joined) return;
@@ -154,9 +154,13 @@ async function runSeed(seed: number, o: Opts) {
   // B saves the board it reads at that moment, with one setting changed.
   const bBoard = (stamp = new Date(Date.UTC(2031, 0, 1) + ++counter * 1000).toISOString()) => {
     const cur = db.currentBlob() as Record<string, unknown> & { settings: Record<string, unknown> };
-    const next = { ...cur, settings: { ...cur.settings, staleBacklogThreshold: 100 + counter } };
+    // Besides a new value each time, one setting goes back and forth, so it
+    // returns to values this client has seen, held and sent before.
+    const celebrations = !cur.settings.celebrations;
+    const next = { ...cur, settings: { ...cur.settings, staleBacklogThreshold: 100 + counter, celebrations } };
     db.setBlob(next, stamp);
     last.boardB = 100 + counter;
+    last.toggleB = celebrations;
     log.push(`  B board staleBacklogThreshold=${100 + counter}`);
     pushBoardEvent(next, stamp, "B");
   };
@@ -373,9 +377,12 @@ async function runSeed(seed: number, o: Opts) {
   }
   for (const id of client.keys()) if (!server.has(id)) problems.push(`client has ${id}, server does not`);
   if (stableJson(db.currentBlob()) !== stableJson(nonCardsOf(app))) problems.push(`board differs: server ${bd(db.currentBlob())} client ${bd(app)}`);
-  const finalBoard = (db.currentBlob() as { settings: { staleCardThreshold: number; staleBacklogThreshold: number } }).settings;
+  const finalBoard = (db.currentBlob() as { settings: { staleCardThreshold: number; staleBacklogThreshold: number; celebrations: boolean } }).settings;
   if (last.boardB !== null && finalBoard.staleBacklogThreshold !== last.boardB) {
     problems.push(`the other writer's board change was lost: it last set ${last.boardB}, the server holds ${finalBoard.staleBacklogThreshold}`);
+  }
+  if (last.toggleB !== null && finalBoard.celebrations !== last.toggleB) {
+    problems.push(`the other writer's switched setting was lost: it last set ${last.toggleB}, the server holds ${finalBoard.celebrations}`);
   }
   if (last.boardA !== null && finalBoard.staleCardThreshold !== last.boardA) {
     problems.push(`this client's board change was lost: it last set ${last.boardA}, the server holds ${finalBoard.staleCardThreshold}`);
@@ -390,12 +397,13 @@ async function runSeed(seed: number, o: Opts) {
 // before (2190 and 2291: an insert whose answer was lost, deleted by the other
 // writer before the next save; 11133, 11729: board events older than a board
 // already read; 13293: events of a deleted row after an undo; 12831, 12203,
-// 11137: board saves while realtime was not joined). FUZZ_N and FUZZ_START widen the search by
+// 11137: board saves while realtime was not joined; 52383, 70098: a board write
+// without an answer taken for more, or less, than what it changed). FUZZ_N and FUZZ_START widen the search by
 // hand: FUZZ_N=3000 npx vitest run src/app/sync-fuzz.test.ts
 const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
 const START = Number(env.FUZZ_START ?? 1);
 const COUNT = Number(env.FUZZ_N ?? 100);
-const FOUND_A_DEFECT_BEFORE = [2190, 2291, 11133, 11137, 11729, 12203, 12831, 13293, 52383];
+const FOUND_A_DEFECT_BEFORE = [2190, 2291, 11133, 11137, 11729, 12203, 12831, 13293, 52383, 70098];
 const SEEDS = [...Array.from({ length: COUNT }, (_, i) => START + i), ...FOUND_A_DEFECT_BEFORE];
 
 describe("the save path under random interleavings", () => {
