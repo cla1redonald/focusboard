@@ -169,6 +169,8 @@ The app uses React's `useReducer` with a custom wrapper for undo/redo support:
 └─────────────────────────────────────────────────────┘
 ```
 
+Two more fields describe this session's view of the server and are never stored: `syncSeq` (the last server change the states include) and `beforeLoad` (until a cloud load has been taken, the stored state without the user's work this session, so the load can carry that work across). See "Undo and server state" in `docs/SUPABASE.md`.
+
 ### Action Types
 
 | Category | Actions |
@@ -184,7 +186,7 @@ The app uses React's `useReducer` with a custom wrapper for undo/redo support:
 | Settings | `SET_SETTINGS` |
 | History | `UNDO`, `REDO` |
 | Bulk | `IMPORT_STATE`, `APPLY_AUTO_PRIORITIES` |
-| From the server | `LOAD_CLOUD_STATE`, `APPLY_REMOTE_CARDS`, `APPLY_REMOTE_BOARD` |
+| From the server | `LOAD_CLOUD_STATE`, `LOAD_CLOUD_CARDS`, `CLOUD_LOAD_DONE`, `APPLY_REMOTE_CARDS`, `APPLY_REMOTE_BOARD` |
 
 ### State Flow
 
@@ -251,8 +253,10 @@ When Supabase is configured:
    means an external writer (CLI/MCP/another tab) got there first — the app
    accepts THEIRS (re-fetch, reconcile) instead of clobbering. Realtime is
    split the same way: per-card INSERT/UPDATE/DELETE events from `cards`
-   (own-write echoes dropped by version) and `app_state` UPDATE events for
-   non-card state (echoes dropped by JSON comparison)
+   and `app_state` UPDATE events for non-card state. Echoes of this client's
+   own writes are dropped in `sync.ts`; real external changes arrive with the
+   last version this client knew the server to hold and are merged field by field (see "Undo and
+   server state" in `docs/SUPABASE.md`)
 
 ```
 ┌──────────┐     ┌──────────┐     ┌──────────┐
@@ -619,8 +623,8 @@ See [docs/API.md](docs/API.md) for full API documentation.
 
 | Limitation | Impact | Potential Fix |
 |------------|--------|---------------|
-| **Last-write-wins sync** | Simultaneous edits on two devices = one change lost | Implement CRDT or operational transforms |
-| **Full state replacement** | Every save sends entire state (~50KB) | Switch to granular updates (patch individual cards) |
+| **Same-field conflicts** | Two writers changing the same field of a card: the server's value wins. Different fields are merged | Implement CRDT or operational transforms |
+| **Board settings saved as one blob** | Cards save one row at a time, but columns, settings and tags save together, so two devices changing them at once can overwrite each other until the next save merges them | Split the blob into rows |
 | **No virtualization** | 1000+ cards will slow down rendering | Add `react-window` or `@tanstack/virtual` |
 | **Fixed swimlanes** | Only Work/Personal, can't add custom | Make swimlanes dynamic like columns |
 | **No real-time collaboration** | Can't see other users editing live | Add Supabase Realtime presence |
@@ -649,7 +653,7 @@ Would need changes for:
 | Choice | Alternative | Trade-off |
 |--------|-------------|-----------|
 | Client-side state | Server-side | Faster UX, but sync complexity |
-| Full state sync | Granular patches | Simpler code, but more bandwidth |
+| One blob for board settings | A row per setting | Simpler code, but whole-blob overwrites (cards are already saved per row) |
 | localStorage first | Cloud first | Works offline, but potential conflicts |
 | useReducer | Redux/Zustand | Less boilerplate, but no middleware |
 | Tailwind | CSS Modules | Faster styling, but larger HTML |
