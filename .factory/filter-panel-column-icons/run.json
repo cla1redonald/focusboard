@@ -1,0 +1,111 @@
+{
+  "version": 1,
+  "run": "filter-panel-column-icons",
+  "base": "b9443c7e4b341364a0cda34177fb9450d2650684",
+  "criteria": [
+    {
+      "id": "AC1",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC2",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC3",
+      "verifier": "runtime",
+      "route": null
+    }
+  ],
+  "docs": [],
+  "threads": [
+    {
+      "id": "T1",
+      "files": [
+        "src/components/FilterBar.tsx",
+        "src/app/constants.ts",
+        "README.md"
+      ],
+      "tests": [
+        "src/components/FilterBar.icons.test.tsx"
+      ],
+      "red": "71307ba5c521783d389501ad7adffeb6f9601074",
+      "proves": [
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC2",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC2",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC2",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        },
+        {
+          "criterion": "AC2",
+          "file": "src/components/FilterBar.icons.test.tsx"
+        }
+      ]
+    }
+  ]
+}
