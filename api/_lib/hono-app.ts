@@ -39,7 +39,7 @@ import {
 } from "./token.js";
 import { ok, fail } from "./envelope.js";
 import { TRIAGE_STATUSES } from "../../src/app/captureTypes.js";
-import { loadBoard, slimCard, tagNameResolver } from "./board.js";
+import { loadBoard, slimCard, tagNameResolver, withCardCompletions } from "./board.js";
 import { loadFocusSessions, loadMetrics, aggregateFocusSessions } from "./focus-data.js";
 import { BATCH_MOVE_MAX, NOTES_MAX_LENGTH } from "./constants.js";
 import { buildTodayPlan, buildTodayDailyPlan, getActiveCards } from "../../src/app/today.js";
@@ -1247,8 +1247,10 @@ app.get("/review/daily", async (c: Context<AuthEnv>) => {
       loadFocusSessions(principal.userId, new Date(Date.now() - 2 * 86_400_000)),
     ]);
 
+    // withCardCompletions: count cards completed through the API, CLI or MCP,
+    // which the browser never wrote into the metrics blob.
     const summary = buildDailyShutdownSummary(board.cards, board.columns, {
-      ...metrics,
+      ...withCardCompletions(metrics, board.cards, board.columns),
       focusSessions: sessions,
     });
 
@@ -1282,7 +1284,7 @@ app.get("/review/weekly", async (c: Context<AuthEnv>) => {
     ]);
 
     const summary = buildWeeklyReviewSummary(board.cards, board.columns, {
-      ...metrics,
+      ...withCardCompletions(metrics, board.cards, board.columns),
       focusSessions: sessions,
     });
 

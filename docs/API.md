@@ -42,7 +42,7 @@ Notes:
 | `board:read` | `today`, `cards`, `wip`, `review/*` |
 | `focus:read` | focus status + history |
 | `focus:write` | start / stop focus sessions |
-| `card:write` | create / patch / move / done / batch-move cards; confirmations |
+| `card:write` | create / patch / move / done / batch-move cards; confirmations; MCP card writes, checklist, archive, restore and undo |
 
 ### Route classes
 
@@ -340,7 +340,9 @@ Errors: `400 VALIDATION` (missing or over-long `instruction`), `403 INSUFFICIENT
 
 ### Confirmations · `card:write`
 
-Durable Tier-3 confirmation gate for the hosted MCP server (replaces the old in-memory map). Both routes require `card:write` — every gated tool mutates cards.
+Propose-then-confirm for card writes. Both routes require `card:write`.
+
+The hosted MCP server no longer uses these routes for its own writes: its tools apply at once and return an undo token (see [Hosted MCP](#hosted-mcp) and [MCP.md](MCP.md)). The routes stay for the `fb mcp` stdio server in `cli/`, which still proposes and confirms, and for any proposal already issued. `focusboard_confirm` on the hosted server passes a token it did not issue itself to `POST /api/confirmations/confirm`, so those proposals still run once.
 
 #### `POST /api/confirmations`
 
@@ -376,19 +378,34 @@ Served by a separate Hono app mounted before the `/api` base path; the `vercel.j
 
 #### `POST /api/mcp` · `capture:read`
 
-Stateless JSON-RPC MCP endpoint. `capture:read` is only the bar to *enter*; per-tool scope is enforced during in-process dispatch (`ROUTE_SCOPES` re-fires on each sub-request). `GET /api/mcp` and `DELETE /api/mcp` return `405 METHOD_NOT_ALLOWED` — both are `PUBLIC` method guards; MCP uses POST only (connectors probe with them).
+Stateless JSON-RPC MCP endpoint. `capture:read` is only the bar to *enter*. Each tool then checks its own scope before it does anything, and tools that run through an API route are checked again by that route. `GET /api/mcp` and `DELETE /api/mcp` return `405 METHOD_NOT_ALLOWED`. Both are `PUBLIC` method guards; MCP uses POST only (connectors probe with them).
 
-The server exposes **19 `focusboard_*` tools** that map onto the routes above:
+`initialize` returns `instructions` for the assistant. `tools/list` returns a title, description, input schema and annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`) for each tool.
+
+The server exposes **25 `focusboard_*` tools**:
 
 ```
 focusboard_capture            focusboard_capture_actions    focusboard_inbox
 focusboard_snooze_capture     focusboard_today              focusboard_cards
-focusboard_wip                focusboard_focus_history      focusboard_shutdown
-focusboard_week               focusboard_focus_status       focusboard_start_focus_session
-focusboard_stop_focus_session focusboard_add_card           focusboard_move_card
-focusboard_complete_card      focusboard_update_card        focusboard_move_cards
+focusboard_search             focusboard_get_card           focusboard_wip
+focusboard_focus_history      focusboard_shutdown           focusboard_week
+focusboard_focus_status       focusboard_start_focus_session focusboard_stop_focus_session
+focusboard_add_card           focusboard_move_card          focusboard_complete_card
+focusboard_update_card        focusboard_move_cards         focusboard_checklist
+focusboard_archive_cards      focusboard_restore_cards      focusboard_undo
 focusboard_confirm
 ```
+
+How they behave, in short. The full guide is [MCP.md](MCP.md).
+
+- **Reads** return compact rows with `total`, `returned` and `next_cursor`. A page is capped by row count and by size. `focusboard_inbox` reports the true number of captures waiting.
+- **Capture, snooze, WIP and focus tools** call the routes above in-process with the caller's `Authorization`, so those routes' scope checks and the capture rate limit apply unchanged.
+- **Card tools** (today, cards, search, get, add, move, complete, update, bulk move, checklist, archive, restore, undo) read and write the `cards` table from the MCP handler with the service-role key, filtered by the caller's user id. Every write is a compare-and-swap on the card's `version` through `fb_mutate_card`, `fb_add_card` or a versioned update.
+- **Writes apply at once** and return `undo_token` and `confirm_token`. A write that sets a value changes nothing when repeated. A write that adds something (a card, `append_notes`, checklist items, a capture) is matched to an identical earlier call for a short time only, two minutes for card writes and ten for captures, and after that it adds again; see [Retries](MCP.md#retries). `focusboard_undo` puts a card back unless it has changed since.
+- **`focusboard_confirm`** reports that the write behind a hosted `confirm_token` was already applied. It applies nothing itself, so add then confirm makes one card.
+- **Nothing is deleted.** `focusboard_archive_cards` sets `archivedAt`, as the web app's archive does, at most 20 cards a call.
+
+Undo records are rows in `mcp_confirmations` (see [SUPABASE.md](SUPABASE.md#mcp_confirmations)).
 
 ---
 

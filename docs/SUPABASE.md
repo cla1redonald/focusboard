@@ -19,7 +19,7 @@ Supabase provides:
 | `capture_queue` | Universal task ingestion queue for the Capture Hub | `20260207170000_capture_queue.sql` (+ later) |
 | `focus_sessions` | Append-only focus session events; one active per user | `20260609220000_focus_sessions.sql` |
 | `api_tokens` | Hashed personal access tokens for CLI/MCP (service-role RLS) | `20260609090000_api_tokens.sql`, `20260926120000_api_tokens_service_role_only.sql` |
-| `mcp_confirmations` | Durable Tier-3 MCP confirmation gate | `20260612090000_mcp_confirmations.sql` |
+| `mcp_confirmations` | Pending MCP write proposals, and undo records for applied MCP writes | `20260612090000_mcp_confirmations.sql` |
 | `oauth_clients` / `oauth_codes` / `oauth_tokens` / `oauth_login_attempts` | OAuth 2.1 (DCR + PKCE) stub for single-principal MCP auth | `20260612120000_oauth_stub.sql` |
 
 **RPC functions:** `fb_add_card`, `fb_mutate_card` (atomic card writes — see [Card Mutation Functions](#card-mutation-functions)).
@@ -263,7 +263,14 @@ Token mint/list/revoke go through the Hono API (`SESSION_ONLY` routes) with the 
 
 #### `mcp_confirmations`
 
-Durable Tier-3 MCP confirmation gate (Phase 6.1). Moves the confirmation gate from the stdio process's in-memory Map to a server-side table so a stateless hosted MCP server can use the identical gate.
+Holds two kinds of row, told apart by `token_hash` and `tool`:
+
+1. **Pending proposals** from `POST /api/confirmations` (used by the `fb mcp` stdio server). `token_hash` is the SHA-256 hex of the token, `tool` is the operation to run, `args` its arguments. Five-minute expiry, claimed once by `POST /api/confirmations/confirm`.
+2. **Applied-write records** from the hosted MCP server, one per card write, kept so the write can be undone. `token_hash` is `w:` followed by the SHA-256 hex of the token's secret, `tool` is `applied:<operation>`, and `args` holds each changed card as it was before the write, the version the write left, and the reply that was sent. 24-hour expiry. `used_at` is set when the write is undone.
+
+No SHA-256 hex string starts with `w:`, so the confirm route can never claim an applied-write record and run it as a proposal.
+
+No new table or migration was needed for undo. Each hosted write also deletes that user's rows that expired more than 24 hours ago, so the table does not grow without limit.
 
 ```sql
 CREATE TABLE mcp_confirmations (
@@ -283,13 +290,13 @@ CREATE TABLE mcp_confirmations (
 |--------|------|-------------|
 | `id` | UUID | Primary key |
 | `user_id` | UUID | Confirming principal; references auth.users |
-| `token_hash` | TEXT | SHA-256 hash of the confirmation token (never plaintext), `UNIQUE` |
-| `tool` | TEXT | Tool name the confirmation guards |
-| `args` | JSONB | Tool arguments captured at gate time |
-| `preview` | TEXT | Human-readable preview shown before confirmation |
+| `token_hash` | TEXT | Hash of the token (never plaintext), `UNIQUE`. Prefixed `w:` on applied-write records |
+| `tool` | TEXT | Operation to run on confirm, or `applied:<operation>` on an applied-write record |
+| `args` | JSONB | Proposal arguments, or the undo record (cards as they were before the write) |
+| `preview` | TEXT | One-line description of the change |
 | `created_at` | TIMESTAMPTZ | Creation timestamp |
 | `expires_at` | TIMESTAMPTZ | Expiry — claim only valid before this |
-| `used_at` | TIMESTAMPTZ | Set on single-use claim; `NULL` = unused |
+| `used_at` | TIMESTAMPTZ | Set when a proposal is claimed or an applied write is undone; `NULL` = neither |
 
 The atomic claim — `UPDATE … WHERE used_at IS NULL AND expires_at > now() AND user_id = <principal>` — is the single-use + cross-principal guard. **RLS is enabled with NO user policies (service-role only)** — see [Service-Role-Only RLS Pattern](#service-role-only-rls-pattern). Expired rows can be pruned on a schedule; `ON DELETE CASCADE` cleans up on user deletion.
 
