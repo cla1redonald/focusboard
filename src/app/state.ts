@@ -835,6 +835,13 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
   // client's first save wrote its cards and its board write failed). They
   // replace the local cards, as a full load would, and the local board
   // settings stay and are saved as the first board.
+  // Like LOAD_CLOUD_STATE above, this replaces what is on screen, including
+  // anything the user did in the moment the startup load was reading. That
+  // is how the startup load has always worked and is deliberate here: the
+  // local copy at that point is a cache of unknown age, and keeping its
+  // cards would put back ones deleted elsewhere. Carrying such edits across
+  // needs a merge against the state the load started from, which is listed
+  // under the known limits in docs/SUPABASE.md.
   if (action.type === "LOAD_CLOUD_CARDS") {
     return {
       past: [],
@@ -882,6 +889,9 @@ function initHistory(initialState: AppState): HistoryState {
     syncSeq: 0,
   };
 }
+
+// Input types the user does not type text into.
+const NON_TEXT_INPUT_TYPES = new Set(["checkbox", "radio", "range", "button", "submit", "reset", "color", "file", "image"]);
 
 export function useAppState(userId?: string | null) {
   // Set storage userId BEFORE loading state to ensure user-scoped keys
@@ -1057,13 +1067,17 @@ export function useAppState(userId?: string | null) {
       if (!isMod) return;
 
       // In a text box, Cmd+Z belongs to the browser: it undoes typing. Taking
-      // it here would undo a board change the user is not looking at.
+      // it here would undo a board change the user is not looking at. Inputs
+      // that hold no text (a checkbox, a slider, a button) have nothing for
+      // the browser to undo, so the board's undo still applies there.
       const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
-      ) {
-        return;
+      if (target) {
+        const tag = target.tagName;
+        const holdsText =
+          tag === "TEXTAREA" ||
+          target.isContentEditable ||
+          (tag === "INPUT" && !NON_TEXT_INPUT_TYPES.has((target as HTMLInputElement).type));
+        if (holdsText) return;
       }
 
       if (e.key === "z" && !e.shiftKey) {

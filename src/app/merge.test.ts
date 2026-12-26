@@ -105,6 +105,10 @@ describe("mergeRemoteChange", () => {
   it("returns the local value itself when it already holds the server's change", () => {
     const local = { ...base, tags: ["a", "b"] };
     expect(mergeRemoteChange(local, base, { ...base, tags: ["a", "b"] })).toBe(local);
+    // The same when the value merged is itself an array or a scalar.
+    const list = [2];
+    expect(mergeRemoteChange(list, [1], [2])).toBe(list);
+    expect(mergeRemoteChange(list, [1], [3])).toEqual([3]);
   });
 
   it("removes a key the server removed and adds one it added", () => {

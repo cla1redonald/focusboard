@@ -98,7 +98,6 @@ let loadSeq = 0;
 // Cards removed by another writer, by the sequence number of the removal, so a
 // state from before the removal does not insert them again.
 const removedSeq = new Map<string, number>();
-const MAX_TOMBSTONES = 2000;
 
 /** The number of the latest server change this client has seen. */
 export function getSyncSeq(): number {
@@ -500,8 +499,12 @@ async function settleUnknownWrites(
       continue;
     }
     const version = Number(row.version);
-    if (prev?.version === version) continue; // The write did not land.
     const json = stableJson(row.card_json);
+    // Same version and same content as the snapshot: the write did not land.
+    // (Version alone is not enough. A card deleted and created again by
+    // another writer starts its versions over and can reach the same number
+    // with other content.)
+    if (prev?.version === version && prev.json === json) continue;
     const stamp = stampOf(row.updated_at);
     if (stamp !== null && ownCardWrites.has(`${id}:${stamp}:${json}`)) {
       // This client's own write, which landed. Record it. The app already
@@ -531,12 +534,10 @@ let saveInFlight: Promise<unknown> = Promise.resolve();
 
 // Save app state to Supabase as a diff against the last-seen server state.
 // `stateSeq` is the number of the last server change that `state` includes
-// (see "Sequence" above). Left out, the state is taken to be up to date, which
-// is only right for a caller that knows nothing arrived since it read it.
-export function saveStateToSupabase(
-  state: AppState,
-  stateSeq: number = Number.POSITIVE_INFINITY
-): Promise<boolean> {
+// (see "Sequence" above). It has no default: a save that did not say what its
+// state had seen would be taken as up to date with everything, including a
+// load that happened after the state was produced.
+export function saveStateToSupabase(state: AppState, stateSeq: number): Promise<boolean> {
   const run = saveInFlight.then(
     () => doSaveStateToSupabase(state, stateSeq),
     () => doSaveStateToSupabase(state, stateSeq)
@@ -647,14 +648,10 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number): Promise
   for (const [id, prev] of snap) {
     if (!seen.has(id) && prev.seq <= stateSeq) removes.push({ id, expected: prev.version });
   }
-  // Tombstones are not dropped when a save has taken them in: a later save
-  // may still carry an older state. Only their number is capped.
-  if (removedSeq.size > MAX_TOMBSTONES) {
-    for (const id of removedSeq.keys()) {
-      removedSeq.delete(id);
-      if (removedSeq.size <= MAX_TOMBSTONES / 2) break;
-    }
-  }
+  // Tombstones are never dropped while the snapshot lives (a load clears
+  // them): a save still to come may carry a state from before the removal,
+  // and without the tombstone it would create the card again. They cost one
+  // number per card deleted elsewhere during the session.
 
   // Everything about to be written is recorded as in flight first, so its
   // echo is recognised even if it arrives before the write's own response.

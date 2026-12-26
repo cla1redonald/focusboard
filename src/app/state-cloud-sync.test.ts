@@ -634,6 +634,26 @@ describe("useAppState ↔ Supabase sync", () => {
       expect(hook.result.current.state.cards).toHaveLength(2);
     });
 
+    it("Cmd+Z on a checkbox or a slider still undoes the last board step", async () => {
+      const { hook } = await mountWithCloud(cloudCardsState);
+      for (const type of ["checkbox", "range"]) {
+        act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
+        expect(hook.result.current.state.cards).toHaveLength(2);
+
+        const input = document.createElement("input");
+        input.type = type;
+        document.body.appendChild(input);
+        const event = new KeyboardEvent("keydown", { key: "z", metaKey: true, bubbles: true, cancelable: true });
+        act(() => {
+          input.dispatchEvent(event);
+        });
+        input.remove();
+
+        expect(event.defaultPrevented).toBe(true);
+        expect(hook.result.current.state.cards).toHaveLength(1);
+      }
+    });
+
     it("a board imported by hand from Settings can still be undone", async () => {
       const { hook } = await mountWithCloud(cloudCardsState);
 

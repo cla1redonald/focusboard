@@ -36,7 +36,11 @@ export function sameValue(a: unknown, b: unknown): boolean {
  */
 export function mergeRemoteChange<T>(local: T, base: T, remote: T): T {
   if (sameValue(base, remote)) return local;
-  if (!isPlainObject(local) || !isPlainObject(base) || !isPlainObject(remote)) return remote;
+  // Arrays and scalars are taken whole. If the local copy already holds the
+  // server's value, it is returned itself, as for any change already held.
+  if (!isPlainObject(local) || !isPlainObject(base) || !isPlainObject(remote)) {
+    return sameValue(local, remote) ? local : remote;
+  }
 
   let out: Record<string, unknown> | null = null;
   for (const key of new Set([...Object.keys(base), ...Object.keys(remote)])) {
