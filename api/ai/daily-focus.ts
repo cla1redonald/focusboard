@@ -109,7 +109,7 @@ Select the top 3-5 tasks to focus on today. Consider:
 Return ONLY valid JSON:
 {
   "suggestions": [
-    { "cardId": "id", "reason": "Brief reason (e.g., 'Overdue by 2 days', 'Due today', 'Quick win')", "priority": 1 }
+    { "cardId": "id", "reason": "Brief reason (e.g., the day count from the card's line, 'High urgency', 'Quick win')", "priority": 1 }
   ],
   "insight": "Optional helpful insight about today's workload"
 }
