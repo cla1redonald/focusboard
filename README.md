@@ -126,6 +126,9 @@ fb add "Draft proposal" --column doing --due tomorrow --tag roami
 fb move c-3 doing              # read-then-CAS: 409 if the card changed under you
 fb done c-3
 fb block c-4 --reason "waiting on devops"
+fb edit c-3 --title "Send the proposal" --due tomorrow   # also --notes, --block-reason
+fb edit c-3 --tag roami --tag urgent                     # replaces all the card's tags
+fb edit c-3 --due none --clear-tags                      # remove the due date and every tag
 ```
 
 Flags: `--json` (full IDs, machine-readable), `--quiet`, `--no-color` (NO_COLOR respected).

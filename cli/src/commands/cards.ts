@@ -3,7 +3,7 @@ import { resolveId } from "../aliases.js";
 import { info, isJson, isQuiet, printJson, paint } from "../output.js";
 
 /**
- * Phase 4a — card mutation: fb add | move | done | block.
+ * Phase 4a — card mutation: fb add | move | done | block | edit.
  *
  * Mutations follow the read-then-CAS discipline: fetch the card fresh, send its
  * version with the mutation. If something else changed the card in between, the
@@ -148,4 +148,45 @@ export async function blockCommand(idOrAlias: string, opts: { reason?: string })
     return;
   }
   info(`${paint("■", "red")} Blocked "${title}" — ${reason}`);
+}
+
+export async function editCommand(
+  idOrAlias: string,
+  opts: { title?: string; notes?: string; due?: string; tag?: string[]; clearTags?: boolean; blockReason?: string }
+) {
+  if (opts.clearTags && opts.tag?.length) {
+    throw new Error("Use --tag or --clear-tags, not both");
+  }
+
+  const fields: Parameters<FocusboardClient["cardPatch"]>[2] = {};
+  if (opts.title !== undefined) fields.title = opts.title;
+  if (opts.notes !== undefined) fields.notes = opts.notes;
+  if (opts.due !== undefined) {
+    const dueDate = opts.due.toLowerCase() === "none" ? null : parseDue(opts.due);
+    // parseDue reads "" as "not given", but here the user did give it.
+    if (dueDate === undefined) throw new Error("Empty due date — use today, tomorrow, YYYY-MM-DD, or none");
+    fields.dueDate = dueDate;
+  }
+  if (opts.clearTags) fields.tags = [];
+  else if (opts.tag?.length) fields.tags = opts.tag;
+  if (opts.blockReason !== undefined) {
+    fields.blockedReason = opts.blockReason.toLowerCase() === "none" ? null : opts.blockReason;
+  }
+  if (Object.keys(fields).length === 0) {
+    throw new Error("Nothing to change — pass --title, --notes, --due, --tag, --clear-tags, or --block-reason");
+  }
+
+  const client = new FocusboardClient();
+  const { id, version } = await freshVersion(client, idOrAlias);
+  const { card } = await client.cardPatch(id, version, fields);
+
+  if (isJson()) {
+    printJson({ card });
+    return;
+  }
+  if (isQuiet()) {
+    console.log(card.id);
+    return;
+  }
+  info(`${paint("✓", "green")} Updated "${card.title}"`);
 }
