@@ -143,6 +143,9 @@ const pendingCardStamps = new Map<string, number>();
 const pendingCardDeletes = new Map<string, number>();
 let pendingBoardJson: string | null = null;
 let pendingBoardStamp: number | null = null;
+// The board this client knew when it sent that write: what differs from it is
+// what the write changed.
+let pendingBoardBase: NonCardState | null = null;
 // The stamp of the last such write that another writer's board was seen to
 // hold: that one landed, whatever became of its answer.
 let landedBoardStamp: number | null = null;
@@ -314,14 +317,18 @@ function lastKnownBoard(): NonCardState {
 }
 
 /**
- * The board of a write that has no answer and that may or may not be part of
- * the next board seen, or null. Once a board held it, the last known board
- * holds it too, and comparing with that one is enough.
+ * The last known board with the changes of a write that has no answer laid on
+ * it, or null when there is no such write. The write may or may not be part of
+ * the next board seen. Once a board held it, the last known board holds it
+ * too, and comparing with that one is enough.
+ * Only what the write changed counts. It carried the whole board, and a value
+ * it merely carried may have been changed elsewhere, and changed back, since.
  */
 function unansweredBoard(): NonCardState | null {
   if (!boardOutcomeUnknown || pendingBoardJson === null || pendingBoardJson === lastSyncedNonCardsJson) return null;
   if (pendingBoardStamp !== null && pendingBoardStamp === landedBoardStamp) return null;
-  return JSON.parse(pendingBoardJson) as NonCardState;
+  const sent = JSON.parse(pendingBoardJson) as NonCardState;
+  return pendingBoardBase ? mergeRemoteChange(lastKnownBoard(), pendingBoardBase, sent) : sent;
 }
 
 // The account the snapshot was loaded for. A save for any other account must
@@ -345,6 +352,7 @@ export function resetCloudSyncState(): void {
   pendingCardDeletes.clear();
   pendingBoardJson = null;
   pendingBoardStamp = null;
+  pendingBoardBase = null;
   landedBoardStamp = null;
   boardOutcomeUnknown = false;
   awaitedBoardEchoes.length = 0;
@@ -901,6 +909,7 @@ async function doSaveStateToSupabase(
     boardEchoSeen = false;
     pendingBoardJson = nonCardsJson;
     pendingBoardStamp = updatedAt.getTime();
+    pendingBoardBase = lastKnownBoard();
     // Unknown until the server answers. A request that throws leaves it set.
     boardOutcomeUnknown = true;
     rememberOwnWrite(ownBoardWrites, `${updatedAt.getTime()}:${nonCardsJson}`);
@@ -1717,7 +1726,7 @@ function settleBoardFromRow(boardRow: BoardRow & { state: AppState }, deliver: B
       // If theirs went on top of ours, it carries the values we sent, and
       // those are not their change: handed over as theirs, an older value
       // of our own would beat what the user has typed since. So what is
-      // handed over is only what differs from the write we sent, laid on
+      // handed over is only what differs from the values we sent, laid on
       // the board this client last knew. (Where their board equals ours,
       // that is the last known value, and the app keeps its own.)
       const board = unanswered ? mergeRemoteChange(base, unanswered, nonCards) : nonCards;

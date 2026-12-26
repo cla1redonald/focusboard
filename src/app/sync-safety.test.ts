@@ -1264,6 +1264,32 @@ describe("another device's board, when this one cannot count on an event", () =>
     expect(server(t).settings).toMatchObject({ staleCardThreshold: 21, staleBacklogThreshold: 7, autoArchive: false });
   });
 
+  // Found on a live run. The write that got no answer holds the whole board,
+  // so it also holds every setting nobody changed here. Those say nothing
+  // about whose change a value is.
+  it.each(["event", "read"] as const)(
+    "a setting switched off and on again elsewhere while a write here goes unanswered stays on (by %s)",
+    async (by) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const t = await open([]);
+      expect(t.app().settings.celebrations).toBe(true);
+      t.edit(setting({ staleCardThreshold: 14 }));
+      t.db.hooks.refuseWrite = (kind) => kind === "board";
+      expect(await t.save()).toBe(false);
+      t.db.hooks.refuseWrite = undefined;
+
+      t.db.fire("UPDATE", "app_state", elsewhere(t, { celebrations: false }, "2027-11-02T10:00:00.000Z"));
+      expect(t.app().settings).toMatchObject({ celebrations: false, staleCardThreshold: 14 });
+      const on = elsewhere(t, { celebrations: true }, "2027-11-02T10:01:00.000Z");
+      if (by === "event") t.db.fire("UPDATE", "app_state", on);
+      else expect(await t.sync.catchUpWithCloud()).toBe(true);
+      expect(t.app().settings).toMatchObject({ celebrations: true, staleCardThreshold: 14 });
+
+      expect(await t.save()).toBe(true);
+      expect(server(t).settings).toMatchObject({ celebrations: true, staleCardThreshold: 14 });
+    }
+  );
+
   it("older boards that arrive after a catch-up has read the newest do not undo what was saved here since", async () => {
     const t = await open([]);
     report(t, "SUBSCRIBED");
