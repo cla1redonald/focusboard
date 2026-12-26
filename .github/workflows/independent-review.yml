@@ -87,10 +87,13 @@ jobs:
           # the BASE branch, so a pull request cannot excuse itself. What was left out is named in the log and the comment.
           SKIP=(); SKIPPED=""
           while IFS= read -r glob; do
-            glob="${glob%%#*}"; glob="$(printf '%s' "$glob" | tr -d '[:space:]')"
-            if [[ "$glob" =~ ^[A-Za-z0-9_.*/-]+$ ]]; then SKIP+=(":(exclude,glob)$glob"); SKIPPED="$SKIPPED$(git diff --name-only "$base...HEAD" -- ":(glob)$glob" | tr -d '`')"$'\n'; fi
+            # A comment, and spaces at either end, are dropped. A line that is still not a plain path is refused aloud.
+            glob="$(printf '%s' "${glob%%#*}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+            [ -n "$glob" ] || continue
+            if [[ ! "$glob" =~ ^[A-Za-z0-9_.*/-]+$ ]]; then echo "::warning title=.github/review-skip::A line was ignored, so its files are reviewed: only letters, digits and _ . * / - are allowed."
+            else SKIP+=(":(exclude,glob)$glob"); SKIPPED="$SKIPPED$(git diff --name-only "$base...HEAD" -- ":(glob)$glob" | tr -d '`')"$'\n'; fi
           done < <(git show "$base:.github/review-skip" 2>/dev/null)
-          SKIPPED="$(printf '%s' "$SKIPPED" | grep . | sort -u)"; nskip="$(printf '%s' "$SKIPPED" | grep -c .)"
+          SKIPPED="$(printf '%s' "$SKIPPED" | grep . | sort -u)"; nskip="$(printf '%s' "$SKIPPED" | grep -c . || true)"
           if [ "$nskip" -gt 0 ]; then echo "Left out by .github/review-skip on $BASE_REF, not sent to the model:"; printf '%s\n' "$SKIPPED" | sed 's/^/| /'; fi
 
           # Changed files, excluding lockfiles and the paths above.
