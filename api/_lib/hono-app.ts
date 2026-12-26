@@ -39,7 +39,7 @@ import {
 } from "./token.js";
 import { ok, fail } from "./envelope.js";
 import { TRIAGE_STATUSES } from "../../src/app/captureTypes.js";
-import { loadBoard, slimCard, tagNameResolver } from "./board.js";
+import { loadBoard, matchTags, slimCard, tagChoices, tagList, tagNameResolver, withCardCompletions, type BoardData } from "./board.js";
 import { loadFocusSessions, loadMetrics, aggregateFocusSessions } from "./focus-data.js";
 import { BATCH_MOVE_MAX, NOTES_MAX_LENGTH } from "./constants.js";
 import { buildTodayPlan, buildTodayDailyPlan, getActiveCards } from "../../src/app/today.js";
@@ -626,19 +626,25 @@ function mapRpcError(c: Context<AuthEnv>, message: string) {
 /** Map user-facing tag NAMES to the board's internal tag ids. */
 function tagIdsFromNames(
   names: unknown,
-  tags: { id: string; name: string }[]
+  state: BoardData["state"]
 ): { ids: string[] } | { error: string } {
   if (names === undefined) return { ids: [] };
   if (!Array.isArray(names)) return { error: "tags must be an array of tag names" };
-  const byName = new Map(tags.map((t) => [t.name.toLowerCase(), t.id]));
+  const tags = state.tags ?? [];
   const ids: string[] = [];
   for (const n of names) {
     if (typeof n !== "string") return { error: "tags must be an array of tag names" };
-    const id = byName.get(n.toLowerCase());
-    if (!id) {
-      return { error: `Unknown tag "${n}" — existing tags: ${tags.map((t) => t.name).join(", ") || "(none)"}` };
+    // Two tags can share a name (the default board has two called Medium), so
+    // a shared name is refused, not guessed, and "id:<tag id>" picks one.
+    const matches = matchTags(tags, n);
+    if (matches.length > 1) {
+      return { error: `${matches.length} tags are named "${n}". Pass the one you mean by its id, as written here: ${tagChoices(matches, state.tagCategories)}` };
     }
-    ids.push(id);
+    const match = matches[0];
+    if (!match) {
+      return { error: `Unknown tag "${n}". Existing tags: ${tagList(tags)}` };
+    }
+    ids.push(match.id);
   }
   return { ids };
 }
@@ -673,7 +679,7 @@ app.post("/cards", async (c: Context<AuthEnv>) => {
       return fail(c, 400, "VALIDATION", `Unknown swimlane "${swimlane}"`, "Use work or personal");
     }
 
-    const tagResult = tagIdsFromNames(body.tags, board.state.tags ?? []);
+    const tagResult = tagIdsFromNames(body.tags, board.state);
     if ("error" in tagResult) return fail(c, 400, "VALIDATION", tagResult.error);
 
     const dueDate = typeof body.dueDate === "string" && body.dueDate ? body.dueDate : undefined;
@@ -812,7 +818,7 @@ app.patch("/cards/:id", async (c: Context<AuthEnv>) => {
     if (body.tags !== undefined) {
       const board = await loadBoard(principalUserId(c));
       if (!board) return fail(c, 404, "NOT_FOUND", "No board found for this user");
-      const tagResult = tagIdsFromNames(body.tags, board.state.tags ?? []);
+      const tagResult = tagIdsFromNames(body.tags, board.state);
       if ("error" in tagResult) return fail(c, 400, "VALIDATION", tagResult.error);
       patch.tags = tagResult.ids;
     }
@@ -1247,8 +1253,10 @@ app.get("/review/daily", async (c: Context<AuthEnv>) => {
       loadFocusSessions(principal.userId, new Date(Date.now() - 2 * 86_400_000)),
     ]);
 
+    // withCardCompletions: count cards completed through the API, CLI or MCP,
+    // which the browser never wrote into the metrics blob.
     const summary = buildDailyShutdownSummary(board.cards, board.columns, {
-      ...metrics,
+      ...withCardCompletions(metrics, board.cards, board.columns),
       focusSessions: sessions,
     });
 
@@ -1282,7 +1290,7 @@ app.get("/review/weekly", async (c: Context<AuthEnv>) => {
     ]);
 
     const summary = buildWeeklyReviewSummary(board.cards, board.columns, {
-      ...metrics,
+      ...withCardCompletions(metrics, board.cards, board.columns),
       focusSessions: sessions,
     });
 

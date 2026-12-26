@@ -114,11 +114,22 @@ async function getFreshVersion(
 
   const body = (await res.json()) as { ok: boolean; data?: { card?: { version?: number | null } }; error?: unknown };
   if (!res.ok || !body.ok) {
-    // Surface the upstream error — the caller will map it to a 404 or 409.
-    throw Object.assign(new Error("Card not found during fresh-version read"), {
-      upstreamStatus: res.status,
-      upstreamBody: body,
-    });
+    // Carry the route's own code and status. Without them the caller reports
+    // every failure here, a deleted card included, as a 500.
+    const upstream = (body.error ?? {}) as { code?: string; message?: string; hint?: string };
+    const missing = res.status === 404;
+    throw Object.assign(
+      new Error(missing ? `Card "${cardId}" not found` : upstream.message ?? "Could not read the card"),
+      {
+        code: missing ? "NOT_FOUND" : upstream.code ?? "INTERNAL",
+        status: res.status >= 400 ? res.status : 500,
+        hint: missing
+          ? "The card may have been deleted since this was proposed. List the cards again and re-propose."
+          : upstream.hint,
+        upstreamStatus: res.status,
+        upstreamBody: body,
+      }
+    );
   }
   return body.data?.card?.version ?? null;
 }

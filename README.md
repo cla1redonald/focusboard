@@ -135,13 +135,23 @@ fb block c-4 --reason "waiting on devops"
 
 Flags: `--json` (full IDs, machine-readable), `--quiet`, `--no-color` (NO_COLOR respected).
 
-**MCP for agents** — Tier 1 capture-safe (`focusboard_capture`, `focusboard_inbox`,
-`focusboard_snooze_capture`) + Tier 2 read-board (`focusboard_today`, `focusboard_cards`,
-`focusboard_wip`) + Tier 3 focus sessions (`focusboard_start_focus_session`,
-`focusboard_stop_focus_session`, `focusboard_focus_status`) + gated card mutation
-(`focusboard_add_card`, `focusboard_move_card`, `focusboard_complete_card`,
-`focusboard_update_card` — each returns a `confirm_token` that must be echoed to
-`focusboard_confirm`, so an agent can never mutate the board silently):
+**MCP for agents.** There are two MCP servers with the same `focusboard_*` tool names.
+
+The hosted server at `POST /api/mcp` is the one a claude.ai connector or any remote
+client uses. It has 25 tools: reads that return compact rows with totals and paging
+(`focusboard_today`, `focusboard_cards`, `focusboard_search`, `focusboard_get_card`,
+`focusboard_inbox` and the reviews), capture, focus sessions, and card writes (add,
+move, complete, update, bulk move, checklist, archive, restore). Card writes apply
+when the tool is called and return an `undo_token`; `focusboard_undo` puts the card
+back unless something else has changed it since. No tool deletes a card, and the most
+one can do is archive it. `focusboard_confirm` is kept so older callers that add and
+then confirm still end with one card. Full guide, including why the confirm step
+changed: [docs/MCP.md](docs/MCP.md).
+
+The stdio server in `cli/` runs on your machine and calls the API. It has the 19
+older tools, and its card writes (`focusboard_add_card`, `focusboard_move_card`,
+`focusboard_complete_card`, `focusboard_update_card`) still return a `confirm_token`
+that must be passed to `focusboard_confirm` before anything changes:
 
 ```bash
 claude mcp add focusboard -- fb mcp   # or any MCP client; auth via `fb auth login` or FOCUSBOARD_TOKEN
