@@ -120,7 +120,7 @@ export function ArchivePanel({
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-gray-100 dark:border-gray-700 px-6 py-4">
           <div>
-            <div className="text-xl font-semibold text-gray-900 dark:text-white">Archive</div>
+            <div className="display-font text-2xl text-gray-900 dark:text-white">Archive</div>
             <div className="text-xs text-gray-500 dark:text-gray-400">
               {archivedCards.length} archived card{archivedCards.length !== 1 ? "s" : ""}
             </div>

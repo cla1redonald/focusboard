@@ -81,15 +81,15 @@ export function TopStrip({
       <div className="h-5 w-px bg-gray-200 dark:bg-gray-600" />
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
         <div className="flex items-baseline gap-1.5">
-          <span className="text-xs uppercase tracking-wider text-gray-500 dark:text-gray-400">Doing</span>
-          <span className="max-w-[18ch] truncate font-semibold text-gray-900 dark:text-gray-100">{doingCard ? doingCard.title : "—"}</span>
+          <span className="text-xs font-medium text-gray-500 dark:text-gray-400">Doing</span>
+          <span className="max-w-[12rem] truncate font-semibold text-gray-900 dark:text-gray-100">{doingCard ? doingCard.title : "None"}</span>
         </div>
         <div className="flex items-baseline gap-1.5">
-          <span className="text-xs uppercase tracking-wider text-gray-500 dark:text-gray-400">Blocked</span>
+          <span className="text-xs font-medium text-gray-500 dark:text-gray-400">Blocked</span>
           <span className={blockedCount > 0 ? "font-medium tabular-nums text-red-600 dark:text-red-400" : "tabular-nums text-gray-700 dark:text-gray-300"}>{blockedCount}</span>
         </div>
         <div className="flex items-baseline gap-1.5">
-          <span className="text-xs uppercase tracking-wider text-gray-500 dark:text-gray-400">Due today</span>
+          <span className="text-xs font-medium text-gray-500 dark:text-gray-400">Due today</span>
           <span className={dueTodayCount > 0 ? "font-medium tabular-nums text-sky-600 dark:text-sky-400" : "tabular-nums text-gray-700 dark:text-gray-300"}>{dueTodayCount}</span>
         </div>
       </div>

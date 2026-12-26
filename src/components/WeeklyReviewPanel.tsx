@@ -53,7 +53,7 @@ export function WeeklyReviewPanel({ open, cards, columns, metrics, onClose, onOp
           <div>
             <div className="flex items-center gap-2">
               <Repeat size={20} className="text-emerald-600 dark:text-emerald-400" />
-              <h2 id={titleId} className="text-xl font-semibold text-gray-900 dark:text-white">Weekly review</h2>
+              <h2 id={titleId} className="display-font text-2xl text-gray-900 dark:text-white">Weekly review</h2>
             </div>
             <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">Review the week starting {summary.weekKey} and choose the next commitments.</p>
           </div>
@@ -66,19 +66,19 @@ export function WeeklyReviewPanel({ open, cards, columns, metrics, onClose, onOp
           <div className="grid gap-3 sm:grid-cols-4">
             <div className="rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-950">
               <div className="text-xs text-gray-500 dark:text-gray-400">Completed</div>
-              <div className="mt-1 text-2xl font-semibold text-gray-900 dark:text-white">{summary.completedThisWeek.length}</div>
+              <div className="mt-1 text-4xl font-light tabular-nums text-gray-900 dark:text-white">{summary.completedThisWeek.length}</div>
             </div>
             <div className="rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-950">
               <div className="text-xs text-gray-500 dark:text-gray-400">Focus sessions</div>
-              <div className="mt-1 text-2xl font-semibold text-gray-900 dark:text-white">{summary.focusSessionsThisWeek.length}</div>
+              <div className="mt-1 text-4xl font-light tabular-nums text-gray-900 dark:text-white">{summary.focusSessionsThisWeek.length}</div>
             </div>
             <div className="rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-950">
               <div className="text-xs text-gray-500 dark:text-gray-400">Card completions</div>
-              <div className="mt-1 text-2xl font-semibold text-emerald-700 dark:text-emerald-300">{completedFocusCount}</div>
+              <div className="mt-1 text-4xl font-light tabular-nums text-emerald-700 dark:text-emerald-300">{completedFocusCount}</div>
             </div>
             <div className="rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-950">
               <div className="text-xs text-gray-500 dark:text-gray-400">Blocked sessions</div>
-              <div className="mt-1 text-2xl font-semibold text-amber-700 dark:text-amber-300">{blockedFocusCount}</div>
+              <div className="mt-1 text-4xl font-light tabular-nums text-amber-700 dark:text-amber-300">{blockedFocusCount}</div>
             </div>
           </div>
 

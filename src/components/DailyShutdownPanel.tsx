@@ -51,7 +51,7 @@ export function DailyShutdownPanel({ open, cards, columns, metrics, onClose, onO
           <div>
             <div className="flex items-center gap-2">
               <Moon size={20} className="text-emerald-600 dark:text-emerald-400" />
-              <h2 id={titleId} className="text-xl font-semibold text-gray-900 dark:text-white">Daily shutdown</h2>
+              <h2 id={titleId} className="display-font text-2xl text-gray-900 dark:text-white">Daily shutdown</h2>
             </div>
             <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">Close the loop before tomorrow starts borrowing attention.</p>
           </div>
@@ -63,7 +63,7 @@ export function DailyShutdownPanel({ open, cards, columns, metrics, onClose, onO
         <div className="grid gap-4 overflow-y-auto p-6 md:grid-cols-2">
           <section className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 dark:border-emerald-900/60 dark:bg-emerald-950/30">
             <h3 className="text-sm font-semibold text-emerald-900 dark:text-emerald-100">Wins</h3>
-            <p className="mt-1 text-3xl font-semibold text-emerald-700 dark:text-emerald-300">{summary.completedToday.length}</p>
+            <p className="mt-1 text-4xl font-light tabular-nums text-emerald-700 dark:text-emerald-300">{summary.completedToday.length}</p>
             <p className="text-sm text-emerald-800/80 dark:text-emerald-200/80">cards completed today</p>
             <p className="mt-3 text-sm text-emerald-800/80 dark:text-emerald-200/80">{summary.focusSessionsToday.length} focus session{summary.focusSessionsToday.length === 1 ? "" : "s"} logged</p>
           </section>

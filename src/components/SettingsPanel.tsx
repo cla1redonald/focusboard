@@ -231,7 +231,7 @@ export function SettingsPanel({
       <div className="absolute inset-0 bg-gray-900/30 dark:bg-gray-900/50 backdrop-blur-sm" onClick={onClose} />
       <div className="relative max-h-[90vh] w-[560px] max-w-[92vw] overflow-y-auto rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-6 shadow-xl">
         <div className="flex items-center justify-between">
-          <div className="text-xl font-semibold text-gray-900 dark:text-white">Settings</div>
+          <div className="display-font text-2xl text-gray-900 dark:text-white">Settings</div>
           <button onClick={onClose} className="rounded-md p-1 text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700 hover:text-gray-600 dark:hover:text-gray-300" aria-label="Close">
             <X size={20} />
           </button>

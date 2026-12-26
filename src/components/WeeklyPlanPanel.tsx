@@ -180,7 +180,7 @@ export function WeeklyPlanPanel({
           <div className="flex items-center gap-4">
             <div className="flex items-center gap-2">
               <CalendarDays className="text-emerald-500" size={20} />
-              <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Plan Your Week</h2>
+              <h2 className="display-font text-xl text-gray-900 dark:text-white">Plan Your Week</h2>
             </div>
             <div className="flex items-center gap-2">
               <button

@@ -110,7 +110,7 @@ export function FocusMode({ open, card, onClose, onComplete }: Props) {
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300">
               <TimerReset size={20} />
-              <h2 id={titleId} className="text-lg font-semibold text-gray-900 dark:text-white">Focus session</h2>
+              <h2 id={titleId} className="display-font text-xl text-gray-900 dark:text-white">Focus session</h2>
             </div>
             <p className="mt-2 truncate text-sm font-medium text-gray-800 dark:text-gray-100">{card.title}</p>
           </div>

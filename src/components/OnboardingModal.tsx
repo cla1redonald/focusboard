@@ -137,7 +137,7 @@ export function OnboardingModal({
               className="text-center"
             >
               <div className="mb-4 text-5xl">{currentStep.emoji}</div>
-              <h2 className="display-font mb-3 text-xl text-gray-900 dark:text-white">
+              <h2 className="display-font mb-3 text-2xl text-gray-900 dark:text-white">
                 {currentStep.title}
               </h2>
               <p className="text-sm leading-relaxed text-gray-600 dark:text-gray-400">

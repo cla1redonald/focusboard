@@ -100,7 +100,7 @@ export function FeedbackModal({ open, onClose, onSuccess }: Props) {
       <div className="relative w-full max-w-md rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shadow-xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-gray-100 dark:border-gray-700 px-4 py-3">
-          <div className="text-lg font-semibold text-gray-900 dark:text-white">
+          <div className="display-font text-xl text-gray-900 dark:text-white">
             Send Feedback
           </div>
           <button

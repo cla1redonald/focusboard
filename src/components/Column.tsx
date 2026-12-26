@@ -88,7 +88,7 @@ export const Column = React.memo(function Column({
               // Fallback to emoji for backwards compatibility
               return <span className="text-base">{icon}</span>;
             })()}
-            <div className="text-sm font-semibold text-gray-900 dark:text-white">
+            <div className="text-base font-bold leading-snug text-gray-900 dark:text-white">
               {title}
             </div>
           </div>

@@ -652,7 +652,7 @@ export function MetricsDashboard({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-xl font-semibold text-gray-900 dark:text-white">Productivity Metrics</h2>
+          <h2 className="display-font text-2xl text-gray-900 dark:text-white">Productivity Metrics</h2>
           <div className="flex items-center gap-2">
             <button
               onClick={handleDownloadPNG}

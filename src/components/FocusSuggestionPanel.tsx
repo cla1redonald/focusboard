@@ -118,7 +118,7 @@ export function FocusSuggestionPanel({
         <div className="flex shrink-0 items-center justify-between border-b border-gray-100 px-5 py-4 dark:border-gray-800">
           <div className="flex items-center gap-2">
             <Sparkles className="text-emerald-500" size={20} />
-            <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Today's Focus</h2>
+            <h2 className="display-font text-xl text-gray-900 dark:text-white">Today's Focus</h2>
           </div>
           <button
             onClick={onClose}

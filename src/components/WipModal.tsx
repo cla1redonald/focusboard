@@ -49,7 +49,7 @@ export function WipModal({
     <div className="fixed inset-0 z-[1000] flex items-center justify-center">
       <div className="absolute inset-0 bg-gray-900/30 backdrop-blur-sm" onClick={onCancel} />
       <div className="relative max-h-[90vh] w-[640px] max-w-[94vw] overflow-y-auto rounded-xl border border-gray-200 bg-white p-6 shadow-xl dark:border-gray-700 dark:bg-gray-900">
-        <div className="text-xl font-semibold text-gray-900">{title}</div>
+        <div className="display-font text-2xl text-gray-900">{title}</div>
         <div className="mt-2 text-sm text-gray-600 dark:text-gray-300">{message}</div>
 
         {pressureColumn && pressureCards.length > 0 && (

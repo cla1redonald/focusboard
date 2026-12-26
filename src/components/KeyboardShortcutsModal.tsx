@@ -45,7 +45,7 @@ export function KeyboardShortcutsModal({
       />
       <div className="relative w-[480px] max-w-[92vw] rounded-2xl border border-gray-200 dark:border-gray-700 bg-white/95 dark:bg-gray-900/95 p-6 shadow-[0_30px_80px_rgba(0,0,0,0.2)]">
         <div className="flex items-center justify-between">
-          <div className="display-font text-xl text-gray-900 dark:text-white">
+          <div className="display-font text-2xl text-gray-900 dark:text-white">
             Keyboard Shortcuts
           </div>
           <button

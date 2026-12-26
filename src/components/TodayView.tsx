@@ -221,7 +221,7 @@ export function TodayView({
           <div>
             <div className="flex items-center gap-2">
               <Focus size={20} className="text-emerald-600 dark:text-emerald-400" />
-              <h2 id={titleId} className="text-xl font-semibold text-gray-900 dark:text-white">Today</h2>
+              <h2 id={titleId} className="display-font text-2xl text-gray-900 dark:text-white">Today</h2>
             </div>
             <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
               {selectedPlan.plannedCount > 0
@@ -276,7 +276,7 @@ export function TodayView({
                       className="flex w-full items-center justify-between rounded-lg bg-white p-3 text-left shadow-sm transition hover:bg-emerald-50 dark:bg-emerald-950/50 dark:hover:bg-emerald-900/50"
                     >
                       <span className="min-w-0">
-                        <span className="flex items-center gap-2 text-xs font-semibold uppercase text-emerald-700 dark:text-emerald-300">
+                        <span className="flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
                           <Star size={13} />
                           Main focus
                         </span>
@@ -304,7 +304,7 @@ export function TodayView({
 
             <div className="mb-4 flex items-center justify-between gap-3">
               <div>
-                <h3 className="text-sm font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Recommended focus</h3>
+                <h3 className="text-lg font-bold text-gray-900 dark:text-white">Recommended focus</h3>
                 <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">
                   {aiInsight ?? "Start with the work that has the clearest reason to matter today."}
                 </p>
@@ -387,8 +387,8 @@ export function TodayView({
             <div className="grid grid-cols-2 gap-2">
               {attentionItems.map((item) => (
                 <div key={item.label} className="rounded-xl border border-gray-200 bg-white p-3 dark:border-gray-700 dark:bg-gray-900">
-                  <div className={`text-2xl font-semibold tabular-nums ${item.tone}`}>{item.value}</div>
-                  <div className="mt-1 text-xs font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400">{item.label}</div>
+                  <div className={`text-4xl font-light tabular-nums ${item.tone}`}>{item.value}</div>
+                  <div className="mt-1 text-xs font-medium text-gray-500 dark:text-gray-400">{item.label}</div>
                 </div>
               ))}
             </div>

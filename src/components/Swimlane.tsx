@@ -80,8 +80,8 @@ export const Swimlane = React.memo(function Swimlane({
         >
           {icon}
         </span>
-        <span className="text-lg font-semibold text-gray-900 dark:text-white">{title}</span>
-        <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium text-gray-600 dark:bg-gray-700 dark:text-gray-300">{cardCount} cards</span>
+        <span className="text-xl font-bold text-gray-900 dark:text-white">{title}</span>
+        <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium tabular-nums text-gray-600 dark:bg-gray-700 dark:text-gray-300">{cardCount} cards</span>
         <span className="ml-auto text-gray-400 transition group-hover:text-emerald-600 dark:group-hover:text-emerald-400 text-sm font-medium">
           {collapsed ? "+" : "−"}
         </span>

@@ -122,7 +122,7 @@ export function TimelinePanel({ open, cards, columns, onClose, onOpenCard }: Pro
       >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-gray-200 dark:border-gray-700 px-6 py-4">
-          <h2 className="text-xl font-semibold text-gray-900 dark:text-white">Timeline</h2>
+          <h2 className="display-font text-2xl text-gray-900 dark:text-white">Timeline</h2>
           <button
             onClick={onClose}
             className="rounded-lg p-2 text-gray-500 dark:text-gray-400 transition hover:bg-gray-100 dark:hover:bg-gray-800"

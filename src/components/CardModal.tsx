@@ -460,7 +460,7 @@ export function CardModal({
       <div className="relative flex max-h-[90vh] w-full max-w-[720px] flex-col rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shadow-xl">
         {/* Fixed Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-gray-100 dark:border-gray-700 px-4 py-3 sm:px-6 sm:py-4">
-          <div className="text-lg font-semibold text-gray-900 dark:text-white sm:text-xl">Edit card</div>
+          <div className="display-font text-xl text-gray-900 dark:text-white sm:text-2xl">Edit card</div>
           <button onClick={onClose} className="rounded-md p-1 text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700 hover:text-gray-600 dark:hover:text-gray-300" aria-label="Close">
             <X size={20} />
           </button>
@@ -487,7 +487,7 @@ export function CardModal({
                   value={draft.icon ?? ""}
                   onChange={(e) => update({ icon: e.target.value })}
                   placeholder="Type or paste emoji"
-                  className="w-32 rounded-md border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-center text-lg text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
+                  className="w-44 rounded-md border border-edge bg-white dark:bg-gray-700 px-3 py-2 text-center text-lg placeholder:text-sm text-gray-900 dark:text-white outline-none focus:border-emerald-500 dark:focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/20"
                 />
                 {draft.icon && (
                   <button
