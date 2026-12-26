@@ -14,6 +14,11 @@
  * back to memory. That is weaker: each server instance counts by itself and forgets on a
  * restart, so the real ceiling is the limit times the number of instances. It still
  * stops a runaway loop on one instance, and it never lets the limit be skipped.
+ *
+ * Each instance also remembers the last count the database gave it for a user. If the
+ * database then fails, the count in memory carries on from that number, so a user who
+ * was already at the limit stays refused on that instance. Calls counted in memory are
+ * not written back when the database recovers.
  */
 
 import { createClient } from "@supabase/supabase-js";
@@ -64,11 +69,26 @@ export function resetAiQuotaMemory(): void {
   memoryCounts.clear();
 }
 
-function consumeInMemory(userId: string, limit: number, day: string): { allowed: boolean; used: number } {
-  // Yesterday's entries are dead weight: drop them when the day turns.
+/** Yesterday's entries are dead weight: drop them when the day turns. */
+function dropOldDays(day: string): void {
   for (const [key, entry] of memoryCounts) {
     if (entry.day !== day) memoryCounts.delete(key);
   }
+}
+
+/**
+ * Keep the database's latest count for this user, so that if the database stops
+ * answering later today the count in memory carries on from there, not from zero.
+ * Without this, a user at the limit would get a whole new allowance from one failed call.
+ */
+function rememberDurableCount(userId: string, used: number, day: string): void {
+  dropOldDays(day);
+  const known = memoryCounts.get(userId)?.calls ?? 0;
+  memoryCounts.set(userId, { day, calls: Math.max(known, used) });
+}
+
+function consumeInMemory(userId: string, limit: number, day: string): { allowed: boolean; used: number } {
+  dropOldDays(day);
   const used = memoryCounts.get(userId)?.calls ?? 0;
   if (used >= limit) return { allowed: false, used };
   memoryCounts.set(userId, { day, calls: used + 1 });
@@ -99,6 +119,7 @@ export async function consumeAiCall(userId: string, deps: QuotaDeps = {}): Promi
     if (result && !result.error) {
       const row = (Array.isArray(result.data) ? result.data[0] : result.data) as ConsumeRow | null | undefined;
       if (row && typeof row.allowed === "boolean" && typeof row.used === "number") {
+        rememberDurableCount(userId, row.used, day);
         return { ...base, allowed: row.allowed, used: row.used, durable: true };
       }
       console.error("[ai-quota] fb_ai_consume returned an unexpected shape; counting in memory.");

@@ -19,7 +19,7 @@
 --     under a row lock, so two server instances cannot both own a run.
 --   - Journals can hold card text (the notes a change replaced). Rows are deleted when
 --     their user is deleted, and a user's rows older than the retention period are
---     removed the next time that user starts a run.
+--     removed the next time that user starts a run (not while the row's undo is in progress).
 --   - The API works without this migration: it counts and records in memory, per server
 --     instance, and logs that it is doing so. Apply this to make both durable.
 --
@@ -121,8 +121,12 @@ as $$
 declare
   v_row public.agent_runs;
 begin
+  -- Old rows go, except one whose undo is in progress: that undo still has its result to
+  -- store. An undo that started more than p_stale_seconds ago has died and keeps nothing.
   delete from public.agent_runs
-  where user_id = p_user and created_at < now() - make_interval(days => p_retention_days);
+  where user_id = p_user and created_at < now() - make_interval(days => p_retention_days)
+    and (undo_status is distinct from 'running'
+         or undo_started_at <= now() - make_interval(secs => p_stale_seconds));
 
   insert into public.agent_runs (user_id, run_id, instruction_hash)
   values (p_user, p_run, p_instruction_hash)

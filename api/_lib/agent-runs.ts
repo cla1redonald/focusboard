@@ -121,7 +121,7 @@ export const RUN_STALE_SECONDS = 120;
 export const UNDO_STALE_SECONDS = 30;
 /** Rows older than this are deleted the next time their owner starts a run. */
 export const RUN_RETENTION_DAYS = 7;
-const MEMORY_MAX_RUNS = 500;
+export const MEMORY_MAX_RUNS = 500;
 
 // ── In-memory store ───────────────────────────────────────────────────────────
 
@@ -156,13 +156,24 @@ export class MemoryRunStore implements AgentRunStore {
   async claim(userId: string, runId: string, instructionHash: string): Promise<ClaimResult> {
     const now = this.now();
     for (const [key, run] of this.runs) {
-      if (now - run.createdAt > RUN_RETENTION_DAYS * 86_400_000) this.runs.delete(key);
+      // Not while its undo is in progress: the undo could not store what it did.
+      const undoing = run.undoStatus === "running" && now - run.undoStartedAt < RUN_STALE_SECONDS * 1000;
+      if (now - run.createdAt > RUN_RETENTION_DAYS * 86_400_000 && !undoing) this.runs.delete(key);
     }
     const key = this.key(userId, runId);
     const run = this.runs.get(key);
     if (!run) {
-      // Oldest out first, so memory stays bounded. Map keeps insertion order.
-      while (this.runs.size >= MEMORY_MAX_RUNS) this.runs.delete(this.runs.keys().next().value as string);
+      // Oldest out first, so memory stays bounded. Map keeps insertion order. A run or
+      // an undo that is still going is never dropped: its id could then be claimed and
+      // run a second time. If every row is live, the map grows past the limit for a while.
+      if (this.runs.size >= MEMORY_MAX_RUNS) {
+        for (const [oldKey, old] of this.runs) {
+          if (this.runs.size < MEMORY_MAX_RUNS) break;
+          const running = old.status === "running" && now - old.heartbeatAt < RUN_STALE_SECONDS * 1000;
+          const undoing = old.undoStatus === "running" && now - old.undoStartedAt < UNDO_STALE_SECONDS * 1000;
+          if (!running && !undoing) this.runs.delete(oldKey);
+        }
+      }
       this.runs.set(key, {
         instructionHash, status: "running", journal: [], reply: null,
         undoStatus: null, undoResult: null, undoStartedAt: 0, createdAt: now, heartbeatAt: now,
@@ -264,7 +275,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /**
  * Postgres first. A run falls back to memory only when the database says the functions
  * do not exist (the migration has not been applied, or an older version of it has), or is
- * not configured at all. Any other failure is thrown, never papered over: quietly
+ * not configured at all. Any other failure, an answer this code cannot read included, is
+ * thrown, never papered over: quietly
  * switching store in the middle of an outage is how a retry would run twice.
  */
 export class DurableRunStore implements AgentRunStore {
@@ -312,7 +324,9 @@ export class DurableRunStore implements AgentRunStore {
       }
     }
     // Not an answer this code knows: the function in the database is a different version.
-    return this.useMemory("fb_agent_run_claim returned an unexpected shape").claim(userId, runId, instructionHash);
+    // It may have claimed the id all the same, so claiming it again in memory could let
+    // two server instances run the same submission. Nothing has run yet: stop here.
+    throw new RunStoreError("fb_agent_run_claim returned an unexpected answer");
   }
 
   private async flag(fn: string, userId: string, runId: string, extra: Record<string, unknown>): Promise<boolean> {

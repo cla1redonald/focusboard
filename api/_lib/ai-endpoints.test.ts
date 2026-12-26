@@ -143,7 +143,7 @@ describe.each(ENDPOINTS)("ai/%s: the shared shell", (_name, handler, body) => {
     expect(reply.headers["x-request-id"]).toBe(reply.body.requestId);
     expect(JSON.stringify(reply.body)).not.toMatch(/sk-ant|x-api-key|acme-internal/);
     // The detail is in the server log, next to the same id.
-    const logged = errorLog.mock.calls.find((args) => String(args[0]).includes(String(reply.body.requestId)));
+    const logged = errorLog.mock.calls.find((args: unknown[]) => String(args[0]).includes(String(reply.body.requestId)));
     expect(logged?.[1]).toBeInstanceOf(Error);
   });
 
@@ -237,6 +237,14 @@ describe("ai/breakdown", () => {
     expect(params.messages[0].content.match(/<\/notes>/g)).toHaveLength(1);
   });
 
+  it("does not report an empty list as a breakdown", async () => {
+    create.mockResolvedValue(answer({ subtasks: [], suggestion: null }));
+    const reply = await call(breakdown, { title: "Plan the offsite" });
+    expect(reply.status).toBe(502);
+    expect(reply.body.error).toBe("The assistant did not return a usable answer. Try again.");
+    expect(reply.body).not.toHaveProperty("subtasks");
+  });
+
   it("tolerates fields of the wrong type", async () => {
     create.mockResolvedValue(answer({ subtasks: [{ text: "One", estimatedEffort: "quick" }], suggestion: "Split it" }));
     const reply = await call(breakdown, { title: "Plan", notes: 5, tags: "urgent", existingChecklist: [1, null, "Draft"] });
@@ -252,6 +260,17 @@ describe("ai/suggest", () => {
     create.mockResolvedValue(answer({ suggestedTags: ["high", "Bug", "Invented", "HIGH"] }));
     const reply = await call(suggest, { title: "Fix login bug", availableTags });
     expect(reply.body).toEqual({ success: true, suggestedTags: ["High", "Bug"] });
+  });
+
+  it("returns a long tag name whole, never cut to something the board does not have", async () => {
+    const long = `Waiting on the supplier ${"x".repeat(60)}`;
+    create.mockResolvedValue(answer({ suggestedTags: [long.slice(0, 60), "bug"] }));
+    const reply = await call(suggest, { title: "Chase the order", availableTags: [{ id: "t9", name: long }, ...availableTags] });
+    expect(reply.body.suggestedTags).toEqual([long, "Bug"]);
+    // The model is shown the short form.
+    const prompt = create.mock.calls[0][0].messages[0].content as string;
+    expect(prompt).toContain(long.slice(0, 60));
+    expect(prompt).not.toContain(long);
   });
 
   it("returns an empty list when the model picks nothing", async () => {
@@ -293,6 +312,21 @@ describe("ai/parse-card", () => {
     expect((await call(parseCard, body)).body.card).toEqual({ title: "Call", swimlane: "personal" });
     create.mockResolvedValue(answer({ title: "Call", column: null, tags: [], dueDate: null, swimlane: "home", notes: null }));
     expect((await call(parseCard, body)).body.card).toEqual({ title: "Call" });
+  });
+
+  it("leaves out a column or tag whose id is too long, and never offers a cut one", async () => {
+    const longId = "c".repeat(140);
+    const cut = longId.slice(0, 100);
+    create.mockResolvedValue(answer({ title: "Call the plumber", column: cut, tags: [cut, "high"], dueDate: null, swimlane: null, notes: null }));
+    const reply = await call(parseCard, {
+      input: "call the plumber",
+      availableColumns: [{ id: longId, title: "Long" }, { id: "todo", title: "To Do" }],
+      availableTags: [{ id: longId }, { id: "high", name: "High" }],
+    });
+    expect(reply.body.card).toEqual({ title: "Call the plumber", tags: ["high"] });
+    const prompt = create.mock.calls[0][0].messages[0].content as string;
+    expect(prompt).not.toContain(cut);
+    expect(prompt).toContain("todo (To Do)");
   });
 
   it("drops a date that is not a real calendar date", async () => {
@@ -354,6 +388,33 @@ describe("ai/daily-focus", () => {
     expect(reply.body).not.toHaveProperty("suggestions");
   });
 
+  it("does not offer a card whose id is too long, and never returns a cut id", async () => {
+    const longId = "c".repeat(140);
+    create.mockResolvedValue(answer({ suggestions: [{ reason: "x", priority: "1", cardId: longId.slice(0, 100) }, { reason: "y", priority: "2", cardId: "c1" }], insight: null }));
+    const reply = await call(dailyFocus, { cards: [{ id: longId, title: "Long id", column: "todo", tags: [] }, ...cards] });
+    expect(reply.body.suggestions).toEqual([{ cardId: "c1", reason: "y", priority: 2 }]);
+    expect(create.mock.calls[0][0].messages[0].content).not.toContain(longId.slice(0, 100));
+  });
+
+  it("on a board too big to send whole, keeps the pressing cards wherever they sit", async () => {
+    // 200 plain cards, then an overdue one, an urgent one and one in progress.
+    const plain = Array.from({ length: 200 }, (_, i) => ({ id: `p${i}`, title: `Plain ${i}`, column: "todo", tags: [] }));
+    const late = [
+      { id: "overdue", title: "Send the invoice", column: "todo", tags: [], dueDate: "2026-03-01" },
+      { id: "urgent", title: "Fix the outage", column: "todo", tags: [], urgencyLevel: "critical" },
+      { id: "started", title: "Half done", column: "doing", tags: [] },
+    ];
+    create.mockResolvedValue(answer({ suggestions: [{ reason: "Overdue", priority: "1", cardId: "overdue" }], insight: null }));
+    const reply = await call(dailyFocus, { cards: [...plain, ...late] });
+    expect(reply.body.suggestions).toEqual([{ cardId: "overdue", reason: "Overdue", priority: 1 }]);
+    const sent = JSON.parse((create.mock.calls[0][0].messages[0].content as string).match(/<cards>\n(.*)\n<\/cards>/s)![1]) as { id: string }[];
+    expect(sent).toHaveLength(150);
+    expect(sent.slice(0, 3).map((c) => c.id)).toEqual(["overdue", "urgent", "started"]);
+    // The rest are the first plain cards, still in board order.
+    expect(sent[3].id).toBe("p0");
+    expect(sent[149].id).toBe("p146");
+  });
+
   it("answers an empty board itself: no model call and nothing counted", async () => {
     const reply = await call(dailyFocus, { cards: [cards[2], cards[3]] });
     expect(reply.status).toBe(200);
@@ -380,7 +441,7 @@ describe("ai/weekly-plan", () => {
   it("keeps only offered cards on days inside the week", async () => {
     create.mockResolvedValue(answer({
       suggestions: [
-        { reason: "Start of week", suggestedDate: "2026-03-09", cardId: "c1" },
+        { reason: "Midweek", suggestedDate: "2026-03-11", cardId: "c1" },
         { reason: "Next month", suggestedDate: "2026-04-01", cardId: "c2" },
         { reason: "Already has a date", suggestedDate: "2026-03-10", cardId: "c3" },
         { reason: "Unknown", suggestedDate: "2026-03-10", cardId: "ghost" },
@@ -391,9 +452,87 @@ describe("ai/weekly-plan", () => {
     const reply = await call(weeklyPlan, { cards, weekStart: "2026-03-09" });
     expect(reply.body).toEqual({
       success: true,
-      suggestions: [{ cardId: "c1", suggestedDate: "2026-03-09", reason: "Start of week" }],
+      suggestions: [{ cardId: "c1", suggestedDate: "2026-03-11", reason: "Midweek" }],
       weeklyGoal: "Finish the report.",
     });
+  });
+
+  it("never plans a card on a day that has already passed", async () => {
+    // Today is Tuesday 10 March. Monday the 9th is in the week, and gone.
+    create.mockResolvedValue(answer({
+      suggestions: [
+        { reason: "Start of week", suggestedDate: "2026-03-09", cardId: "c1" },
+        { reason: "Today", suggestedDate: "2026-03-10", cardId: "c2" },
+      ],
+      weeklyGoal: null,
+      capacityWarning: null,
+    }));
+    const reply = await call(weeklyPlan, { cards, weekStart: "2026-03-09" });
+    expect(reply.body.suggestions).toEqual([{ cardId: "c2", suggestedDate: "2026-03-10", reason: "Today" }]);
+    const params = create.mock.calls[0][0];
+    expect(params.messages[0].content).toContain("<today>\n2026-03-10\n</today>");
+    expect(params.system).toMatch(/never a date before the one in <today>/);
+    expect(params.messages[0].content).toContain("2026-03-09: 0 already planned (this day has passed, do not use it)");
+    expect(params.messages[0].content).toContain("2026-03-10: 0 already planned\n");
+  });
+
+  it("answers with an honest empty plan when every suggestion is on a day that has passed", async () => {
+    create.mockResolvedValue(answer({
+      suggestions: [{ reason: "Start of week", suggestedDate: "2026-03-09", cardId: "c1" }, { reason: "Early", suggestedDate: "2026-03-09", cardId: "c2" }],
+      weeklyGoal: "Finish the report on Monday.",
+      capacityWarning: null,
+    }));
+    const reply = await call(weeklyPlan, { cards, weekStart: "2026-03-09" });
+    expect(reply.status).toBe(200);
+    // The model's own goal was about dates that were dropped, so it is not passed on.
+    expect(reply.body).toEqual({ success: true, suggestions: [], weeklyGoal: "There are no new dates to suggest for the days left in this week." });
+  });
+
+  it("says so when the model plans nothing and gives no reason", async () => {
+    create.mockResolvedValue(answer({ suggestions: [], weeklyGoal: null, capacityWarning: null }));
+    const reply = await call(weeklyPlan, { cards, weekStart: "2026-03-09" });
+    expect(reply.body).toEqual({ success: true, suggestions: [], weeklyGoal: "There are no new dates to suggest for the days left in this week." });
+  });
+
+  it.each([
+    ["a card that was not offered", { reason: "x", suggestedDate: "2026-03-09", cardId: "ghost" }],
+    ["a date outside the week", { reason: "x", suggestedDate: "2026-03-02", cardId: "c1" }],
+    ["something that is not a suggestion", "c1"],
+  ])("still reports an answer it cannot use: %s", async (_name, bad) => {
+    create.mockResolvedValue(answer({ suggestions: [{ reason: "Early", suggestedDate: "2026-03-09", cardId: "c1" }, bad], weeklyGoal: null, capacityWarning: null }));
+    expect((await call(weeklyPlan, { cards, weekStart: "2026-03-09" })).status).toBe(502);
+  });
+
+  it("answers by itself, with no model call, for a week that is over", async () => {
+    const reply = await call(weeklyPlan, { cards, weekStart: "2026-03-02" });
+    expect(reply.body).toEqual({ success: true, suggestions: [], weeklyGoal: "That week has already passed." });
+    expect(create).not.toHaveBeenCalled();
+    expect(consume).not.toHaveBeenCalled();
+  });
+
+  it("does not offer a card whose id is too long, and never returns a cut id", async () => {
+    const longId = "c".repeat(140);
+    create.mockResolvedValue(answer({
+      suggestions: [{ reason: "x", suggestedDate: "2026-03-11", cardId: longId.slice(0, 100) }, { reason: "y", suggestedDate: "2026-03-12", cardId: "c1" }],
+      weeklyGoal: null,
+      capacityWarning: null,
+    }));
+    const reply = await call(weeklyPlan, { cards: [{ id: longId, title: "Long id", column: "todo", swimlane: "work" }, ...cards], weekStart: "2026-03-09" });
+    expect(reply.body.suggestions).toEqual([{ cardId: "c1", suggestedDate: "2026-03-12", reason: "y" }]);
+  });
+
+  it("on a board too big to send whole, keeps cards in progress, then to-do, ahead of the backlog", async () => {
+    const backlog = Array.from({ length: 200 }, (_, i) => ({ id: `b${i}`, title: `Backlog ${i}`, column: "backlog", swimlane: "work" }));
+    const later = [
+      { id: "todo-1", title: "Next up", column: "todo", swimlane: "work" },
+      { id: "doing-1", title: "Half done", column: "doing", swimlane: "work" },
+    ];
+    create.mockResolvedValue(answer({ suggestions: [{ reason: "In progress", suggestedDate: "2026-03-11", cardId: "doing-1" }], weeklyGoal: null, capacityWarning: null }));
+    const reply = await call(weeklyPlan, { cards: [...backlog, ...later], weekStart: "2026-03-09" });
+    expect(reply.body.suggestions).toEqual([{ cardId: "doing-1", suggestedDate: "2026-03-11", reason: "In progress" }]);
+    const sent = JSON.parse((create.mock.calls[0][0].messages[0].content as string).match(/<unscheduled_cards>\n(.*)\n<\/unscheduled_cards>/s)![1]) as { id: string }[];
+    expect(sent).toHaveLength(150);
+    expect(sent.slice(0, 3).map((c) => c.id)).toEqual(["doing-1", "todo-1", "b0"]);
   });
 
   it("tells the model the seven days and what is already planned on each", async () => {

@@ -1,7 +1,7 @@
 import React from "react";
 import { X, Sparkles, Loader2, Play, XCircle, AlertCircle } from "lucide-react";
 import type { Card, Column } from "../app/types";
-import { useAI } from "../app/useAI";
+import { AI_LIMIT_STATUS, useAI } from "../app/useAI";
 import { getUrgencyLevel } from "../app/urgency";
 
 type FocusSuggestion = {
@@ -29,7 +29,11 @@ export function FocusSuggestionPanel({
   completedToday = 0,
   avgCycleTime,
 }: Props) {
-  const { getDailyFocus, isLoading } = useAI();
+  const { getDailyFocus, isLoading, error: aiError, errorStatus } = useAI();
+  // One request at a time. Without this the load below is sent twice when its effect
+  // runs twice (React's development double run, or the cards changing while it loads),
+  // and each one counts against the daily limit.
+  const loadingRef = React.useRef(false);
   const [suggestions, setSuggestions] = React.useState<FocusSuggestion[]>([]);
   const [insight, setInsight] = React.useState<string | undefined>();
   const [dismissed, setDismissed] = React.useState<Set<string>>(new Set());
@@ -54,12 +58,19 @@ export function FocusSuggestionPanel({
       blockedReason: c.blockedReason,
     }));
 
+    if (loadingRef.current) return;
+    loadingRef.current = true;
     setLoadFailed(false);
-    const result = await getDailyFocus(cardData, {
-      completedToday,
-      avgCycleTime,
-      wipLimit,
-    });
+    let result: Awaited<ReturnType<typeof getDailyFocus>>;
+    try {
+      result = await getDailyFocus(cardData, {
+        completedToday,
+        avgCycleTime,
+        wipLimit,
+      });
+    } finally {
+      loadingRef.current = false;
+    }
 
     if (result) {
       setSuggestions(result.suggestions);
@@ -74,9 +85,10 @@ export function FocusSuggestionPanel({
 
   // Load suggestions when the panel opens (once).
   React.useEffect(() => {
-    if (!open || hasLoaded) return;
+    // A failed load waits for "Try again". It is not sent again by itself.
+    if (!open || hasLoaded || loadFailed) return;
     void loadSuggestions();
-  }, [open, hasLoaded, loadSuggestions]);
+  }, [open, hasLoaded, loadFailed, loadSuggestions]);
 
   // Reset when panel closes
   React.useEffect(() => {
@@ -140,15 +152,19 @@ export function FocusSuggestionPanel({
           ) : loadFailed ? (
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <AlertCircle size={32} className="text-amber-500" />
-              <p className="mt-3 text-gray-700 dark:text-gray-300">
-                Couldn't load suggestions right now.
+              <p role="alert" className="mt-3 text-gray-700 dark:text-gray-300">
+                {/* The server's own sentence when it sent one: the daily limit, a refusal, or a fault with its reference. */}
+                {aiError ?? "Couldn't load suggestions right now."}
               </p>
-              <button
-                onClick={() => void loadSuggestions()}
-                className="mt-4 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-emerald-700"
-              >
-                Try again
-              </button>
+              {/* Over the daily limit, asking again cannot work until it resets. */}
+              {errorStatus !== AI_LIMIT_STATUS && (
+                <button
+                  onClick={() => void loadSuggestions()}
+                  className="mt-4 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-emerald-700"
+                >
+                  Try again
+                </button>
+              )}
             </div>
           ) : visibleSuggestions.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 text-center">
@@ -232,6 +248,7 @@ export function FocusSuggestionPanel({
                 setHasLoaded(false);
                 setSuggestions([]);
                 setDismissed(new Set());
+                setLoadFailed(false);
               }}
               className="text-emerald-600 hover:text-emerald-700 dark:text-emerald-400"
             >

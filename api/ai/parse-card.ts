@@ -55,14 +55,19 @@ const SYSTEM = [
   DATA_NOT_INSTRUCTIONS,
 ].join("\n");
 
+const MAX_ID_CHARS = 100;
+
 /** [{ id, title }] or [{ id, name }] from the request, as id and label. */
 function options(value: unknown, labelKey: "title" | "name"): Option[] {
   if (!Array.isArray(value)) return [];
   const out: Option[] = [];
   for (const item of value.slice(0, 200)) {
-    if (!isRecord(item) || typeof item.id !== "string" || !item.id.trim()) continue;
+    if (!isRecord(item) || typeof item.id !== "string") continue;
+    const id = item.id.trim();
+    // An id too long to offer is left out. Cutting it would offer an id the board does not have.
+    if (!id || id.length > MAX_ID_CHARS) continue;
     const label = item[labelKey];
-    out.push({ id: item.id.trim().slice(0, 100), label: typeof label === "string" ? label.trim().slice(0, 100) : item.id });
+    out.push({ id, label: typeof label === "string" && label.trim() ? label.trim().slice(0, 100) : id });
   }
   return out;
 }

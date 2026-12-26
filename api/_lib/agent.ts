@@ -273,9 +273,21 @@ function takeWhatFits<T>(entries: T[], budget: number, shapes: (entry: T) => unk
   return taken;
 }
 
+const MAYBE_APPLIED_NOTE = "This change may or may not have been made. Do not try it again. Tell the person to check the board.";
+/** What an exact repeat of such a step is answered with. It is not run. */
+const NOT_REPEATED = "NOT_REPEATED: The same change was tried a moment ago and may have been made. It was not tried again. Tell the person to check the board.";
+
 /** The text of a tool result: labelled as untrusted, always whole JSON, never over the cap. */
-function toolResultText(outcome: { ok: boolean; result?: unknown; error?: string }): string {
-  if (!outcome.ok) return JSON.stringify({ source: UNTRUSTED_SOURCE, error: (outcome.error ?? "").slice(0, MAX_ERROR_CHARS) });
+function toolResultText(outcome: { ok: boolean; result?: unknown; error?: string; applied?: "no" | "unknown" }): string {
+  if (!outcome.ok) {
+    return JSON.stringify({
+      source: UNTRUSTED_SOURCE,
+      error: (outcome.error ?? "").slice(0, MAX_ERROR_CHARS),
+      // The server failed after the write may have gone through. Without this the model
+      // reads the error as "nothing happened" and tries again, which can add a card twice.
+      ...(outcome.applied === "unknown" ? { note: MAYBE_APPLIED_NOTE } : {}),
+    });
+  }
   const text = JSON.stringify({ source: UNTRUSTED_SOURCE, data: outcome.result });
   if (text.length <= MAX_RESULT_CHARS) return text;
   return JSON.stringify({ source: UNTRUSTED_SOURCE, data: { ok: true, hint: "It worked, but the result is too long to show. Call list_cards to see the board." } });
@@ -525,6 +537,8 @@ export async function runBoardAgent(opts: RunBoardAgentOptions): Promise<AgentRe
   let errorCode: AiErrorCode | undefined;
   let unsure = false;
   let seq = 0;
+  // Mutating calls whose result is unknown, as tool name and arguments.
+  const maybeApplied = new Set<string>();
 
   // Later pages of a search come from the board its first page was read from. If the board
   // changes in between, a fresh read could shift the pages and skip a card.
@@ -622,10 +636,18 @@ export async function runBoardAgent(opts: RunBoardAgentOptions): Promise<AgentRe
     for (const tu of toolUses) {
       const input = (tu.input ?? {}) as Record<string, unknown>;
       const mutating = tu.name !== READ_TOOL;
+      const signature = `${tu.name}\n${JSON.stringify(input)}`;
       if (mutating) {
         if (now() - startedAt >= TOOL_CUTOFF_MS) {
           outcome = "out_of_time";
           break run;
+        }
+        // The same call, word for word, as one whose result is unknown. Running it again
+        // could make the change twice, so it is refused here whatever the model decides.
+        if (maybeApplied.has(signature)) {
+          steps.push({ tool: tu.name, args: input, ok: false, error: NOT_REPEATED });
+          toolResults.push({ type: "tool_result", tool_use_id: tu.id, content: toolResultText({ ok: false, error: NOT_REPEATED }), is_error: true });
+          continue;
         }
         seq++;
         // Written before the change, and only accepted while this run still holds its
@@ -634,6 +656,15 @@ export async function runBoardAgent(opts: RunBoardAgentOptions): Promise<AgentRe
         if (!(await record({ type: "intent", seq, tool: tu.name, args: input, targets }))) {
           entries.pop(); // it did not run
           outcome = "stopped";
+          break run;
+        }
+        // Reading the card and writing the journal both wait on the database. If they took
+        // the run past the cut-off, the change must not start: the browser has stopped
+        // waiting. The journal is told the step did not happen.
+        if (now() - startedAt >= TOOL_CUTOFF_MS) {
+          const skipped: Executed = { ok: false, result: null, error: "Ran out of time before this step could start.", applied: "no" };
+          await record({ type: "outcome", seq, ok: false, error: skipped.error, cards: stepCards(tu.name, input, skipped) });
+          outcome = "out_of_time";
           break run;
         }
       }
@@ -645,7 +676,10 @@ export async function runBoardAgent(opts: RunBoardAgentOptions): Promise<AgentRe
       if (mutating) {
         steps.push({ tool: tu.name, args: input, ok: executed.ok, ...(executed.error ? { error: executed.error } : {}) });
         const cards = stepCards(tu.name, input, executed);
-        if (cards.some((card) => card.applied === "unknown")) unsure = true;
+        if (cards.some((card) => card.applied === "unknown")) {
+          unsure = true;
+          maybeApplied.add(signature);
+        }
         if (!(await record({ type: "outcome", seq, ok: executed.ok, ...(executed.error ? { error: executed.error } : {}), cards }))) {
           outcome = "stopped";
           break run;

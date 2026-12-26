@@ -5,7 +5,7 @@
 
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useAI } from "./useAI";
+import { AI_LIMIT_STATUS, useAI } from "./useAI";
 
 vi.mock("./supabase", () => ({ supabase: null }));
 vi.mock("./logger", () => ({ logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() } }));
@@ -132,6 +132,16 @@ describe("runBoardCommand: the key that makes a retry safe", () => {
     expect(sentKey(1)).not.toBe(sentKey(0));
   });
 
+  it("keeps the key when the run finished but its result cannot be read, so Run again does not start a second run", async () => {
+    const { result } = renderHook(() => useAI());
+    // A 200 from the API whose data is not a result this client understands.
+    answers.push(json(200, { ok: true, data: { steps: "?" } }), done());
+    expect(await run(result, "add a card to book the venue")).toBeNull();
+    expect(result.current.error).toBe("Command failed");
+    await run(result, "add a card to book the venue");
+    expect(sentKey(1)).toBe(sentKey(0));
+  });
+
   it("stops treating the same words as a retry after ten minutes", async () => {
     const now = vi.spyOn(Date, "now");
     now.mockReturnValue(1_000_000);
@@ -207,6 +217,31 @@ describe("undoBoardCommand", () => {
     expect(seen).toEqual([true, false]);
   });
 
+  it("gives up after 30 seconds when the answer starts and then stalls, instead of loading for ever", async () => {
+    vi.useFakeTimers();
+    // Headers arrive at once. The body never does.
+    const stalled = () => Promise.resolve(new Response(new ReadableStream({ start() {} }), { status: 200, headers: { "content-type": "application/json" } }));
+    answers.push(stalled);
+    const { result } = renderHook(() => useAI());
+    let undone: unknown = "unset";
+    // Never awaited: if the hook did hang, awaiting it inside act would time out and break
+    // every test after this one.
+    act(() => {
+      void result.current.undoBoardCommand("run-1").then((value) => { undone = value; });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(29_000);
+    });
+    expect(undone).toBe("unset");
+    expect(result.current.isLoading).toBe(true);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    expect(undone).toBeNull();
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.error).toBe("That took too long. Try again.");
+  });
+
   it("reports a failure and returns null", async () => {
     const { result } = renderHook(() => useAI());
     answers.push(json(404, { ok: false, error: { code: "NOT_FOUND", message: "There is nothing to undo for that command." } }));
@@ -239,6 +274,34 @@ describe("the single-shot endpoints: reading a failure", () => {
       await result.current.getDailyFocus([{ id: "c1", title: "T", column: "todo", tags: [], urgencyLevel: "none", createdAt: "2026-01-01" }]);
     });
     expect(result.current.error).toBe(error);
+  });
+
+  it("says which failure is the daily limit, and gives the message at once to the code that made the call", async () => {
+    const { result } = renderHook(() => useAI());
+    const error = "You have used all 3 AI requests for today. The limit resets at midnight UTC.";
+    answers.push(json(429, { error, code: "AI_DAILY_LIMIT", requestId: "req_aaaaaaaaaaaaaaaa", limit: 3 }));
+    let seenRightAfter: string | null = "unset";
+    await act(async () => {
+      const parsed = await result.current.parseCard("call the venue on Friday");
+      // Read before React has rendered again: this is what a caller's own code sees.
+      if (parsed === null) seenRightAfter = result.current.lastError();
+    });
+    expect(seenRightAfter).toBe(error);
+    expect(result.current.errorStatus).toBe(AI_LIMIT_STATUS);
+
+    // Any other failure is not the limit, and a success clears both.
+    answers.push(json(502, { error: "The assistant could not complete this request.", code: "AI_FAILED", requestId: "req_aaaaaaaaaaaaaaaa" }));
+    await act(async () => {
+      await result.current.parseCard("call the venue on Friday");
+    });
+    expect(result.current.errorStatus).toBe(502);
+    answers.push(json(200, { success: true, card: { title: "Call the venue" } }));
+    await act(async () => {
+      await result.current.parseCard("call the venue on Friday");
+    });
+    expect(result.current.error).toBeNull();
+    expect(result.current.errorStatus).toBeNull();
+    expect(result.current.lastError()).toBeNull();
   });
 
   it("copes with an error page that is not JSON", async () => {

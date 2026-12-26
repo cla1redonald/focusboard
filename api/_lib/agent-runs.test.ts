@@ -3,9 +3,11 @@
  * No database: the Postgres functions are stood in for by fakes.
  */
 
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DurableRunStore,
+  MEMORY_MAX_RUNS,
   MemoryRunStore,
   RUN_STALE_SECONDS,
   RunStoreError,
@@ -21,6 +23,7 @@ import {
   type MutateOutcome,
   type RunRpc,
   type StepCard,
+  type UndoDeps,
 } from "./agent-runs.js";
 
 const REPLY = { status: 200, body: { ok: true, data: { summary: "Added a card." } } };
@@ -101,12 +104,54 @@ describe("MemoryRunStore", () => {
     expect(await store.finish("u1", "run-00000001", { status: 500, body: {} })).toBe(false);
   });
 
+  it("never drops a run or an undo that is still going to make room for a new one", async () => {
+    // The oldest row is a run still at work. Fill the store to its limit behind it.
+    await store.claim("u1", "run-active", "h");
+    await store.claim("u1", "run-undoing", "h");
+    await store.finish("u1", "run-undoing", REPLY);
+    await store.beginUndo("u1", "run-undoing");
+    await store.claim("u1", "run-finished", "h");
+    await store.finish("u1", "run-finished", REPLY);
+    for (let i = 0; i < MEMORY_MAX_RUNS; i++) {
+      await store.claim("u2", `filler-${String(i).padStart(4, "0")}`, "h");
+      await store.finish("u2", `filler-${String(i).padStart(4, "0")}`, REPLY);
+    }
+    // A retry of the active run is still told it is running, not handed a fresh claim.
+    expect(await store.claim("u1", "run-active", "h")).toEqual({ outcome: "running" });
+    expect(await store.append("u1", "run-active", intent(1, "add_card"))).toBe(true);
+    expect(await store.finishUndo("u1", "run-undoing", { summary: "done" })).toBe(true);
+    // The finished one was the oldest that could go, and it went.
+    expect(store.has("u1", "run-finished")).toBe(false);
+  });
+
   it("forgets runs after the retention period", async () => {
     await store.claim("u1", "run-00000001", "h");
     await store.finish("u1", "run-00000001", REPLY);
     clock += 8 * 86_400_000;
     await store.claim("u1", "run-00000002", "h");
     expect(store.has("u1", "run-00000001")).toBe(false);
+  });
+
+  it("keeps an old run while its undo is in progress, and forgets it once that undo has gone quiet", async () => {
+    await store.claim("u1", "run-00000001", "h");
+    await store.finish("u1", "run-00000001", REPLY);
+    clock += 8 * 86_400_000;
+    await store.beginUndo("u1", "run-00000001");
+    await store.claim("u1", "run-00000002", "h");
+    expect(store.has("u1", "run-00000001")).toBe(true);
+    clock += RUN_STALE_SECONDS * 1000 + 1;
+    await store.claim("u1", "run-00000003", "h");
+    expect(store.has("u1", "run-00000001")).toBe(false);
+  });
+
+  it("has the same exception in the migration's clean-up", () => {
+    // Reads the SQL as text: no test database runs it.
+    const sql = readFileSync(new URL("../../supabase/migrations/20261225120000_ai_usage_and_agent_runs.sql", import.meta.url), "utf8");
+    const claim = sql.slice(sql.indexOf("function public.fb_agent_run_claim("));
+    const cleanUp = claim.slice(claim.indexOf("delete from public.agent_runs"), claim.indexOf("insert into")).replace(/\s+/g, " ");
+    expect(cleanUp).toContain("created_at < now() - make_interval(days => p_retention_days)");
+    // "is distinct from" and not "<>": undo_status is null on a run nobody has undone.
+    expect(cleanUp).toContain("and (undo_status is distinct from 'running' or undo_started_at <= now() - make_interval(secs => p_stale_seconds))");
   });
 
   describe("undo", () => {
@@ -262,7 +307,6 @@ describe("DurableRunStore", () => {
     ["the function does not exist", async () => ({ data: null, error: { code: "PGRST202", message: "missing" } })],
     ["the table does not exist", async () => ({ data: null, error: { code: "42P01", message: "missing" } })],
     ["the database is not configured", async () => null],
-    ["the function answers in a shape this code does not know", async () => ({ data: {}, error: null })],
   ])("keeps runs in memory, and says so, when %s", async (_name, rpc) => {
     const store = new DurableRunStore(rpc as RunRpc);
     expect(await store.claim("u1", "run-00000001", "h")).toEqual({ outcome: "claimed" });
@@ -281,6 +325,17 @@ describe("DurableRunStore", () => {
   ])("refuses to claim on %s instead of quietly switching to memory", async (_name, rpc) => {
     const store = new DurableRunStore(rpc as RunRpc);
     await expect(store.claim("u1", "run-00000001", "h")).rejects.toBeInstanceOf(RunStoreError);
+  });
+
+  it("does not start a run when the claim gets an answer it cannot read, in memory or anywhere else", async () => {
+    // The database function may have claimed the id. Claiming it again in memory would
+    // let a second server instance, which gets the same odd answer, run it as well.
+    const rpc = vi.fn(async () => ({ data: { outcome: "something newer" }, error: null }));
+    const first = new DurableRunStore(rpc as RunRpc);
+    const second = new DurableRunStore(rpc as RunRpc);
+    await expect(first.claim("u1", "run-00000001", "h")).rejects.toBeInstanceOf(RunStoreError);
+    await expect(second.claim("u1", "run-00000001", "h")).rejects.toBeInstanceOf(RunStoreError);
+    await expect(first.claim("u1", "run-00000001", "h")).rejects.toBeInstanceOf(RunStoreError);
   });
 
   it("keeps a run that started in memory in memory, even after the database appears", async () => {
@@ -457,13 +512,13 @@ describe("sameJson", () => {
 describe("undoRun", () => {
   type Row = { card: Record<string, unknown>; version: number };
   function boardWith(rows: Row[], columns = ["todo", "doing", "done"]) {
-    const loadBoardFn = vi.fn(async () => ({
+    const loadBoardFn = vi.fn(async (_userId: string) => ({
       state: {},
       cards: rows.map((r) => r.card),
       columns: columns.map((id, order) => ({ id, title: id, order, isTerminal: id === "done" })),
       versions: new Map(rows.map((r) => [r.card.id as string, r.version])),
     }) as never);
-    const mutate = vi.fn(async (): Promise<MutateOutcome> => "ok");
+    const mutate = vi.fn(async (..._args: Parameters<UndoDeps["mutate"]>): Promise<MutateOutcome> => "ok");
     return { loadBoardFn, mutate, now: () => new Date("2026-03-10T12:00:00.000Z") };
   }
 

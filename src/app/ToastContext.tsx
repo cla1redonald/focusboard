@@ -64,6 +64,11 @@ export function useToast() {
   return context;
 }
 
+/** As useToast, but null when there is no provider above (a component rendered on its own). */
+export function useOptionalToast() {
+  return React.useContext(ToastActionContext);
+}
+
 /** Use in components that DISPLAY toasts — re-renders when toasts change */
 export function useToastData() {
   return React.useContext(ToastDataContext);

@@ -77,6 +77,25 @@ describe("consumeAiCall when the database cannot count", () => {
     expect(third.durable).toBe(false);
   });
 
+  it("carries on from the database's last count when the database then fails, not from zero", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    // The database says this user has used both of today's requests.
+    const full = () => Promise.resolve({ data: [{ allowed: false, used: 2 }], error: null });
+    expect((await consumeAiCall("user-1", { rpc: full, now: NOON, env })).allowed).toBe(false);
+    // Then it stops answering. The user must not get a fresh allowance in memory.
+    const down = () => Promise.reject(new Error("network down"));
+    const after = await consumeAiCall("user-1", { rpc: down, now: NOON, env });
+    expect(after).toMatchObject({ allowed: false, used: 2, durable: false });
+    // Someone with one request left gets exactly one more.
+    const one = () => Promise.resolve({ data: [{ allowed: true, used: 1 }], error: null });
+    await consumeAiCall("user-2", { rpc: one, now: NOON, env });
+    expect((await consumeAiCall("user-2", { rpc: down, now: NOON, env })).allowed).toBe(true);
+    expect((await consumeAiCall("user-2", { rpc: down, now: NOON, env })).allowed).toBe(false);
+    // And the remembered count does not outlive the day.
+    const nextDay = await consumeAiCall("user-1", { rpc: down, now: () => new Date("2026-03-11T00:00:01.000Z"), env });
+    expect(nextDay).toMatchObject({ allowed: true, used: 1 });
+  });
+
   it("counts each user separately", async () => {
     const rpc = () => Promise.resolve(missingFunction);
     await consumeAiCall("user-1", { rpc, now: NOON, env });

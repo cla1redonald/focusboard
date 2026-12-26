@@ -330,7 +330,7 @@ export function CardModal({
   const notesId = React.useId();
 
   // AI task breakdown
-  const { breakdownTask, isLoading: aiLoading } = useAI();
+  const { breakdownTask, isLoading: aiLoading, error: aiError } = useAI();
   const [aiSuggestions, setAiSuggestions] = React.useState<{ text: string; estimatedEffort?: string }[]>([]);
   const [aiSuggestion, setAiSuggestion] = React.useState<string | undefined>();
   // Surface a failed breakdown instead of the button silently doing nothing.
@@ -999,8 +999,9 @@ export function CardModal({
               </button>
 
               {breakdownFailed && (
-                <p className="text-xs text-amber-700 dark:text-amber-400">
-                  Couldn&apos;t break this down right now — try again.
+                <p role="alert" className="text-xs text-amber-700 dark:text-amber-400">
+                  {/* The server's own sentence: the daily limit and when it resets, a refusal, or a fault with its reference. */}
+                  {aiError ?? "Couldn't break this down right now. Try again."}
                 </p>
               )}
 

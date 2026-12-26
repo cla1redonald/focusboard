@@ -21,13 +21,22 @@ const SYSTEM = [
   DATA_NOT_INSTRUCTIONS,
 ].join("\n");
 
-/** Tag names from the request: [{ id, name }] or plain strings. */
-function tagNames(value: unknown): string[] {
+const MAX_SHOWN_CHARS = 60;
+type TagName = { shown: string; name: string };
+
+/**
+ * Tag names from the request: [{ id, name }] or plain strings. `shown` is what the model
+ * sees, cut to MAX_SHOWN_CHARS. `name` is the board's own spelling, whole, and is what
+ * goes back to the caller: a cut name would be a tag the board does not have.
+ */
+function tagNames(value: unknown): TagName[] {
   if (!Array.isArray(value)) return [];
-  const names: string[] = [];
+  const names: TagName[] = [];
   for (const item of value.slice(0, 200)) {
-    const name = typeof item === "string" ? item : isRecord(item) && typeof item.name === "string" ? item.name : "";
-    if (name.trim()) names.push(name.trim().slice(0, 60));
+    const raw = typeof item === "string" ? item : isRecord(item) && typeof item.name === "string" ? item.name : "";
+    const name = raw.trim();
+    // Names over 200 characters are not offered at all.
+    if (name && name.length <= 200) names.push({ shown: name.slice(0, MAX_SHOWN_CHARS), name });
   }
   return names;
 }
@@ -39,13 +48,18 @@ export default aiHandler<SuggestResponse>({
     if (!title) return { kind: "bad_request", error: "Title is required" };
     const description = textField(body.description, 2000);
     const given = tagNames(body.availableTags);
-    const available = given.length ? given : DEFAULT_TAGS;
-    const byLowerName = new Map(available.map((name) => [name.toLowerCase(), name]));
+    const available: TagName[] = given.length ? given : DEFAULT_TAGS.map((name) => ({ shown: name, name }));
+    // Two names that are the same once cut: the first keeps the entry.
+    const byLowerName = new Map<string, string>();
+    for (const tag of available) {
+      const lower = tag.shown.toLowerCase();
+      if (!byLowerName.has(lower)) byLowerName.set(lower, tag.name);
+    }
 
     const prompt = [
       quoted("task", title),
       description ? quoted("description", description) : "",
-      quoted("available_tags", available.join("\n")),
+      quoted("available_tags", available.map((tag) => tag.shown).join("\n")),
     ].filter(Boolean).join("\n\n");
 
     return {
@@ -58,7 +72,7 @@ export default aiHandler<SuggestResponse>({
         // Only tags that exist, in the spelling the board uses, each once.
         const suggestedTags: string[] = [];
         for (const item of value.suggestedTags) {
-          const name = typeof item === "string" ? byLowerName.get(item.trim().toLowerCase()) : undefined;
+          const name = typeof item === "string" ? byLowerName.get(item.trim().slice(0, MAX_SHOWN_CHARS).toLowerCase()) : undefined;
           if (name && !suggestedTags.includes(name)) suggestedTags.push(name);
           if (suggestedTags.length === MAX_SUGGESTED) break;
         }

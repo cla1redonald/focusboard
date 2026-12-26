@@ -90,6 +90,16 @@ describe("createMessageHealing", () => {
     expect(create).toHaveBeenCalledTimes(1);
   });
 
+  it("rethrows for a model id that is only a name every object inherits", async () => {
+    for (const model of ["constructor", "toString", "__proto__"]) {
+      create.mockReset();
+      const err = notFound(model);
+      create.mockRejectedValue(err);
+      await expect(createMessageHealing(client, { ...baseParams, model })).rejects.toBe(err);
+      expect(create).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it("passes request options to both attempts, and none when there are none", async () => {
     const options = { timeout: 1234, maxRetries: 1 };
     create.mockRejectedValueOnce(notFound(MODELS.HAIKU)).mockResolvedValueOnce({ id: "msg_5" });

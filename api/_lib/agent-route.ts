@@ -109,11 +109,6 @@ export function registerAgentRoutes(app: Hono<AuthEnv>): void {
       return send(c, failure(400, "VALIDATION", "Idempotency-Key must be 8 to 128 letters, digits, hyphens or underscores", requestId, "A UUID works"));
     }
 
-    if (!process.env.ANTHROPIC_API_KEY) {
-      console.error(`[ai] ai/agent: ANTHROPIC_API_KEY is not set (${requestId})`);
-      return send(c, aiFailure(AI_ERROR_CODES.NOT_CONFIGURED, requestId));
-    }
-
     // A caller that sends no key still gets a run id, so its run can be undone.
     const runId = key ?? randomUUID();
     const instructionHash = createHash("sha256").update(instruction).digest("hex");
@@ -158,6 +153,25 @@ export function registerAgentRoutes(app: Hono<AuthEnv>): void {
       return send(c, reply);
     };
 
+    /** Give the id back when nothing ran and nothing will, so a repeat is judged afresh. */
+    const giveBack = async (why: string) => {
+      try {
+        if (!(await store.abandon(userId, runId))) {
+          console.error(`[ai] ai/agent: run ${runId} could not be given back after ${why} (${requestId})`);
+        }
+      } catch (err) {
+        logAiError("ai/agent abandon", requestId, err);
+      }
+    };
+
+    // Checked after the claim, so a repeat of a run that already finished still gets its
+    // stored reply (above) when the key has gone missing since.
+    if (!process.env.ANTHROPIC_API_KEY) {
+      console.error(`[ai] ai/agent: ANTHROPIC_API_KEY is not set (${requestId})`);
+      await giveBack("the model key was found missing");
+      return send(c, aiFailure(AI_ERROR_CODES.NOT_CONFIGURED, requestId));
+    }
+
     const recorded: JournalEntry[] = [];
     try {
       // Counted once per run, after the claim: a replay above costs nothing.
@@ -167,13 +181,7 @@ export function registerAgentRoutes(app: Hono<AuthEnv>): void {
         // refusal stored against it. A repeat of the same submission is then judged
         // afresh: 429 with a current Retry-After while the limit stands, a run once it
         // has reset.
-        try {
-          if (!(await store.abandon(userId, runId))) {
-            console.error(`[ai] ai/agent: run ${runId} could not be given back after the daily limit refused it (${requestId})`);
-          }
-        } catch (err) {
-          logAiError("ai/agent abandon", requestId, err);
-        }
+        await giveBack("the daily limit refused it");
         c.header("Retry-After", String(retryAfterSeconds(quota)));
         return send(c, failure(429, "RATE_LIMITED", quotaMessage(quota), requestId));
       }
@@ -213,6 +221,12 @@ export function registerAgentRoutes(app: Hono<AuthEnv>): void {
       });
     } catch (err) {
       logAiError("ai/agent", requestId, err);
+      // The run failed inside this server after it had started on the board. The reply
+      // must still name the run and what it recorded, or those changes could not be undone.
+      if (recorded.length > 0) {
+        const undoable = planUndo(recorded).cards.length > 0;
+        return finish({ status: 200, body: { ok: true, data: { ...resultFromJournal(recorded), runId, undoable } } });
+      }
       return finish(aiFailure(undefined, requestId));
     }
   });

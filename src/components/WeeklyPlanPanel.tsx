@@ -1,7 +1,7 @@
 import React from "react";
 import { X, CalendarDays, Loader2, ChevronLeft, ChevronRight, Check, AlertTriangle } from "lucide-react";
 import type { Card, Column } from "../app/types";
-import { useAI } from "../app/useAI";
+import { AI_LIMIT_STATUS, useAI } from "../app/useAI";
 
 type PlanSuggestion = {
   cardId: string;
@@ -45,8 +45,14 @@ export function WeeklyPlanPanel({
   avgThroughput = 5,
 }: Props) {
   void _columns; // Reserved for future column-based filtering
-  const { getWeeklyPlan, isLoading } = useAI();
+  const { getWeeklyPlan, isLoading, error: aiError, errorStatus } = useAI();
+  // One request at a time (see FocusSuggestionPanel): a doubled load counts twice against the daily limit.
+  const loadingRef = React.useRef(false);
   const [weekStart, setWeekStart] = React.useState(() => getMonday(new Date()));
+  // The week on screen now, readable when an answer lands: the user may have moved on from the week it is for.
+  const shownWeekRef = React.useRef(formatDate(weekStart));
+  // Goes up when an answer is thrown away, so the week on screen is asked for in its place.
+  const [discardedAnswers, setDiscardedAnswers] = React.useState(0);
   const [suggestions, setSuggestions] = React.useState<PlanSuggestion[]>([]);
   const [weeklyGoal, setWeeklyGoal] = React.useState<string | undefined>();
   const [capacityWarning, setCapacityWarning] = React.useState<string | undefined>();
@@ -97,11 +103,24 @@ export function WeeklyPlanPanel({
       swimlane: c.swimlane ?? "work",
     }));
 
+    if (loadingRef.current) return;
+    loadingRef.current = true;
     setLoadFailed(false);
-    const result = await getWeeklyPlan(cardData, {
-      weekStart: formatDate(weekStart),
-      avgThroughput,
-    });
+    const askedWeek = formatDate(weekStart);
+    let result: Awaited<ReturnType<typeof getWeeklyPlan>>;
+    try {
+      result = await getWeeklyPlan(cardData, {
+        weekStart: askedWeek,
+        avgThroughput,
+      });
+    } finally {
+      loadingRef.current = false;
+    }
+
+    if (askedWeek !== shownWeekRef.current) {
+      setDiscardedAnswers((n) => n + 1);
+      return;
+    }
 
     if (result) {
       setSuggestions(result.suggestions);
@@ -116,9 +135,10 @@ export function WeeklyPlanPanel({
 
   // Load suggestions when the panel opens (once).
   React.useEffect(() => {
-    if (!open || hasLoaded) return;
+    // A failed load waits for "Try again". It is not sent again by itself.
+    if (!open || hasLoaded || loadFailed) return;
     void loadSuggestions();
-  }, [open, hasLoaded, loadSuggestions]);
+  }, [open, hasLoaded, loadFailed, loadSuggestions, discardedAnswers]);
 
   // Reset when panel closes or week changes
   React.useEffect(() => {
@@ -132,19 +152,22 @@ export function WeeklyPlanPanel({
     }
   }, [open]);
 
-  const handlePrevWeek = () => {
+  const changeWeek = (days: number) => {
     const d = new Date(weekStart);
-    d.setDate(d.getDate() - 7);
+    d.setDate(d.getDate() + days);
+    shownWeekRef.current = formatDate(d);
     setWeekStart(d);
     setHasLoaded(false);
+    // The last week's plan must not sit under this week's dates.
+    setSuggestions([]);
+    setWeeklyGoal(undefined);
+    setCapacityWarning(undefined);
+    // Another week is another question, so a failure on the last one does not hold it back.
+    setLoadFailed(false);
   };
 
-  const handleNextWeek = () => {
-    const d = new Date(weekStart);
-    d.setDate(d.getDate() + 7);
-    setWeekStart(d);
-    setHasLoaded(false);
-  };
+  const handlePrevWeek = () => changeWeek(-7);
+  const handleNextWeek = () => changeWeek(7);
 
   const handleApplySuggestion = (suggestion: PlanSuggestion) => {
     onSetDueDate(suggestion.cardId, suggestion.suggestedDate);
@@ -222,16 +245,20 @@ export function WeeklyPlanPanel({
               {/* AI failure — surfaced, not silently hidden */}
               {loadFailed && (
                 <div className="mb-4 flex items-center justify-between gap-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-300">
-                  <span className="flex items-center gap-2">
-                    <AlertTriangle size={16} />
-                    Couldn&apos;t generate AI suggestions right now.
+                  <span role="alert" className="flex items-center gap-2">
+                    <AlertTriangle size={16} className="shrink-0" />
+                    {/* The server's own sentence when it sent one: the daily limit, a refusal, or a fault with its reference. */}
+                    {aiError ?? "Couldn't generate AI suggestions right now."}
                   </span>
-                  <button
-                    onClick={() => void loadSuggestions()}
-                    className="shrink-0 rounded-md bg-amber-600 px-3 py-1 text-xs font-medium text-white hover:bg-amber-700"
-                  >
-                    Try again
-                  </button>
+                  {/* Over the daily limit, asking again cannot work until it resets. */}
+                  {errorStatus !== AI_LIMIT_STATUS && (
+                    <button
+                      onClick={() => void loadSuggestions()}
+                      className="shrink-0 rounded-md bg-amber-600 px-3 py-1 text-xs font-medium text-white hover:bg-amber-700"
+                    >
+                      Try again
+                    </button>
+                  )}
                 </div>
               )}
 

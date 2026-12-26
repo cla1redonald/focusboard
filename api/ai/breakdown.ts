@@ -56,8 +56,9 @@ function validate(value: unknown): BreakdownResponse | null {
     if (subtasks.length === MAX_SUBTASKS) break;
   }
   const suggestion = cleanString(value.suggestion, 300);
-  // Entries that were all unusable mean the answer was not usable.
-  if (subtasks.length === 0 && value.subtasks.length > 0) return null;
+  // No usable subtask is not a breakdown, whether the list came back empty or every
+  // entry in it was unusable. The caller is told there was no answer.
+  if (subtasks.length === 0) return null;
   return suggestion ? { subtasks, suggestion } : { subtasks };
 }
 

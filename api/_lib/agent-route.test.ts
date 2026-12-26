@@ -445,6 +445,49 @@ describe("POST /api/ai/agent: errors", () => {
     expect(res.body.error!.message).not.toMatch(/ANTHROPIC/);
   });
 
+  it("still reports the cards it changed, with the run id, when the server itself fails part way", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    modelCreate
+      .mockResolvedValueOnce(turn([toolUse("t1", "add_card", { title: "Book the venue" })], "tool_use"))
+      // A reply this code cannot read: the agent loop throws after the card was added.
+      .mockResolvedValueOnce({ content: null, stop_reason: "tool_use" });
+    const res = await runCommand("add two cards", SUBMISSION);
+    expect(titles()).toEqual(["Book the venue"]);
+    expect(res.status).toBe(200);
+    expect(res.body.data).toMatchObject({ outcome: "interrupted", stoppedAtCap: true, runId: SUBMISSION, undoable: true });
+    expect(res.body.data!.changes).toEqual([expect.objectContaining({ title: "Book the venue", kind: "added" })]);
+    // A retry gets the same reply, and Undo works from it.
+    const again = await runCommand("add two cards", SUBMISSION);
+    expect(again.body.data).toMatchObject({ runId: SUBMISSION, undoable: true });
+    expect(modelCreate).toHaveBeenCalledTimes(2);
+    expect((await undo(SUBMISSION)).body.data!.undone).toHaveLength(1);
+    expect(titles()).toEqual([]);
+  });
+
+  it("replays a finished run even if the model key has gone since", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    addsOneCard();
+    const first = await runCommand("add a card for the venue", SUBMISSION);
+    vi.stubEnv("ANTHROPIC_API_KEY", "");
+    const again = await runCommand("add a card for the venue", SUBMISSION);
+    expect(again.status).toBe(200);
+    expect(again.headers.get("idempotent-replayed")).toBe("true");
+    expect(again.body).toEqual(first.body);
+  });
+
+  it("keeps no claim on an id it refused for want of a model key", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubEnv("ANTHROPIC_API_KEY", "");
+    expect((await runCommand("add a card", SUBMISSION)).status).toBe(503);
+    expect(store.has("user-1", SUBMISSION)).toBe(false);
+    expect(consume).not.toHaveBeenCalled();
+    // With the key back, the same submission runs.
+    vi.stubEnv("ANTHROPIC_API_KEY", "placeholder");
+    addsOneCard();
+    expect((await runCommand("add a card", SUBMISSION)).status).toBe(200);
+    expect(titles()).toEqual(["Book the venue"]);
+  });
+
   it("reports a refusal as an unfinished run with a plain reason", async () => {
     modelCreate.mockResolvedValue(turn([], "refusal"));
     const res = await runCommand("do something odd", SUBMISSION);

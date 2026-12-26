@@ -14,6 +14,11 @@
  *   SUPABASE_URL=https://….supabase.co SUPABASE_ANON_KEY=… node scripts/ai-smoke.mjs
  *   # Locally, missing values fall back to .env.local + the smoke-credentials file.
  *
+ * AI_SMOKE_ALL=1 also calls the other four single-shot endpoints (breakdown,
+ * suggest, daily-focus, weekly-plan), which proves the provider accepts all five
+ * answer schemas. Four more Haiku calls, so it is off by default. Run it after a
+ * change to a schema, a prompt or a model id.
+ *
  * Exit 0 = an authed AI call returns 200 on the deployed artifact; non-zero +
  * a clear line = the rung that broke (auth, endpoint, or the model/key chain).
  */
@@ -95,6 +100,38 @@ const main = async () => {
   if (!json?.card?.title) fail(`AI endpoint 200 but returned no parsed card: ${JSON.stringify(json).slice(0, 200)}`);
 
   ok(`authed /api/ai/parse-card → 200, parsed "${json.card.title}" ✓`);
+
+  // 3. Optional: the other four single-shot endpoints, one call each.
+  if (process.env.AI_SMOKE_ALL === "1") {
+    const today = new Date();
+    const day = (offset) => new Date(today.getTime() + offset * 86_400_000).toISOString().slice(0, 10);
+    // This week's Monday (UTC), which is what the plan screen sends.
+    const monday = day(-((today.getUTCDay() + 6) % 7));
+    const cards = [
+      { id: "smoke-1", title: "ci ai-smoke: send the invoice", column: "todo", tags: [], urgencyLevel: "high", createdAt: today.toISOString(), dueDate: day(0), swimlane: "work" },
+      { id: "smoke-2", title: "ci ai-smoke: book the venue", column: "doing", tags: [], urgencyLevel: "none", createdAt: today.toISOString(), swimlane: "work" },
+    ];
+    const others = [
+      ["breakdown", { title: "ci ai-smoke: plan the team offsite" }, (j) => Array.isArray(j.subtasks) && j.subtasks.length > 0],
+      ["suggest", { title: "ci ai-smoke: fix the login bug", availableTags: [{ id: "bug", name: "Bug" }, { id: "idea", name: "Idea" }] }, (j) => Array.isArray(j.suggestedTags)],
+      ["daily-focus", { cards, context: { wipLimit: 3 } }, (j) => Array.isArray(j.suggestions)],
+      ["weekly-plan", { cards: cards.map(({ dueDate: _dueDate, ...rest }) => rest), weekStart: monday }, (j) => Array.isArray(j.suggestions)],
+    ];
+    for (const [name, body, usable] of others) {
+      const reply = await fetch(`${BASE}/api/ai/${name}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${authJson.access_token}` },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(45_000),
+      });
+      const text = await reply.text().catch(() => "");
+      if (reply.status !== 200) fail(`/api/ai/${name} returned ${reply.status} (expected 200). Body: ${text.slice(0, 200)}`);
+      let parsed = {};
+      try { parsed = JSON.parse(text); } catch { /* reported below */ }
+      if (!usable(parsed)) fail(`/api/ai/${name} 200 but the answer is not the expected shape: ${text.slice(0, 200)}`);
+      ok(`authed /api/ai/${name} → 200 ✓`);
+    }
+  }
   ok("PASS — a real session token drives a real AI endpoint to 200 on the deployed artifact.");
 };
 

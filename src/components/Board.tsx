@@ -10,6 +10,7 @@ import { getStaleBacklogCards } from "../app/metrics";
 import { useKeyboardNav } from "../app/useKeyboardNav";
 import { useTheme } from "../app/theme";
 import { useAI } from "../app/useAI";
+import { useOptionalToast } from "../app/ToastContext";
 import { Swimlane } from "./Swimlane";
 import { TopStrip } from "./TopStrip";
 import { FilterBar } from "./FilterBar";
@@ -103,17 +104,24 @@ export function Board({
   const [filter, setFilter] = React.useState<FilterState>(DEFAULT_FILTER);
 
   // AI-powered card creation
-  const { parseCard, isLoading: aiLoading } = useAI({
+  const { parseCard, isLoading: aiLoading, lastError: lastAiError } = useAI({
     availableTags: tagDefinitions,
     availableColumns: columns,
   });
+  const toast = useOptionalToast();
 
   const handleAIAdd = React.useCallback(
     async (columnId: ColumnId, input: string, swimlane: SwimlaneId) => {
       const parsed = await parseCard(input);
       if (!parsed) {
-        // Fallback to regular add if AI fails
+        // Fallback to regular add if AI fails. Say so: otherwise the card looks as if
+        // AI had read it and found nothing, and the daily limit goes unnoticed.
         onAdd(columnId, input, swimlane);
+        toast?.showToast({
+          type: "warning",
+          message: `Added as typed, without AI. ${lastAiError() ?? "The assistant could not read it."}`,
+          duration: 8000,
+        });
         return;
       }
 
@@ -136,7 +144,7 @@ export function Board({
         onAdd(targetColumn, parsed.title, targetSwimlane);
       }
     },
-    [parseCard, columns, onAdd, onAddWithData]
+    [parseCard, columns, onAdd, onAddWithData, toast, lastAiError]
   );
 
   // Configure sensors with distance constraint to prevent accidental drags

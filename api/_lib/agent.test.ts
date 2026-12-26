@@ -698,6 +698,26 @@ describe("runBoardAgent: how a run ends", () => {
     expect((app as { fetch: ReturnType<typeof vi.fn> }).fetch).not.toHaveBeenCalled();
   });
 
+  it("starts no change when reading the card or writing the journal ran past the cut-off", async () => {
+    let clock = 0;
+    const app = fakeApp();
+    const entries: { type: string; ok?: boolean; cards?: { applied: string }[] }[] = [];
+    const journal = vi.fn(async (entry: { type: string }) => {
+      entries.push(entry);
+      if (entry.type === "intent") clock += 81_000; // the database was slow
+      return true;
+    });
+    const create = vi.fn().mockResolvedValue(asst([toolUse("t", "add_card", { title: "Too late" })], "tool_use"));
+    const result = await run(create as never, { now: () => clock, app, journal: journal as never });
+    expect((app as { fetch: ReturnType<typeof vi.fn> }).fetch).not.toHaveBeenCalled();
+    expect(result.outcome).toBe("out_of_time");
+    expect(result.changes).toEqual([]);
+    // The journal says the step did not happen, so a retry or an undo does not report it as unsure.
+    expect(entries.map((e) => e.type)).toEqual(["intent", "outcome"]);
+    expect(entries[1]).toMatchObject({ ok: false, cards: [{ applied: "no" }] });
+    expect(result.summary).toMatch(/Nothing was changed/);
+  });
+
   it("gives each model call a deadline it can be aborted at", async () => {
     const create = vi.fn().mockResolvedValue(asst([textBlock("Hi.")], "end_turn"));
     await run(create);
@@ -853,6 +873,50 @@ describe("runBoardAgent: the journal", () => {
     const outcomes = (journal.mock.calls as unknown as [{ type: string; cards: { applied: string }[] }][]).map((c) => c[0]).filter((e) => e.type === "outcome");
     expect(outcomes[0].cards[0].applied).toBe("unknown"); // a 500 can come after the write
     expect(outcomes[1].cards[0].applied).toBe("no"); // a 400 is refused before any write
+  });
+
+  it("tells the model a change may have been made, and does not run the same call again", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const posts: string[] = [];
+    // The add goes through, then the route fails while building its reply.
+    const app = fakeApp((req) => {
+      if (req.method === "POST") posts.push(new URL(req.url).pathname);
+      return new Response(JSON.stringify({ ok: false, error: { code: "INTERNAL", message: "Internal server error" } }), { status: 500 });
+    });
+    const journal = vi.fn(async () => true);
+    const create = vi.fn()
+      .mockResolvedValueOnce(asst([toolUse("t1", "add_card", { title: "Book the venue" })], "tool_use"))
+      // The model tries the very same call again.
+      .mockResolvedValueOnce(asst([toolUse("t2", "add_card", { title: "Book the venue" })], "tool_use"))
+      .mockResolvedValueOnce(asst([textBlock("Please check the board.")], "end_turn"));
+    const result = await run(create, { app, journal: journal as never, loadBoardFn: async () => BOARD() });
+
+    const toolResults = (create.mock.calls[2][0].messages as { role: string; content: { type?: string; content?: string }[] | string }[])
+      .flatMap((m) => (m.role === "user" && Array.isArray(m.content) ? m.content : []))
+      .filter((block) => block.type === "tool_result")
+      .map((block) => JSON.parse(block.content as string) as { error: string; note?: string });
+    expect(toolResults[0].note).toMatch(/may or may not have been made\. Do not try it again/);
+    expect(toolResults[1].error).toMatch(/^NOT_REPEATED/);
+    // One write reached the card routes, not two, and only one step was journalled.
+    expect(posts).toEqual(["/api/cards"]);
+    expect(journal).toHaveBeenCalledTimes(2);
+    expect(result.steps.map((step) => step.ok)).toEqual([false, false]);
+    expect(result.outcome).toBe("done");
+  });
+
+  it("does not add that note when the change was refused before any write", async () => {
+    const app = fakeApp(() => new Response(JSON.stringify({ ok: false, error: { code: "VALIDATION", message: "Unknown column" } }), { status: 400 }));
+    const create = vi.fn()
+      .mockResolvedValueOnce(asst([toolUse("t1", "add_card", { title: "One", column: "nowhere" })], "tool_use"))
+      .mockResolvedValueOnce(asst([toolUse("t2", "add_card", { title: "One", column: "nowhere" })], "tool_use"))
+      .mockResolvedValueOnce(asst([textBlock("No such column.")], "end_turn"));
+    await run(create, { app });
+    const first = (create.mock.calls[1][0].messages as { role: string; content: { type?: string; content?: string }[] | string }[])
+      .flatMap((m) => (m.role === "user" && Array.isArray(m.content) ? m.content : []))
+      .find((block) => block.type === "tool_result") as { content: string };
+    expect(JSON.parse(first.content)).not.toHaveProperty("note");
+    // A refused call may be tried again: nothing was written the first time.
+    expect((app as { fetch: ReturnType<typeof vi.fn> }).fetch).toHaveBeenCalledTimes(2);
   });
 
   it("still runs the step when the card cannot be read first: it just cannot be undone", async () => {

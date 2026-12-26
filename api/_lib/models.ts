@@ -88,7 +88,9 @@ export async function createMessageHealing(
   } catch (err) {
     if (!isModelNotFound(err)) throw err;
 
-    const fallback = MODEL_FALLBACK[params.model];
+    // An own entry only: a plain lookup would also find what every object inherits
+    // ("constructor", "toString"), and retry with that as the model.
+    const fallback = Object.hasOwn(MODEL_FALLBACK, params.model) ? MODEL_FALLBACK[params.model] : undefined;
     if (!fallback) throw err; // nothing else to try
 
     console.error(

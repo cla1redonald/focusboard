@@ -328,7 +328,7 @@ CREATE TABLE agent_runs (
 
 `run_id` is the `Idempotency-Key` the browser sent with `POST /api/ai/agent` (or a UUID the server made when none was sent). The key is per user: two users may use the same id without seeing each other's run.
 
-`journal` is an array of entries. Before each change the run appends an intent entry holding the tool, its arguments, and for each card the fields about to be replaced. After the change it appends an outcome entry with the card's new version. **The journal can therefore hold card text**, including notes a change replaced. Rows are removed when their user is deleted, and a user's rows older than 7 days are removed the next time that user starts a run. `ai_usage` rows hold only a count; a user's rows older than 30 days are removed when they next make an AI request.
+`journal` is an array of entries. Before each change the run appends an intent entry holding the tool, its arguments, and for each card the fields about to be replaced. After the change it appends an outcome entry with the card's new version. **The journal can therefore hold card text**, including notes a change replaced. Rows are removed when their user is deleted, and a user's rows older than 7 days are removed the next time that user starts a run, except a row whose undo is in progress. `ai_usage` rows hold only a count; a user's rows older than 30 days are removed when they next make an AI request.
 
 | Function | What it does |
 |---|---|

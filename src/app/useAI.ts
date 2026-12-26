@@ -21,12 +21,18 @@ const RETRY_WINDOW_MS = 10 * 60 * 1000;
  */
 export class AiRequestError extends Error {
   readonly noAnswer: boolean;
-  constructor(message: string, noAnswer = false, cause?: unknown) {
+  /** The HTTP status of the server's answer, when there was one. */
+  readonly status: number | null;
+  constructor(message: string, noAnswer = false, cause?: unknown, status: number | null = null) {
     super(message, cause === undefined ? undefined : { cause });
     this.name = "AiRequestError";
     this.noAnswer = noAnswer;
+    this.status = status;
   }
 }
+
+/** The daily limit: asking again cannot work until the limit resets. */
+export const AI_LIMIT_STATUS = 429;
 
 /**
  * Get the current session access token for API authentication
@@ -50,14 +56,17 @@ async function getAuthHeaders(): Promise<Record<string, string>> {
 }
 
 /**
- * Fetch with timeout support
- * Wraps the native fetch with an AbortController to enforce a timeout
+ * Fetch a JSON answer, with one timeout over the whole exchange: the wait for the
+ * response and the reading of its body. `data` is null when the body is not JSON.
+ *
+ * The body is read here, inside the timeout, on purpose. Headers can arrive and the
+ * body then stall, and a read with no timeout would leave the caller loading for ever.
  */
-async function fetchWithTimeout(
+async function fetchJson(
   url: string,
   options: RequestInit,
   timeoutMs: number = DEFAULT_TIMEOUT_MS
-): Promise<Response> {
+): Promise<{ response: Response; data: unknown }> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -66,7 +75,15 @@ async function fetchWithTimeout(
       ...options,
       signal: controller.signal,
     });
-    return response;
+    // Raced against the abort, so the timeout holds even where aborting does not
+    // interrupt a body read that has already started.
+    const timedOut = new Promise<never>((_resolve, reject) => {
+      const stop = () => reject(new DOMException("The request timed out.", "AbortError"));
+      if (controller.signal.aborted) stop();
+      else controller.signal.addEventListener("abort", stop, { once: true });
+    });
+    const data = await Promise.race([readJson(response), timedOut]);
+    return { response, data };
   } catch (error) {
     // The abort is ours: the timer above is the only thing that aborts this request.
     // (The name is checked as well because a DOMException is not an Error everywhere.)
@@ -213,9 +230,8 @@ function failureMessage(response: Response, data: unknown, fallback: string): st
 }
 
 /** The JSON body of a single-shot AI endpoint, or an AiRequestError saying what went wrong. */
-async function readAnswer(response: Response, fallback: string): Promise<unknown> {
-  const data = await readJson(response);
-  if (!response.ok) throw new AiRequestError(failureMessage(response, data, fallback));
+function readAnswer(response: Response, data: unknown, fallback: string): unknown {
+  if (!response.ok) throw new AiRequestError(failureMessage(response, data, fallback), false, undefined, response.status);
   // A 200 that is not JSON is not an answer from the API (a cached page, a proxy).
   if (data === null) throw new AiRequestError(fallback);
   return data;
@@ -329,7 +345,18 @@ type UseAIOptions = {
 
 export function useAI({ availableTags = [], availableColumns = [] }: UseAIOptions = {}) {
   const [isLoading, setIsLoading] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
+  const [failure, setFailure] = React.useState<{ message: string; status: number | null } | null>(null);
+  // The same value, readable straight after a call returns null, before the next render.
+  const lastFailure = React.useRef<string | null>(null);
+  const setError = React.useCallback((message: string | null, cause?: unknown) => {
+    lastFailure.current = message;
+    setFailure(message === null ? null : { message, status: cause instanceof AiRequestError ? cause.status : null });
+  }, []);
+  const error = failure?.message ?? null;
+  /** The HTTP status behind `error`, or null. AI_LIMIT_STATUS means the daily limit. */
+  const errorStatus = failure?.status ?? null;
+  /** The message of the last failed call, or null. For use right after a call returns null. */
+  const lastError = React.useCallback(() => lastFailure.current, []);
 
   const suggestTags = React.useCallback(
     async (title: string): Promise<string[]> => {
@@ -339,7 +366,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
       setError(null);
 
       try {
-        const response = await fetchWithTimeout("/api/ai/suggest", {
+        const { response, data } = await fetchJson("/api/ai/suggest", {
           method: "POST",
           headers: await getAuthHeaders(),
           body: JSON.stringify({
@@ -348,8 +375,8 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           }),
         });
 
-        const data = await readAnswer(response, "Failed to get suggestions");
-        const suggestedTags = isRecord(data) ? stringArray(data.suggestedTags) : [];
+        const answer = readAnswer(response, data, "Failed to get suggestions");
+        const suggestedTags = isRecord(answer) ? stringArray(answer.suggestedTags) : [];
 
         // Map suggested tag names to IDs
         const suggestedIds: string[] = [];
@@ -366,13 +393,13 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
       } catch (err) {
         const message = err instanceof Error ? err.message : "Unknown error";
         logger.error("Failed to get tag suggestions", { action: "suggestTags" }, err);
-        setError(message);
+        setError(message, err);
         return [];
       } finally {
         setIsLoading(false);
       }
     },
-    [availableTags]
+    [availableTags, setError]
   );
 
   const parseCard = React.useCallback(
@@ -383,7 +410,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
       setError(null);
 
       try {
-        const response = await fetchWithTimeout("/api/ai/parse-card", {
+        const { response, data } = await fetchJson("/api/ai/parse-card", {
           method: "POST",
           headers: await getAuthHeaders(),
           body: JSON.stringify({
@@ -393,19 +420,19 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           }),
         });
 
-        const data = await readAnswer(response, "Failed to parse card");
-        const card = isRecord(data) ? data.card : null;
+        const answer = readAnswer(response, data, "Failed to parse card");
+        const card = isRecord(answer) ? answer.card : null;
         return isParsedCard(card) ? card : null;
       } catch (err) {
         const message = err instanceof Error ? err.message : "Unknown error";
         logger.error("Failed to parse card with AI", { action: "parseCard" }, err);
-        setError(message);
+        setError(message, err);
         return null;
       } finally {
         setIsLoading(false);
       }
     },
-    [availableColumns, availableTags]
+    [availableColumns, availableTags, setError]
   );
 
   const breakdownTask = React.useCallback(
@@ -419,7 +446,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
       setError(null);
 
       try {
-        const response = await fetchWithTimeout("/api/ai/breakdown", {
+        const { response, data } = await fetchJson("/api/ai/breakdown", {
           method: "POST",
           headers: await getAuthHeaders(),
           body: JSON.stringify({
@@ -430,12 +457,12 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           }),
         });
 
-        const data = await readAnswer(response, "Failed to break down task");
-        const subtasks = isRecord(data) && Array.isArray(data.subtasks)
-          ? data.subtasks.filter(isSubtask)
+        const answer = readAnswer(response, data, "Failed to break down task");
+        const subtasks = isRecord(answer) && Array.isArray(answer.subtasks)
+          ? answer.subtasks.filter(isSubtask)
           : [];
-        const suggestion = isRecord(data) && typeof data.suggestion === "string"
-          ? data.suggestion
+        const suggestion = isRecord(answer) && typeof answer.suggestion === "string"
+          ? answer.suggestion
           : undefined;
         return {
           subtasks,
@@ -444,13 +471,13 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
       } catch (err) {
         const message = err instanceof Error ? err.message : "Unknown error";
         logger.error("Failed to break down task", { action: "breakdownTask" }, err);
-        setError(message);
+        setError(message, err);
         return null;
       } finally {
         setIsLoading(false);
       }
     },
-    []
+    [setError]
   );
 
   const getDailyFocus = React.useCallback(
@@ -464,7 +491,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
       setError(null);
 
       try {
-        const response = await fetchWithTimeout("/api/ai/daily-focus", {
+        const { response, data } = await fetchJson("/api/ai/daily-focus", {
           method: "POST",
           headers: await getAuthHeaders(),
           body: JSON.stringify({
@@ -475,11 +502,11 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           }),
         });
 
-        const data = await readAnswer(response, "Failed to get daily focus");
-        const suggestions = isRecord(data) && Array.isArray(data.suggestions)
-          ? data.suggestions.filter(isFocusSuggestion)
+        const answer = readAnswer(response, data, "Failed to get daily focus");
+        const suggestions = isRecord(answer) && Array.isArray(answer.suggestions)
+          ? answer.suggestions.filter(isFocusSuggestion)
           : [];
-        const insight = isRecord(data) && typeof data.insight === "string" ? data.insight : undefined;
+        const insight = isRecord(answer) && typeof answer.insight === "string" ? answer.insight : undefined;
         return {
           suggestions,
           insight,
@@ -487,13 +514,13 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
       } catch (err) {
         const message = err instanceof Error ? err.message : "Unknown error";
         logger.error("Failed to get daily focus suggestions", { action: "getDailyFocus" }, err);
-        setError(message);
+        setError(message, err);
         return null;
       } finally {
         setIsLoading(false);
       }
     },
-    []
+    [setError]
   );
 
   const getWeeklyPlan = React.useCallback(
@@ -511,7 +538,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
       setError(null);
 
       try {
-        const response = await fetchWithTimeout("/api/ai/weekly-plan", {
+        const { response, data } = await fetchJson("/api/ai/weekly-plan", {
           method: "POST",
           headers: await getAuthHeaders(),
           body: JSON.stringify({
@@ -522,12 +549,12 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           }),
         });
 
-        const data = await readAnswer(response, "Failed to get weekly plan");
-        const suggestions = isRecord(data) && Array.isArray(data.suggestions)
-          ? data.suggestions.filter(isPlanSuggestion)
+        const answer = readAnswer(response, data, "Failed to get weekly plan");
+        const suggestions = isRecord(answer) && Array.isArray(answer.suggestions)
+          ? answer.suggestions.filter(isPlanSuggestion)
           : [];
-        const weeklyGoal = isRecord(data) && typeof data.weeklyGoal === "string" ? data.weeklyGoal : undefined;
-        const capacityWarning = isRecord(data) && typeof data.capacityWarning === "string" ? data.capacityWarning : undefined;
+        const weeklyGoal = isRecord(answer) && typeof answer.weeklyGoal === "string" ? answer.weeklyGoal : undefined;
+        const capacityWarning = isRecord(answer) && typeof answer.capacityWarning === "string" ? answer.capacityWarning : undefined;
         return {
           suggestions,
           weeklyGoal,
@@ -536,13 +563,13 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
       } catch (err) {
         const message = err instanceof Error ? err.message : "Unknown error";
         logger.error("Failed to get weekly plan", { action: "getWeeklyPlan" }, err);
-        setError(message);
+        setError(message, err);
         return null;
       } finally {
         setIsLoading(false);
       }
     },
-    []
+    [setError]
   );
 
   // The submission that has not had an answer yet, with the key it was sent under.
@@ -572,7 +599,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
       };
 
       try {
-        const response = await fetchWithTimeout(
+        const { response, data } = await fetchJson(
           "/api/ai/agent",
           {
             method: "POST",
@@ -583,18 +610,20 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
         );
 
         // The Hono app answers { ok: true, data } or { ok: false, error: { message } }.
-        const data = await readJson(response);
         if (!isRecord(data) || typeof data.ok !== "boolean") {
           // Not from the API: an error page from the hosting layer. The run may be going.
           throw new AiRequestError("The server did not answer.", true);
         }
-        // "Still running" keeps the key, so the next press asks about the same run.
-        if (response.status !== 409) settle();
         if (!response.ok || data.ok !== true) {
-          throw new AiRequestError(failureMessage(response, data, "Command failed"));
+          // "Still running" keeps the key, so the next press asks about the same run.
+          if (response.status !== 409) settle();
+          throw new AiRequestError(failureMessage(response, data, "Command failed"), false, undefined, response.status);
         }
         const result = toAgentCommandResult(data.data);
+        // The run happened but its result cannot be read. The key is kept: pressing Run
+        // again must ask about that run, not start a second one.
         if (!result) throw new AiRequestError("Command failed");
+        settle();
         return result;
       } catch (err) {
         const noAnswer = err instanceof AiRequestError && err.noAnswer;
@@ -609,13 +638,13 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
         // A failure before anything was sent (reading the session) leaves nothing to retry.
         if (!(err instanceof AiRequestError)) settle();
         logger.error("Board command failed", { action: "runBoardCommand" }, err);
-        setError(message);
+        setError(message, err);
         return null;
       } finally {
         setIsLoading(false);
       }
     },
-    []
+    [setError]
   );
 
   // Puts back what one run changed. The server works from its own record of the run and
@@ -628,7 +657,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
       setError(null);
 
       try {
-        const response = await fetchWithTimeout(
+        const { response, data } = await fetchJson(
           "/api/ai/agent/undo",
           {
             method: "POST",
@@ -637,9 +666,8 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           },
           UNDO_TIMEOUT_MS
         );
-        const data = await readJson(response);
         if (!response.ok || !isRecord(data) || data.ok !== true) {
-          throw new AiRequestError(failureMessage(response, data, "Undo failed. Try again."));
+          throw new AiRequestError(failureMessage(response, data, "Undo failed. Try again."), false, undefined, response.status);
         }
         const result = toAgentUndoResult(data.data);
         if (!result) throw new AiRequestError("Undo failed. Try again.");
@@ -647,13 +675,13 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
       } catch (err) {
         const message = err instanceof Error ? err.message : "Unknown error";
         logger.error("Undo of board command failed", { action: "undoBoardCommand" }, err);
-        setError(message);
+        setError(message, err);
         return null;
       } finally {
         setIsLoading(false);
       }
     },
-    []
+    [setError]
   );
 
   return {
@@ -666,5 +694,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
     undoBoardCommand,
     isLoading,
     error,
+    errorStatus,
+    lastError,
   };
 }
