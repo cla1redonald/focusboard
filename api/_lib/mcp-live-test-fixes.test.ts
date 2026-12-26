@@ -38,6 +38,7 @@ vi.mock("@supabase/supabase-js", async () => {
 
 type Row = Record<string, unknown>;
 type Item = { id: string; column: string };
+const TODO = "todo-col-7f3a";
 let auth = "";
 const tool = (name: string, args: unknown = {}) => callTool(app, auth, name, args);
 const stored = (id: string) => fakeDb.cardRow(USER_A, id)!;
@@ -125,13 +126,38 @@ describe("paging through a list while changing the cards just listed", () => {
 
   it("moving the last card of a later page back to the first column repeats nothing", async () => {
     const all = inPlay();
+    let moves = 0;
     const seen = await walk("focusboard_cards", { limit: 20 }, async (rows, pageNumber) => {
       if (pageNumber !== 7) return;
       const moved = await tool("focusboard_move_card", { card_id: rows.at(-1)!.id, column: "backlog" });
       expect(moved.body.changed).toBe(true);
+      moves += 1;
     });
+    expect(moves).toBe(1);
     expect(new Set(seen).size).toBe(seen.length);
     expect(seen).toHaveLength(all.length);
+  });
+
+  it("removing the column the last card was in still reaches the columns after it", async () => {
+    // Page to a card in To Do, then remove To Do as the web app does: its cards
+    // go to another column and the columns left are numbered again.
+    let removed = false;
+    const later = fakeDb
+      .cardsOf(USER_A)
+      .filter((c) => !c.archivedAt && (c.column === "doing" || c.column === "blocked"))
+      .map((c) => c.id as string);
+    expect(later.length).toBeGreaterThan(20);
+    const seen = await walk("focusboard_cards", { limit: 20 }, async (rows) => {
+      if (removed || rows.at(-1)!.column !== TODO) return;
+      removed = true;
+      for (const c of fakeDb.cardsOf(USER_A)) {
+        if (c.column === TODO) fakeDb.touchCard(USER_A, c.id as string, { column: "backlog" });
+      }
+      const state = fakeDb.table("app_state")[0]!.state as { columns: { id: string; order: number }[] };
+      state.columns = state.columns.filter((c) => c.id !== TODO).map((c, order) => ({ ...c, order }));
+    });
+    expect(removed).toBe(true);
+    for (const id of later) expect(seen.filter((x) => x === id)).toHaveLength(1);
   });
 
   it("holds for every sort", async () => {
@@ -333,9 +359,12 @@ describe("tags that share a name", () => {
 
       const again = await tool("focusboard_update_card", { card_id: "a", ...swap });
       expect(again.isError).toBe(false);
-      expect(again.body).toMatchObject({ ok: true, changed: false, undo_token: null });
+      expect(again.body).toMatchObject({ ok: true, changed: false });
       expect(stored("a").card.tags).toEqual(["high", added]);
       expect(stored("a").version).toBe(version);
+      // Its token reverses the swap the first call made.
+      await tool("focusboard_undo", { undo_token: again.body.undo_token });
+      expect(stored("a").card.tags).toEqual(["high", removed]);
     });
 
     it("a card holding both keeps the one being added and loses the other", async () => {
@@ -458,10 +487,13 @@ describe("focusboard_checklist remove sent twice", () => {
     const version = stored("a").version;
     const retry = await tool("focusboard_checklist", { card_id: "a", action: "remove", item_id: "i1" });
     expect(retry.isError).toBe(false);
-    expect(retry.body).toMatchObject({ ok: true, changed: false, undo_token: null });
+    expect(retry.body).toMatchObject({ ok: true, changed: false });
     expect(retry.body.summary).toMatch(/already/i);
     expect(stored("a").version).toBe(version);
     expect(stored("a").card.checklist).toEqual([{ id: "i2", text: "Two", done: false }]);
+    // If the first reply was lost, this token is the way to get the item back.
+    await tool("focusboard_undo", { undo_token: retry.body.undo_token });
+    expect((stored("a").card.checklist as { id: string }[]).map((i) => i.id)).toEqual(["i1", "i2"]);
   });
 
   it("tick with an unknown id is still an error", async () => {
@@ -765,6 +797,100 @@ describe("an addition sent again after another write to the same card", () => {
     expect((await append("X")).isError).toBe(true);
     expect((await append("X")).body.changed).toBe(true);
     expect(stored("a").card.notes).toBe("Start.\n\nX\n\nB\n\nX");
+  });
+});
+
+// ── An addition whose words are already there ─────────────────────────────────
+
+describe("an addition that repeats words the card already ends with", () => {
+  const append = (text: string) => tool("focusboard_update_card", { card_id: "a", append_notes: text });
+  const add = (text: string) => tool("focusboard_checklist", { card_id: "a", action: "add", text });
+
+  it("is made when only some other field was just edited", async () => {
+    fakeDb.seedBoard(USER_A, boardState(), [
+      makeCard("a", { notes: "Chased by phone.", checklist: [{ id: "i1", text: "Call again", done: true }] }),
+    ]);
+    await tool("focusboard_update_card", { card_id: "a", title: "A new title" });
+    expect((await append("Chased by phone.")).body.changed).toBe(true);
+    expect(stored("a").card.notes).toBe("Chased by phone.\n\nChased by phone.");
+    expect((await add("Call again")).body.changed).toBe(true);
+    expect(stored("a").card.checklist).toHaveLength(2);
+  });
+
+  it.each([
+    ["notes", append, () => stored("a").card.notes, "A\n\nB"],
+    ["checklist", add, () => (stored("a").card.checklist as { text: string }[]).map((i) => i.text), ["A", "B"]],
+  ] as const)("is a retry even when the first call never finished (%s)", async (_what, call, now, expected) => {
+    fakeDb.seedBoard(USER_A, boardState(), [makeCard("a")]);
+    // The change lands, but the step that completes its record does not.
+    fakeDb.failNext.add("mcp_confirmations:update");
+    expect((await call("A")).body.changed).toBe(true);
+    await call("B");
+    expect((await call("A")).body).toMatchObject({ changed: false, deduplicated: true });
+    expect(now()).toEqual(expected);
+  });
+});
+
+// ── A retry whose first reply was lost ─────────────────────────────────────────
+
+describe("the same call sent again because its reply was lost", () => {
+  const archivedAt = "2026-01-05T09:00:00.000Z";
+  const board = () =>
+    fakeDb.seedBoard(USER_A, boardState(), [
+      makeCard("a", { notes: "Start.", checklist: [{ id: "i1", text: "One", done: false }] }),
+      makeCard("b"),
+      makeCard("z", { archivedAt }),
+    ]);
+
+  it.each([
+    ["focusboard_move_card", { card_id: "a", column: "doing" }],
+    ["focusboard_complete_card", { card_id: "a" }],
+    ["focusboard_update_card", { card_id: "a", notes: "Replaced." }],
+    ["focusboard_update_card", { card_id: "a", append_notes: "More.", title: "New title" }],
+    ["focusboard_checklist", { card_id: "a", action: "tick", item_id: "i1" }],
+    ["focusboard_checklist", { card_id: "a", action: "add", text: "Two" }],
+    ["focusboard_move_cards", { moves: [{ card_id: "a", column: "doing" }, { card_id: "b", column: "doing" }] }],
+    ["focusboard_archive_cards", { card_ids: ["a", "b"] }],
+    ["focusboard_restore_cards", { card_ids: ["z"] }],
+  ])("%s %j returns a token that undoes the first call", async (name, args) => {
+    board();
+    const before = ["a", "b", "z"].map((id) => stored(id).card);
+    expect((await tool(name, args)).body.changed).toBe(true);
+    const retry = await tool(name, args);
+    expect(retry.body.changed).toBe(false);
+    expect(retry.body.hint).toMatch(/already applied/i);
+    const undone = await tool("focusboard_undo", { undo_token: retry.body.undo_token });
+    expect(undone.body.status).toBe("undone");
+    expect(["a", "b", "z"].map((id) => stored(id).card)).toEqual(before);
+  });
+
+  it("offers no token for a different call, after another write, or past the window", async () => {
+    board();
+    const move = { card_id: "a", column: "doing" };
+    await tool("focusboard_update_card", { card_id: "a", title: "New", due_date: "2027-01-10" });
+    // Not the call that set the title, so undoing it would take the title too.
+    expect((await tool("focusboard_update_card", { card_id: "a", due_date: "2027-01-10" })).body.undo_token).toBeNull();
+
+    await tool("focusboard_move_card", move);
+    fakeDb.touchCard(USER_A, "a", { title: "Edited elsewhere" });
+    expect((await tool("focusboard_move_card", move)).body.undo_token).toBeNull();
+
+    await tool("focusboard_complete_card", { card_id: "b" });
+    const early = new Date(Date.now() - RETRY_WINDOW_MS - 1000).toISOString();
+    for (const row of fakeDb.table("mcp_confirmations")) row.created_at = early;
+    expect((await tool("focusboard_complete_card", { card_id: "b" })).body.undo_token).toBeNull();
+  });
+
+  it("a write that failed gives a later identical call no token for another device's change", async () => {
+    board();
+    fakeDb.failNext.add("rpc:fb_mutate_card");
+    expect((await tool("focusboard_archive_cards", { card_ids: ["a"] })).body.failed).toBe(1);
+    fakeDb.failNext.add("rpc:fb_mutate_card");
+    expect((await tool("focusboard_move_card", { card_id: "b", column: "doing" })).isError).toBe(true);
+    fakeDb.touchCard(USER_A, "a", { archivedAt });
+    fakeDb.touchCard(USER_A, "b", { column: "doing" });
+    expect((await tool("focusboard_archive_cards", { card_ids: ["a"] })).body.undo_token).toBeNull();
+    expect((await tool("focusboard_move_card", { card_id: "b", column: "doing" })).body.undo_token).toBeNull();
   });
 });
 

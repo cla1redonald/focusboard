@@ -39,12 +39,12 @@ import {
 } from "./board.js";
 import {
   addCardRow,
-  additionSavedSince,
   dropWriteRecord,
   findWriteRecord,
   markRecordUndone,
   mutateCardRow,
   readCardRow,
+  recentWrites,
   recordSecret,
   replaceCardRow,
   saveWriteRecord,
@@ -238,18 +238,34 @@ function row(board: BoardData, card: Card, version: number | null, now: Date) {
 }
 
 /** The write record saved before a write, and the cards it covers. */
-type Held = SavedRecord & { cards: RecordedCard[] };
+type Held = SavedRecord & { cards: RecordedCard[]; keys: WriteKeys };
+
+/**
+ * How a retry finds the first attempt. `call` names the whole call. `key` is
+ * what the record is looked up by: the same as `call`, except that an addition
+ * uses the text it adds, so that it is recognised beside other changes too.
+ */
+type WriteKeys = { call: string; key: string };
+
+const hashOf = (value: unknown): string => createHash("sha256").update(stableJson(value)).digest("hex").slice(0, 32);
+
+function callKeys(args: Args, key?: string): WriteKeys {
+  const call = hashOf({ call: args });
+  return { call, key: key ?? call };
+}
 
 /**
  * Save the cards as they are before a write changes them. Undo is what makes
  * it safe to write at once, so without this record the write does not happen.
  * Pass the record already held when a write is planned again on a fresh card.
  */
-async function holdBefore(userId: string, op: string, cards: RecordedCard[], held?: Held): Promise<Held> {
-  const record = { v: 1 as const, op, cards, reply: {} };
+async function holdBefore(
+  userId: string, op: string, cards: RecordedCard[], keys: WriteKeys, held?: Held
+): Promise<Held> {
+  const record = { v: 1 as const, op, call: keys.call, cards, reply: {} };
   const saved = held
-    ? (await updateWriteRecord(userId, held.rowId, record, op)) && held
-    : await saveWriteRecord(userId, record, op);
+    ? (await updateWriteRecord(userId, held.rowId, record, op, keys.key)) && held
+    : await saveWriteRecord(userId, record, op, keys.key);
   if (!saved) {
     throw new ToolFailure(
       "INTERNAL",
@@ -257,15 +273,43 @@ async function holdBefore(userId: string, op: string, cards: RecordedCard[], hel
       "Nothing was changed. Try again."
     );
   }
-  return { ...saved, cards };
+  return { ...saved, cards, keys };
 }
 
 /** holdBefore for a bulk write: one record for every card it is about to change. */
-async function holdAll(userId: string, op: string, board: BoardData, cards: Card[]): Promise<Held | undefined> {
+async function holdAll(
+  userId: string, op: string, board: BoardData, cards: Card[], keys: WriteKeys
+): Promise<Held | undefined> {
   if (cards.length === 0) return undefined;
   return holdBefore(
-    userId, op, cards.map((card) => ({ id: card.id, before: card, afterVersion: versionOf(board, card.id) + 1 }))
+    userId, op, cards.map((card) => ({ id: card.id, before: card, afterVersion: versionOf(board, card.id) + 1 })), keys
   );
+}
+
+/**
+ * The cards of an identical call that was applied inside the retry window, when
+ * they still stand exactly as that call left them. A caller whose first reply
+ * was lost never saw its undo token, so the retry is given one for these cards.
+ * Only a completed record counts: it is the proof that the write landed.
+ */
+async function earlierWrite(
+  userId: string,
+  op: string,
+  keys: WriteKeys,
+  versionNow: (cardId: string) => number | undefined,
+  now: Date
+): Promise<RecordedCard[]> {
+  try {
+    const records = await recentWrites(userId, op, keys.key, new Date(now.getTime() - RETRY_WINDOW_MS).toISOString());
+    const match = records.find(
+      (r) =>
+        r.call === keys.call && r.reply.summary !== undefined &&
+        r.cards.length > 0 && r.cards.every((c) => versionNow(c.id) === c.afterVersion)
+    );
+    return match?.cards ?? [];
+  } catch {
+    return []; // Nothing was changed, so the reply is still right without a token.
+  }
 }
 
 /**
@@ -280,8 +324,7 @@ async function finish(
   changed: boolean,
   cards: RecordedCard[],
   data: Body,
-  held?: Held,
-  retryKey?: string
+  held?: Held
 ): Promise<Body> {
   const reply: Body = { summary, changed, ...data };
   const base: Body = { ok: true, status: "applied", ...reply };
@@ -298,13 +341,13 @@ async function finish(
     };
   }
 
-  const record = { v: 1 as const, op, cards, reply };
+  const record = { v: 1 as const, op, ...(held ? { call: held.keys.call } : {}), cards, reply };
   let tokens: SavedRecord | null;
   if (held) {
     // If this fails, the record as first saved still undoes the write, unless
     // it also covers cards that were not changed: undoing those could replace
     // the edit another device made to them.
-    const completed = await updateWriteRecord(userId, held.rowId, record, summary, retryKey);
+    const completed = await updateWriteRecord(userId, held.rowId, record, summary, held.keys.key);
     tokens = completed || held.cards.length === cards.length ? held : null;
   } else {
     tokens = await saveWriteRecord(userId, record, summary);
@@ -326,7 +369,9 @@ async function finish(
     confirm_token: tokens.confirmToken,
     expires_in_seconds: UNDO_TTL_SECONDS,
     preview: summary,
-    hint: "Applied. There is nothing to confirm. To reverse it, call focusboard_undo with undo_token.",
+    hint: changed
+      ? "Applied. There is nothing to confirm. To reverse it, call focusboard_undo with undo_token."
+      : "Already applied by an earlier call. To reverse that one, call focusboard_undo with undo_token.",
   };
 }
 
@@ -337,7 +382,7 @@ async function finish(
 const WRITE_FAILED_HINT = "The change may not have been applied. Read the card to check before trying again.";
 
 type Plan =
-  | { kind: "noop"; summary: string; repeat?: string }
+  | { kind: "noop"; summary: string; repeat?: string; retryKey?: string }
   | { kind: "merge"; patch: Record<string, unknown>; moveTo?: string; summary: string; retryKey?: string }
   | { kind: "replace"; next: Card; summary: string };
 
@@ -346,12 +391,12 @@ type Applied = {
   card: Card;
   version: number;
   summary: string;
+  changed: boolean;
+  /** The cards undo covers: those this call changed, or those its first attempt did. */
   recorded: RecordedCard[];
   /** Set when nothing was written because the call repeats a recent one. Says how to do it again on purpose. */
   repeat?: string;
   held?: Held;
-  /** Names an addition, so the same call can be recognised after other writes to the card. */
-  retryKey?: string;
 };
 
 /** The reply fields that mark a call recognised as a retry. */
@@ -359,29 +404,41 @@ function repeatFields(applied: Applied): Body {
   return applied.repeat ? { deduplicated: true, note: applied.repeat } : {};
 }
 
-/**
- * True when the card last changed inside the retry window. Every write stamps
- * updatedAt, so this bounds how long ago a repeated addition could have been
- * made. A stamp from a device whose clock runs ahead counts only while it is
- * inside the same window.
- */
-function changedJustNow(card: Card, now: Date): boolean {
-  const at = new Date(card.updatedAt).getTime();
-  return Number.isFinite(at) && Math.abs(now.getTime() - at) < RETRY_WINDOW_MS;
-}
-
 /** A short key for "this text was added to this card". */
 function additionKey(cardId: string, added: unknown): string {
-  return createHash("sha256").update(stableJson({ cardId, added })).digest("hex").slice(0, 32);
+  return hashOf({ cardId, added });
 }
 
-/** True when the same addition was made inside the retry window, whatever was written to the card since. */
-async function addedJustNow(userId: string, op: string, retryKey: string, now: Date): Promise<boolean> {
+/**
+ * True when the same addition was made inside the retry window, whatever was
+ * written to the card since. `landed` compares the card now with the card as it
+ * was before that addition: a record is saved before its write, so the text has
+ * to be there more often than it was for the write to have happened.
+ */
+async function addedJustNow(
+  userId: string, op: string, retryKey: string, now: Date, landed: (before: Card) => boolean
+): Promise<boolean> {
   try {
-    return await additionSavedSince(userId, op, retryKey, new Date(now.getTime() - RETRY_WINDOW_MS).toISOString());
+    const since = new Date(now.getTime() - RETRY_WINDOW_MS).toISOString();
+    const records = await recentWrites(userId, op, retryKey, since);
+    return records.some((r) => r.cards[0]?.before != null && landed(r.cards[0].before));
   } catch {
     throw new ToolFailure("INTERNAL", "Could not check whether this was already added", "Nothing was changed. Try again.");
   }
+}
+
+/** How many times a paragraph (or run of paragraphs) appears in a card's notes. */
+function countInNotes(notes: unknown, text: string): number {
+  const all = `\n\n${typeof notes === "string" ? notes : ""}\n\n`;
+  const wanted = `\n\n${text}\n\n`;
+  let count = 0;
+  // Neighbours share the blank line between them, so step back over it.
+  for (let at = all.indexOf(wanted); at >= 0; at = all.indexOf(wanted, at + wanted.length - 2)) count += 1;
+  return count;
+}
+
+function countInChecklist(checklist: unknown, text: string): number {
+  return Array.isArray(checklist) ? (checklist as ChecklistItem[]).filter((item) => item.text === text).length : 0;
 }
 
 /**
@@ -400,6 +457,8 @@ async function applyToCard(
   userId: string,
   op: string,
   cardId: string,
+  args: Args,
+  now: Date,
   plan: (board: BoardData, card: Card) => Plan | Promise<Plan>
 ): Promise<Applied> {
   let held: Held | undefined;
@@ -412,12 +471,16 @@ async function applyToCard(
     if (decided.kind === "noop") {
       if (held) await dropWriteRecord(userId, held.rowId);
       return {
-        board, card: before, version, summary: decided.summary, recorded: [],
+        board, card: before, version, summary: decided.summary, changed: false,
+        recorded: await earlierWrite(
+          userId, op, callKeys(args, decided.retryKey), (id) => (id === cardId ? version : undefined), now
+        ),
         ...(decided.repeat ? { repeat: decided.repeat } : {}),
       };
     }
 
-    held = await holdBefore(userId, op, [{ id: cardId, before, afterVersion: version + 1 }], held);
+    const keys = callKeys(args, decided.kind === "merge" ? decided.retryKey : undefined);
+    held = await holdBefore(userId, op, [{ id: cardId, before, afterVersion: version + 1 }], keys, held);
     let after: Card | null = null;
     let stale = false;
     if (decided.kind === "merge") {
@@ -441,9 +504,9 @@ async function applyToCard(
         card: after,
         version: version + 1,
         summary: decided.summary,
+        changed: true,
         recorded: held.cards,
         held,
-        ...(decided.kind === "merge" && decided.retryKey ? { retryKey: decided.retryKey } : {}),
       };
     }
     if (!stale) break;
@@ -673,7 +736,7 @@ export async function addCard(userId: string, args: Args, now: Date = new Date()
 
 export async function moveCard(userId: string, args: Args, now: Date = new Date()): Promise<Body> {
   const cardId = cardIdArg(args.card_id);
-  const applied = await applyToCard(userId, "move_card", cardId, (board, card) => {
+  const applied = await applyToCard(userId, "move_card", cardId, args, now, (board, card) => {
     const target = resolveColumn(board, args.column);
     refuseArchived(card, "moved");
     if (card.column === target.id) {
@@ -686,14 +749,14 @@ export async function moveCard(userId: string, args: Args, now: Date = new Date(
       summary: `Moved ${quote(card.title)} from ${columnTitle(board, card.column)} to ${target.title}`,
     };
   });
-  return finish(userId, "move_card", applied.summary, applied.recorded.length > 0, applied.recorded, {
+  return finish(userId, "move_card", applied.summary, applied.changed, applied.recorded, {
     card: row(applied.board, applied.card, applied.version, now),
   }, applied.held);
 }
 
 export async function completeCard(userId: string, args: Args, now: Date = new Date()): Promise<Body> {
   const cardId = cardIdArg(args.card_id);
-  const applied = await applyToCard(userId, "done_card", cardId, (board, card) => {
+  const applied = await applyToCard(userId, "done_card", cardId, args, now, (board, card) => {
     const terminal = board.columns.filter((col) => col.isTerminal).sort((a, b) => a.order - b.order);
     if (terminal.length === 0) {
       throw new ToolFailure("VALIDATION", "The board has no terminal (done) column");
@@ -709,7 +772,7 @@ export async function completeCard(userId: string, args: Args, now: Date = new D
       summary: `Completed ${quote(card.title)} (moved from ${columnTitle(board, card.column)} to ${terminal[0]!.title})`,
     };
   });
-  return finish(userId, "done_card", applied.summary, applied.recorded.length > 0, applied.recorded, {
+  return finish(userId, "done_card", applied.summary, applied.changed, applied.recorded, {
     card: row(applied.board, applied.card, applied.version, now),
   }, applied.held);
 }
@@ -730,7 +793,7 @@ export async function updateCard(userId: string, args: Args, now: Date = new Dat
     throw new ToolFailure("VALIDATION", "Pass tags (replace the set) or add_tags and remove_tags, not both");
   }
 
-  const applied = await applyToCard(userId, "update_card", cardId, async (board, card) => {
+  const applied = await applyToCard(userId, "update_card", cardId, args, now, async (board, card) => {
     const patch: Record<string, unknown> = {};
     const changes: string[] = [];
     let repeatedAppend = false;
@@ -760,18 +823,17 @@ export async function updateCard(userId: string, args: Args, now: Date = new Dat
         throw new ToolFailure("VALIDATION", "append_notes must be a non-empty string");
       }
       // An append adds each time it runs, so a retry would write the paragraph
-      // twice. If the notes already end with exactly this paragraph and the
-      // card changed inside the retry window, this is the retry. The check sits
-      // behind the version check: a call that loses a race plans again on the
-      // fresh card and finds the paragraph already there. When the paragraph is
-      // further up, another write came in between, and the write records say
-      // whether it was this call that put it there.
-      const atEnd = oldNotes === args.append_notes || oldNotes.endsWith(`\n\n${args.append_notes}`);
-      const inNotes = `\n\n${oldNotes}\n\n`.includes(`\n\n${args.append_notes}\n\n`);
-      appendKey = additionKey(cardId, args.append_notes);
+      // twice. When the text is already in the notes, the write records say
+      // whether this same call put it there moments ago. Words that were there
+      // before, or that someone typed, do not make this call a retry. The check
+      // sits behind the version check: a call that loses a race plans again on
+      // the fresh card and finds the paragraph already there.
+      const text = args.append_notes;
+      const inNotes = countInNotes(oldNotes, text);
+      appendKey = additionKey(cardId, text);
       if (
-        args.allow_repeat !== true &&
-        (atEnd ? changedJustNow(card, now) : inNotes && (await addedJustNow(userId, "update_card", appendKey, now)))
+        args.allow_repeat !== true && inNotes > 0 &&
+        (await addedJustNow(userId, "update_card", appendKey, now, (before) => inNotes > countInNotes(before.notes, text)))
       ) {
         repeatedAppend = true;
       } else {
@@ -848,6 +910,7 @@ export async function updateCard(userId: string, args: Args, now: Date = new Dat
             `The notes on ${quote(card.title)} already end with that text or had it appended moments ago, ` +
             "so this call was taken for a retry. Nothing was appended.",
           repeat: "To append the same text again on purpose, pass allow_repeat: true.",
+          retryKey: appendKey,
         };
       }
       return { kind: "noop", summary: `${quote(card.title)} already has those values` };
@@ -861,10 +924,10 @@ export async function updateCard(userId: string, args: Args, now: Date = new Dat
     };
   });
 
-  return finish(userId, "update_card", applied.summary, applied.recorded.length > 0, applied.recorded, {
+  return finish(userId, "update_card", applied.summary, applied.changed, applied.recorded, {
     ...repeatFields(applied),
     card: row(applied.board, applied.card, applied.version, now),
-  }, applied.held, applied.retryKey);
+  }, applied.held);
 }
 
 // ── Bulk: move, archive, restore ───────────────────────────────────────────────
@@ -925,8 +988,9 @@ export async function moveCards(userId: string, args: Args, now: Date = new Date
 
   const results: BulkResult[] = [];
   const recorded: RecordedCard[] = [];
+  const keys = callKeys(args);
   const held = await holdAll(
-    userId, "move_cards", board, plan.filter((p) => p.card.column !== p.target.id).map((p) => p.card)
+    userId, "move_cards", board, plan.filter((p) => p.card.column !== p.target.id).map((p) => p.card), keys
   );
   for (const { card, target } of plan) {
     if (card.column === target.id) {
@@ -950,7 +1014,8 @@ export async function moveCards(userId: string, args: Args, now: Date = new Date
     `Moved ${recorded.length} of ${plan.length} card${plan.length === 1 ? "" : "s"}` +
     (failed ? `; ${failed} failed (see results)` : "") +
     (results.some((r) => r.ok && !r.changed) ? "; some were already in place" : "");
-  return finish(userId, "move_cards", summary, recorded.length > 0, recorded, {
+  const undoable = held ? recorded : await earlierWrite(userId, "move_cards", keys, (id) => board.versions.get(id), now);
+  return finish(userId, "move_cards", summary, recorded.length > 0, undoable, {
     total: plan.length,
     moved: recorded.length,
     failed,
@@ -970,7 +1035,8 @@ export async function archiveCards(userId: string, args: Args, now: Date = new D
 
   const results: BulkResult[] = [];
   const recorded: RecordedCard[] = [];
-  const held = await holdAll(userId, "archive_cards", board, cards.filter((card) => !card.archivedAt));
+  const keys = callKeys(args);
+  const held = await holdAll(userId, "archive_cards", board, cards.filter((card) => !card.archivedAt), keys);
   for (const card of cards) {
     const version = versionOf(board, card.id);
     if (card.archivedAt) {
@@ -991,7 +1057,8 @@ export async function archiveCards(userId: string, args: Args, now: Date = new D
     `Archived ${recorded.length} of ${cards.length} card${cards.length === 1 ? "" : "s"}` +
     (failed ? `; ${failed} failed (see results)` : "") +
     ". Archived cards are kept and can be restored.";
-  return finish(userId, "archive_cards", summary, recorded.length > 0, recorded, {
+  const undoable = held ? recorded : await earlierWrite(userId, "archive_cards", keys, (id) => board.versions.get(id), now);
+  return finish(userId, "archive_cards", summary, recorded.length > 0, undoable, {
     total: cards.length,
     archived: recorded.length,
     failed,
@@ -1042,8 +1109,9 @@ export async function restoreCards(userId: string, args: Args, now: Date = new D
 
   const results: BulkResult[] = [];
   const recorded: RecordedCard[] = [];
+  const keys = callKeys(args);
   const held = await holdAll(
-    userId, "restore_cards", board, plan.filter((p) => p.card.archivedAt && p.target).map((p) => p.card)
+    userId, "restore_cards", board, plan.filter((p) => p.card.archivedAt && p.target).map((p) => p.card), keys
   );
   for (const { card, target } of plan) {
     const version = versionOf(board, card.id);
@@ -1080,7 +1148,8 @@ export async function restoreCards(userId: string, args: Args, now: Date = new D
     `Restored ${recorded.length} of ${cards.length} card${cards.length === 1 ? "" : "s"}` +
     (failed ? `; ${failed} failed (see results)` : "") +
     (results.some((r) => r.ok && !r.changed) ? "; some were not archived" : "");
-  return finish(userId, "restore_cards", summary, recorded.length > 0, recorded, {
+  const undoable = held ? recorded : await earlierWrite(userId, "restore_cards", keys, (id) => board.versions.get(id), now);
+  return finish(userId, "restore_cards", summary, recorded.length > 0, undoable, {
     total: cards.length,
     restored: recorded.length,
     failed,
@@ -1170,7 +1239,7 @@ export async function editChecklist(userId: string, args: Args, now: Date = new 
     throw new ToolFailure("VALIDATION", "action must be one of: add, tick, untick, remove");
   }
 
-  const applied = await applyToCard(userId, "checklist", cardId, async (_board, card) => {
+  const applied = await applyToCard(userId, "checklist", cardId, args, now, async (_board, card) => {
     const list: ChecklistItem[] = Array.isArray(card.checklist) ? card.checklist : [];
 
     if (action === "add") {
@@ -1181,17 +1250,16 @@ export async function editChecklist(userId: string, args: Args, now: Date = new 
           throw new ToolFailure("VALIDATION", `A checklist item must be ${CHECKLIST_ITEM_MAX_LENGTH} characters or fewer`);
         }
       }
-      // Each add mints new item ids, so a retry would add the items twice. If
-      // the list already ends with exactly these items, in this order, and the
-      // card changed inside the retry window, this is the retry. When they are
-      // further up, the write records say whether this call put them there.
-      const tail = list.slice(Math.max(0, list.length - texts.length));
-      const atEnd = tail.length === texts.length && tail.every((item, i) => item.text === texts[i]);
-      const inList = texts.every((text) => list.some((item) => item.text === text));
+      // Each add mints new item ids, so a retry would add the items twice. When
+      // the items are already on the list, the write records say whether this
+      // same call put them there moments ago.
       const retryKey = additionKey(cardId, texts);
       if (
         args.allow_repeat !== true &&
-        (atEnd ? changedJustNow(card, now) : inList && (await addedJustNow(userId, "checklist", retryKey, now)))
+        texts.every((text) => countInChecklist(list, text) > 0) &&
+        (await addedJustNow(userId, "checklist", retryKey, now, (before) =>
+          texts.every((text) => countInChecklist(list, text) > countInChecklist(before.checklist, text))
+        ))
       ) {
         return {
           kind: "noop",
@@ -1199,6 +1267,7 @@ export async function editChecklist(userId: string, args: Args, now: Date = new 
             `The checklist on ${quote(card.title)} already has ${texts.length === 1 ? "that item" : "those items"}, ` +
             "added moments ago, so this call was taken for a retry. Nothing was added.",
           repeat: "To add the same items again on purpose, pass allow_repeat: true.",
+          retryKey,
         };
       }
       if (list.length + texts.length > CHECKLIST_MAX_ITEMS) {
@@ -1272,13 +1341,13 @@ export async function editChecklist(userId: string, args: Args, now: Date = new 
   });
 
   const list: ChecklistItem[] = Array.isArray(applied.card.checklist) ? applied.card.checklist : [];
-  const earlier = applied.recorded[0]?.before?.checklist;
-  return finish(userId, "checklist", applied.summary, applied.recorded.length > 0, applied.recorded, {
+  const earlier = applied.changed ? applied.recorded[0]?.before?.checklist : undefined;
+  return finish(userId, "checklist", applied.summary, applied.changed, applied.recorded, {
     ...repeatFields(applied),
     card: { id: applied.card.id, title: applied.card.title, version: applied.version },
     ...checklistReply(list, Array.isArray(earlier) ? earlier : null),
     now: now.toISOString(),
-  }, applied.held, applied.retryKey);
+  }, applied.held);
 }
 
 // ── Undo ───────────────────────────────────────────────────────────────────────

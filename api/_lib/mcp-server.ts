@@ -614,7 +614,7 @@ export const HOSTED_TOOLS: HostedToolDef[] = [
         allow_repeat: {
           type: "boolean",
           description:
-            "Only with append_notes. Set true to append text the notes already end with, when the user really " +
+            "Only with append_notes. Set true to append text that was appended moments ago, when the user really " +
             "wants it there twice.",
         },
         due_date: {

@@ -390,12 +390,14 @@ export function queryCards(board: BoardData, query: CardQuery, now: Date = new D
 /**
  * The comparator behind each sort. Every one ends on the id, so the order is
  * total: any two different cards have a definite order, and a place in the
- * list can be described by one card's sort fields alone.
+ * list can be described by one card's sort fields alone. `removed` gives a
+ * column that is no longer on the board the place it had.
  */
-export function cardOrder(board: BoardData, sort: CardSort): (a: Card, b: Card) => number {
+export function cardOrder(board: BoardData, sort: CardSort, removed?: { id: string; index: number }): (a: Card, b: Card) => number {
   const columnOrder = new Map(
     [...board.columns].sort((a, b) => a.order - b.order).map((col, index) => [col.id, index])
   );
+  if (removed && !columnOrder.has(removed.id)) columnOrder.set(removed.id, removed.index);
   const byId = (a: Card, b: Card) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   const byBoard = (a: Card, b: Card) => {
     const ca = columnOrder.get(a.column) ?? Number.MAX_SAFE_INTEGER;
@@ -444,12 +446,13 @@ export type PagePosition<R> = {
  * matter whether the card itself is still in the list or where it has gone.
  */
 export function cardPosition(board: BoardData, sort: CardSort): PagePosition<Card> {
-  const compare = cardOrder(board, sort);
+  const columnIds = [...board.columns].sort((a, b) => a.order - b.order).map((col) => col.id);
   const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
   return {
     of: (card) => ({
       id: card.id,
       c: card.column,
+      ...(columnIds.includes(card.column) ? { i: columnIds.indexOf(card.column) } : {}),
       s: card.swimlane ?? "work",
       o: card.order ?? 0,
       ...(card.dueDate ? { d: card.dueDate } : {}),
@@ -471,6 +474,9 @@ export function cardPosition(board: BoardData, sort: CardSort): PagePosition<Car
         updatedAt: str(p.u) ?? "",
         createdAt: str(p.n) ?? "",
       } as unknown as Card;
+      // If the column has been removed since, the ones after it moved up by one,
+      // so its old place is just before the column that now has its number.
+      const compare = cardOrder(board, sort, typeof p.i === "number" ? { id: p.c, index: p.i - 0.5 } : undefined);
       return (card) => compare(card, anchor) > 0;
     },
   };

@@ -105,6 +105,7 @@ What a cursor promises, and what it does not:
 - A card that is not changed between two calls is listed exactly once, whatever happens to the cards around it.
 - A card that is archived, completed or moved out of the list after it was listed is not listed again.
 - A card whose own position changes between two calls is listed where it now sits. Moved to a place further on, it turns up a second time. Moved or added to a place the reader has already passed, it is not listed in this pass. `sort: "touched"` orders by last change, so any edit moves a card to the far end of that list.
+- A column removed between two calls does not end the list early: reading goes on with the columns that came after it. The cards the web app moves out of that column count as moved.
 - For a complete list of a board that is changing, read to the end and then read again from the start.
 
 `total` is counted fresh on every call, so it goes down as cards are archived during a pass.
@@ -155,24 +156,28 @@ Every write applies when its tool is called. A reply looks like this.
 }
 ```
 
-When the board already matches the request, nothing is written. The reply then has `changed: false` and `undo_token: null`.
+When the board already matches the request, nothing is written. The reply then has `changed: false` and `undo_token: null`, unless the call is a [retry](#retries).
 
 ### Retries
 
-A client that times out can send the same call again straight away and the write is not applied twice. How that holds depends on the kind of write.
+A client that times out can send the same call again straight away and the write is not applied twice, unless the call has `allow_repeat: true`. How that holds depends on the kind of write.
 
-Writes that set a value are safe to repeat at any time, because the second call finds the value already set and changes nothing. That covers moving a card to the column it is in, completing a done card, archiving an archived card, restoring a card that is on the board, ticking a ticked item, and setting a title, notes, due date, tags, blocked reason or swimlane to what it already is.
+Writes that set a value are safe to repeat straight away, because the second call finds the value already set and changes nothing. That covers moving a card to the column it is in, completing a done card, archiving an archived card, restoring a card that is on the board, ticking a ticked item, and setting a title, notes, due date, tags, blocked reason or swimlane to what it already is.
+
+That holds only while nothing else has changed the card. If someone edits the notes after the first call and the same call is then sent again, it sets the notes back and replaces their edit, and the same goes for a move or any other value. The server cannot tell a late retry from a new request. When time has passed or someone else may be working on the card, read it before repeating the call. A repeat that did replace something returns `changed: true` and an `undo_token`, which puts it back.
 
 Writes that add something cannot work that way, since adding twice is a valid thing to ask for. For these the server takes an identical call for a retry for a short time only, and after that it adds again.
 
 | Write | Taken for a retry when | To do it again on purpose |
 |-------|------------------------|---------------------------|
 | `focusboard_add_card` | The same details arrive within two minutes and the first card is still on the board, in the same column, with the same title, swimlane, due date, tags and notes | Pass a new `idempotency_key` |
-| `focusboard_update_card` with `append_notes` | The notes already end with exactly that text and the card last changed within two minutes, or the same call added it further up within two minutes | Pass `allow_repeat: true` |
-| `focusboard_checklist` with `action: "add"` | The checklist already ends with exactly those items, in that order, and the card last changed within two minutes, or the same call added them further up within two minutes | Pass `allow_repeat: true` |
+| `focusboard_update_card` with `append_notes` | The same text was appended to that card through this server within two minutes and is still in the notes | Pass `allow_repeat: true` |
+| `focusboard_checklist` with `action: "add"` | The same items, in the same order, were added to that card through this server within two minutes and are still on the list | Pass `allow_repeat: true` |
 | `focusboard_capture`, `focusboard_capture_actions` | The same text arrives within ten minutes of the first capture | Pass a new `idempotency_key` |
 
-A card write taken for a retry returns `changed: false` and `deduplicated: true`, and a note saying how to repeat it on purpose. For an add it also returns the first card, with a fresh `undo_token` as long as nothing has written to that card since. For `append_notes` and a checklist add it returns `undo_token: null`: the token from the first reply is the one that undoes the change. A capture taken for a retry returns the first capture's id with `duplicate: true`.
+A card write taken for a retry returns `changed: false` and `deduplicated: true`, and a note saying how to repeat it on purpose. For an add it also returns the first card, with a fresh `undo_token` as long as nothing has written to that card since. A capture taken for a retry returns the first capture's id with `duplicate: true`.
+
+The first reply may have been lost along with its `undo_token`, so a retry of any card write gets a token of its own. It is given when the arguments are exactly the same, the first call was applied within two minutes and nothing has written to its cards since. The reply has `changed: false`, and the token reverses the first call. Otherwise a call that changes nothing returns `undo_token: null`.
 
 Outside those windows the same call adds a second time. An assistant that cannot tell whether an earlier call landed, and is past the window, should read the card or the inbox before sending it again.
 
@@ -184,7 +189,7 @@ Removing a checklist item twice is not applied twice either. The second call fin
 
 A capture is refused with `INTERNAL` and "Nothing was saved" when the server cannot check for an earlier copy of the same text. Sending it again is safe.
 
-A retry is still recognised when another write to the card came after the first attempt. If the text is on the card but no longer at the end, the server looks in its write records for the same addition within the last two minutes. An addition that has been undone does not count, and neither does one that failed, so adding it again works.
+A retry is still recognised when another write to the card came after the first attempt. When the text is already on the card, wherever it sits, the server looks in its write records for the same addition within the last two minutes. The record is stored before the card is changed, so a retry is recognised even if the first call was cut off before it finished. An addition that has been undone does not count, and neither does one that failed, so adding it again works. Words that were on the card before, or that someone typed, do not count either: they are added again as asked.
 
 ### Two devices at once
 

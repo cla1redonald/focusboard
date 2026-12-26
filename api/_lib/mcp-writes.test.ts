@@ -549,12 +549,16 @@ describe("focusboard_update_card", () => {
 
     expect(first.body.changed).toBe(true);
     expect(retry.isError).toBe(false);
-    expect(retry.body).toMatchObject({ ok: true, changed: false, deduplicated: true, undo_token: null });
+    expect(retry.body).toMatchObject({ ok: true, changed: false, deduplicated: true });
     expect(retry.body.summary).toContain("already end");
     expect(retry.body.note).toContain("allow_repeat");
     expect(stored("a").card.notes).toBe("First thoughts.\n\nCalled the supplier, waiting.");
     expect(stored("a").version).toBe(2);
-    expect(records()).toHaveLength(1);
+    // The retry has a token of its own, in case the first reply never arrived.
+    expect(records()).toHaveLength(2);
+    expect(retry.body.undo_token).not.toBe(first.body.undo_token);
+    await tool("focusboard_undo", { undo_token: retry.body.undo_token });
+    expect(stored("a").card.notes).toBe("First thoughts.");
   });
 
   it("the first note on a card is also appended once", async () => {
@@ -593,9 +597,10 @@ describe("focusboard_update_card", () => {
     expect(onPurpose.body.changed).toBe(true);
     expect(stored("a").card.notes).toBe("First thoughts.\n\nNo answer.\n\nNo answer.");
 
-    // Age the card's last change past the window: the same line is a new entry.
+    // Age the card's last change, and the records of these writes, past the window: the same line is a new entry.
     const row = fakeDb.table("cards")[0]!;
     row.card_json = { ...(row.card_json as Row), updatedAt: new Date(Date.now() - ADD_RETRY_WINDOW_MS - 1000).toISOString() };
+    for (const r of records()) r.created_at = new Date(Date.now() - ADD_RETRY_WINDOW_MS - 1000).toISOString();
     const later = await tool("focusboard_update_card", args);
     expect(later.body.changed).toBe(true);
     expect(stored("a").card.notes).toBe("First thoughts.\n\nNo answer.\n\nNo answer.\n\nNo answer.");
@@ -785,7 +790,8 @@ describe("focusboard_checklist", () => {
       const retry = await tool("focusboard_checklist", args);
       expect(first.body.changed).toBe(true);
       expect(retry.isError).toBe(false);
-      expect(retry.body).toMatchObject({ ok: true, changed: false, deduplicated: true, undo_token: null });
+      expect(retry.body).toMatchObject({ ok: true, changed: false, deduplicated: true });
+      expect(retry.body.undo_token).toMatch(/^fbu_/);
       expect(retry.body.note).toContain("allow_repeat");
       // The retry still returns the checklist, so the caller has the item ids.
       expect(retry.body.checklist).toHaveLength(size);
@@ -813,6 +819,7 @@ describe("focusboard_checklist", () => {
 
     const row = fakeDb.table("cards")[0]!;
     row.card_json = { ...(row.card_json as Row), updatedAt: new Date(Date.now() - ADD_RETRY_WINDOW_MS - 1000).toISOString() };
+    for (const r of records()) r.created_at = new Date(Date.now() - ADD_RETRY_WINDOW_MS - 1000).toISOString();
     const later = await tool("focusboard_checklist", args);
     expect(later.body.changed).toBe(true);
     expect(list().filter((i) => i.text === "Spare key")).toHaveLength(3);
@@ -1304,7 +1311,7 @@ describe("write records", () => {
     expect(JSON.stringify(records())).not.toContain(tail);
     const mine = records().find((r) => !["old-b", "live-a"].includes(r.id as string))!;
     expect(mine.user_id).toBe(USER_A);
-    expect(mine.tool).toBe("applied:move_card");
+    expect(mine.tool).toMatch(/^applied:move_card:[0-9a-f]{32}$/);
     expect(mine.token_hash).toBe(`w:${sha(tail)}`);
     expect(Date.parse(mine.expires_at as string)).toBeGreaterThan(Date.now() + (UNDO_TTL_SECONDS - 60) * 1000);
   });
@@ -1463,6 +1470,7 @@ describe("a card completed through MCP shows up in the reviews", () => {
     seed(makeCard("a", { column: "backlog" }), makeCard("b", { column: "backlog" }));
     await tool("focusboard_move_card", { card_id: "a", column: "doing" });
     await tool("focusboard_move_cards", { moves: [{ card_id: "b", column: "doing" }] });
+    expect([stored("a").card.column, stored("b").card.column]).toEqual(["doing", "doing"]);
     expect("completedAt" in stored("a").card).toBe(false);
     expect("completedAt" in stored("b").card).toBe(false);
     expect((await tool("focusboard_week")).body.data.completedCount).toBe(0);

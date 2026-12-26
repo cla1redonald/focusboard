@@ -149,12 +149,18 @@ export type RecordedCard = {
 export type WriteRecord = {
   v: 1;
   op: string;
+  /** Names the exact call, arguments included, so a retry of it can be recognised. */
+  call?: string;
   cards: RecordedCard[];
   /** What the write returned, replayed to a caller that still calls focusboard_confirm. */
   reply: Record<string, unknown>;
   /** Set once the write has been undone. */
   undone?: Record<string, unknown>;
 };
+
+function recordTool(op: string, retryKey?: string): string {
+  return `applied:${op}${retryKey ? `:${retryKey}` : ""}`;
+}
 
 function recordHash(secret: string): string {
   return "w:" + createHash("sha256").update(secret).digest("hex");
@@ -173,12 +179,14 @@ export type SavedRecord = { rowId: string; undoToken: string; confirmToken: stri
 /**
  * Store a write record. Returns its id and tokens, or null if it could not be
  * stored. A write that changes an existing card saves its record first, so the
- * card as it was is safe before anything replaces it.
+ * card as it was is safe before anything replaces it. `retryKey` goes on the
+ * end of the tool name, where recentWrites looks for it.
  */
 export async function saveWriteRecord(
   userId: string,
   record: WriteRecord,
-  summary: string
+  summary: string,
+  retryKey?: string
 ): Promise<SavedRecord | null> {
   const secret = randomBytes(32).toString("base64url");
   const rowId = randomUUID();
@@ -190,7 +198,7 @@ export async function saveWriteRecord(
         id: rowId,
         user_id: userId,
         token_hash: recordHash(secret),
-        tool: `applied:${record.op}`,
+        tool: recordTool(record.op, retryKey),
         args: record,
         preview: summary.slice(0, 2000) || record.op,
         expires_at: new Date(now + UNDO_TTL_SECONDS * 1000).toISOString(),
@@ -221,8 +229,6 @@ export async function saveWriteRecord(
 /**
  * Rewrite a record saved before its write: with the card as it now stands when
  * the write has to be planned again, and with the reply once it has landed.
- * `retryKey` goes on the end of the tool name, only after the write landed, so
- * additionSavedSince never matches a write that failed.
  */
 export async function updateWriteRecord(
   userId: string,
@@ -234,7 +240,7 @@ export async function updateWriteRecord(
   const { error } = await client()
     .from("mcp_confirmations")
     .update({
-      tool: `applied:${record.op}${retryKey ? `:${retryKey}` : ""}`,
+      tool: recordTool(record.op, retryKey),
       args: record,
       preview: summary.slice(0, 2000) || record.op,
     })
@@ -250,26 +256,31 @@ export async function dropWriteRecord(userId: string, rowId: string): Promise<vo
   if (error) console.error("Write record delete error:", error.message);
 }
 
-/** True when this user made the same addition at or after `sinceIso` and has not undone it. */
-export async function additionSavedSince(
+/**
+ * This user's records with this key, made at or after `sinceIso` and not
+ * undone, newest first. A record is saved before its write, so one being here
+ * does not prove that the write landed. The caller has to check that.
+ */
+export async function recentWrites(
   userId: string,
   op: string,
   retryKey: string,
   sinceIso: string
-): Promise<boolean> {
+): Promise<WriteRecord[]> {
   const { data, error } = await client()
     .from("mcp_confirmations")
-    .select("id")
+    .select("args")
     .eq("user_id", userId)
-    .eq("tool", `applied:${op}:${retryKey}`)
+    .eq("tool", recordTool(op, retryKey))
     .is("used_at", null)
     .gte("created_at", sinceIso)
-    .limit(1);
+    .order("created_at", { ascending: false })
+    .limit(5);
   if (error) {
     console.error("Write record look-up error:", error.message);
     throw new Error("Failed to look up earlier writes");
   }
-  return ((data as unknown[] | null) ?? []).length > 0;
+  return ((data as { args: WriteRecord }[] | null) ?? []).map((r) => r.args);
 }
 
 export type StoredRecord = {

@@ -605,6 +605,7 @@ describe("POST /api/mcp: capture tools", () => {
     const retry = await callTool(app, auth, "focusboard_capture", { content: "Order the cake" });
     expect(retry.body.data).toMatchObject({ duplicate: true, captureId: first.body.data.captureId });
     const retryBatch = await callTool(app, auth, "focusboard_capture_actions", { items: ["Buy candles", "Send invites"] });
+    expect(retryBatch.body.data.results).toHaveLength(2);
     expect(retryBatch.body.data.results.every((r: { duplicate?: boolean }) => r.duplicate === true)).toBe(true);
     expect(captured()).toHaveLength(3);
 
@@ -653,6 +654,7 @@ describe("POST /api/mcp: capture tools", () => {
     const retry = await callTool(app, auth, "focusboard_capture_actions", { items });
     expect(retry.isError).toBe(false);
     expect(captured()).toHaveLength(2);
+    expect(retry.body.data.results).toHaveLength(2);
     expect(retry.body.data.results.every((r: { duplicate?: boolean }) => r.duplicate === true)).toBe(true);
   });
 
