@@ -573,3 +573,22 @@ describe("cuts after secrets are removed", () => {
     expect(result.suggestions[0].notes).toMatch(/^b{480} ?\u2026$/);
   });
 });
+
+// From the final review of pull request 98. 2026-12-26 is a Saturday.
+describe("the right weekday in the wrong week", () => {
+  const confidence = (text: string, dueDate: string) =>
+    doubtWeekdayDates([{ id: "s1", title: "Call the plumber", confidence: 0.9, parsed: true, dueDate }], text, TODAY)[0].confidence;
+
+  it("holds a date that is not the first such day after today", () => {
+    expect(confidence("send it by Friday", "2027-01-01")).toBe(0.9);
+    expect(confidence("send it by Friday", "2027-01-08")).toBe(0.5);
+    expect(confidence("send it by Friday", "2026-12-25")).toBe(0.5);
+    expect(confidence("send it by Friday", "2027-12-31")).toBe(0.5);
+  });
+
+  it("reads today's own weekday name as a week from today, and still clears a date the text writes out", () => {
+    expect(confidence("send it by Saturday", "2027-01-02")).toBe(0.9);
+    expect(confidence("send it by Saturday", "2027-01-09")).toBe(0.5);
+    expect(confidence("send it by Friday 8 January", "2027-01-08")).toBe(0.9);
+  });
+});

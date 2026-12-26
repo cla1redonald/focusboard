@@ -470,6 +470,20 @@ describe("fixes after live testing", () => {
     expect(capture().status).toBe("dismissed");
   });
 
+  it("adds nothing when she dismisses the capture while the board is being read", async () => {
+    setMode("add");
+    mockCreate.mockResolvedValue(modelReply([{ title: "Book the boiler service" }]));
+    // The first read of cards is the repeat check, the second is for the order.
+    db.beforeNext("cards", "select", () => undefined);
+    db.beforeNext("cards", "select", () => {
+      capture().status = "dismissed";
+    });
+    const res = await run();
+    expect(addCalls()).toHaveLength(0);
+    expect(res.body.status).toBe("unchanged");
+    expect(capture().status).toBe("dismissed");
+  });
+
   it("answers 404, not 500, for an id that is not an id", async () => {
     db.failOnce("capture_queue", "update", { code: "22P02", message: 'invalid input syntax for type uuid: "not-a-uuid"' });
     const res = await run({ capture_id: "not-a-uuid" });

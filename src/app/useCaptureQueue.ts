@@ -142,9 +142,12 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
   // Open captures the server has beyond the page that is loaded. Worked out at
   // fetch time, so deciding or dismissing a loaded capture cannot inflate it.
   const [notLoaded, setNotLoaded] = React.useState(0);
+  // The same for the added-for-you and expired captures beyond the newest ones.
+  const [olderNotLoaded, setOlderNotLoaded] = React.useState(0);
   const [loading, setLoading] = React.useState(false);
   const [loadError, setLoadError] = React.useState(false);
   const [limit, setLimit] = React.useState(CAPTURE_PAGE_SIZE);
+  const [recentLimit, setRecentLimit] = React.useState(RECENT_LIMIT);
   const [nowMs, setNowMs] = React.useState(() => now());
 
   // The latest rows, readable from callbacks without re-creating them.
@@ -167,7 +170,10 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
   // while a fetch is running), and the answer to the older one must not
   // replace the answer to the newer one.
   const fetchSeq = React.useRef(0);
-  const notLoadedRef = React.useRef(0);
+  // The number of the last fetch started before a write to a capture landed.
+  // That fetch, and any before it, may have read the row as it was.
+  const landed = React.useRef(new Map<string, number>());
+  const beyondPage = React.useRef(false);
 
   React.useEffect(() => {
     session.current += 1;
@@ -178,11 +184,14 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
     itemsRef.current = [];
     setItems([]);
     setNotLoaded(0);
-    notLoadedRef.current = 0;
+    beyondPage.current = false;
+    setOlderNotLoaded(0);
+    landed.current = new Map();
     // A fetch for the earlier account will never report back.
     setLoading(false);
     setLoadError(false);
     setLimit(CAPTURE_PAGE_SIZE);
+    setRecentLimit(RECENT_LIMIT);
     setNowMs(nowRef.current());
   }, [userId, client]);
 
@@ -209,11 +218,11 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
           .range(0, limit - 1),
         client
           .from("capture_queue")
-          .select("*")
+          .select("*", { count: "exact" })
           .eq("user_id", userId)
           .in("status", ["auto_added", "expired"])
           .order("created_at", { ascending: false })
-          .limit(RECENT_LIMIT),
+          .limit(recentLimit),
       ]);
       if (stale()) return;
       if (open.error) {
@@ -231,7 +240,8 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
       // snoozed capture is not waiting, so ask how many are not. If that
       // count fails the badge reads a little high, which is the safe side.
       let beyond = typeof open.count === "number" ? Math.max(0, open.count - openRows.length) : 0;
-      if (beyond > 0) {
+      const anyBeyond = beyond > 0;
+      if (anyBeyond) {
         const at = nowRef.current();
         const visible = await client
           .from("capture_queue")
@@ -250,7 +260,7 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
       const local = new Map(itemsRef.current.map((item) => [item.id, item]));
       const merged: CaptureQueueItem[] = [];
       for (const row of fresh) {
-        if (!inFlight.current.has(row.id)) {
+        if (!inFlight.current.has(row.id) && (landed.current.get(row.id) ?? 0) < seq) {
           merged.push(row);
           continue;
         }
@@ -259,7 +269,10 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
       }
       setRows(() => merged);
       setNotLoaded(beyond);
-      notLoadedRef.current = beyond;
+      beyondPage.current = anyBeyond;
+      if (!other.error) {
+        setOlderNotLoaded(typeof other.count === "number" ? Math.max(0, other.count - otherRows.length) : 0);
+      }
       setNowMs(nowRef.current());
     } catch {
       if (!stale()) setLoadError(true);
@@ -267,12 +280,12 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
       // A newer fetch for the same account clears the flag when it answers.
       if (!stale()) setLoading(false);
     }
-  }, [client, userId, limit, setRows]);
+  }, [client, userId, limit, recentLimit, setRows]);
 
   // The count of captures beyond the loaded page is worked out when the list is
   // fetched, and time changes it: a snooze on one of them ends. While there are
-  // any, each tick fetches again. Read through refs so the tick does not
-  // restart every time the list changes.
+  // any, snoozed or not, each tick fetches again. Read through refs so the tick
+  // does not restart every time the list changes.
   const fetchRef = React.useRef(fetchItems);
   React.useEffect(() => {
     fetchRef.current = fetchItems;
@@ -280,7 +293,7 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
   React.useEffect(() => {
     if (!client || !userId) return;
     const interval = window.setInterval(() => {
-      if (notLoadedRef.current > 0) void fetchRef.current();
+      if (beyondPage.current) void fetchRef.current();
     }, TICK_MS);
     return () => window.clearInterval(interval);
   }, [client, userId]);
@@ -388,6 +401,7 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
             return { ok: false, reason: "error" };
           }
           if (data) {
+            landed.current.set(captureId, fetchSeq.current);
             putLocal(data);
             return { ok: true };
           }
@@ -626,8 +640,10 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
         // in the set after an error, the item could never expire in this tab.
         expiryAsked.current.delete(item.id);
         if (error) return;
-        if (data) putLocal(data);
-        else void fetchItems();
+        if (data) {
+          landed.current.set(item.id, fetchSeq.current);
+          putLocal(data);
+        } else void fetchItems();
       });
     }
   }, [client, userId, retention, nowMs, items, enqueue, putLocal, fetchItems]);
@@ -660,6 +676,7 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
   );
 
   const loadMore = React.useCallback(() => setLimit((prev) => prev + CAPTURE_PAGE_SIZE), []);
+  const loadOlder = React.useCallback(() => setRecentLimit((prev) => prev + CAPTURE_PAGE_SIZE), []);
 
   return {
     items,
@@ -668,6 +685,7 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
     expiredItems,
     waitingCount,
     notLoaded,
+    olderNotLoaded,
     nowMs,
     loading,
     loadError,
@@ -675,6 +693,7 @@ export function useCaptureQueue(userId: string | null, options: Options = {}) {
     settings,
     fetchItems,
     loadMore,
+    loadOlder,
     decide,
     dismissCapture,
     dismissMatching,

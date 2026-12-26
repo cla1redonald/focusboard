@@ -271,7 +271,8 @@ const PLACES_WEEKDAY = [
  *   - the text gives that date itself ("27 December", "2026-12-27"), or
  *   - the text writes out no other date, nothing in it can move the week
  *     (SHIFTS_WEEK) or place the weekday (PLACES_WEEKDAY), and it is the "today" or
- *     "tomorrow" the text names, or falls on a weekday the text names.
+ *     "tomorrow" the text names, or is the first day after today with a name the
+ *     text gives (what the prompt asks for: a Friday two weeks on is a wrong sum).
  * "sat", "sun" and "wed" may not be days, so one of them vouches for a date only
  * when the text names no other weekday: in "we sat down, send it by Friday" a
  * Saturday is a wrong sum. Everything else is marked unsure with its date kept
@@ -293,7 +294,9 @@ export function doubtWeekdayDates(suggestions: ParsedCaptureCard[], text: string
     if (!suggestion.dueDate) return suggestion;
     const due = new Date(`${suggestion.dueDate}T00:00:00Z`);
     if (written.has(suggestion.dueDate.slice(5, 10))) return suggestion;
-    if (!otherWeek && (relative.includes(due.getTime()) || vouched.includes(due.getUTCDay()))) return suggestion;
+    const daysAhead = (due.getTime() - start) / 86_400_000;
+    const firstNamed = daysAhead >= 1 && daysAhead <= 7 && vouched.includes(due.getUTCDay());
+    if (!otherWeek && (relative.includes(due.getTime()) || firstNamed)) return suggestion;
     return { ...suggestion, confidence: Math.min(suggestion.confidence, 0.5) };
   });
 }

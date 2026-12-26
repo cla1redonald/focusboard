@@ -39,6 +39,7 @@ describe("a secret name inside the value of a harmless one", () => {
     ["a word that names a secret in a sentence", `secret: PWD=${plain}`, `secret: PWD=${NOTE}`],
     ["the same, after 'is'", `the token is PWD=${plain}`, `the token is PWD=${NOTE}`],
     ["a command line option", `run --db-password=${plain}`, `run --db-password=${NOTE}`],
+    ["a name run together", `run PGPASSWORD=${plain}`, `run PGPASSWORD=${NOTE}`],
     ["a name that starts with a digit", `2FA_SECRET=${plain}`, `2FA_SECRET=${NOTE}`],
   ])("is found after %s", (_what, input, expected) => {
     expect(redactSecrets(input)).toEqual({ text: expected, removed: 1 });
@@ -293,5 +294,22 @@ describe("on 10,000 crafted characters", () => {
       run(input);
       expect(cpuMs() - before).toBeLessThan(250);
     }
+  });
+});
+
+// From the final review of pull request 98.
+describe("very long labelled secrets", () => {
+  it("removes a quoted value with spaces that is longer than 200 characters", () => {
+    const phrase = "maple river ".repeat(40).trim();
+    expect(redactSecrets(`passphrase: "${phrase}" then call Sam`)).toEqual({
+      text: `passphrase: ${NOTE} then call Sam`,
+      removed: 1,
+    });
+    expect(redactAndCut(`${"word ".repeat(1990)}passphrase: "${phrase}" then call Sam`, 10_000).text).not.toMatch(/maple|river/);
+  });
+
+  it("removes the whole of a header or bearer token longer than 10,000 characters", () => {
+    expect(redactSecrets(`Authorization: Basic ${part(20_000)} end`).text).toBe(`Authorization: Basic ${NOTE} end`);
+    expect(redactSecrets(`curl -H "Bearer ${part(20_000)}" end`).text).toBe(`curl -H "Bearer ${NOTE}" end`);
   });
 });

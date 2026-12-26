@@ -174,8 +174,9 @@ kept: 7, 14, 30 or 90 days, or until you decide. The default is 30 days.
   30 day default.
 - Expired items are not deleted. They get the status `expired`, sit under
   "Expired" in the inbox, and have a Restore button. Restoring puts the item
-  back in the review list and restarts its clock. The inbox loads the 50 most
-  recent expired and added-for-you items; older ones stay in the database.
+  back in the review list and restarts its clock. The inbox loads the 50
+  newest expired and added-for-you captures. When there are more, a "Load older"
+  row at the end of the inbox brings them in.
 
 ### Ignore list
 
@@ -260,7 +261,8 @@ the next 21 days to read from, because given the date alone it worked out "by
 Friday" as a Thursday. The server also checks the answer. When the text holds
 a word that may be a weekday, a due date stays clear only if the text gives
 that date itself ("27 December", "2026-12-27"), or it is the "today" or
-"tomorrow" the text names, or it falls on a weekday the text names. Any other
+"tomorrow" the text names, or it is the first day after today with a weekday
+name the text gives. A Friday two weeks away is held for "by Friday". Any other
 date is kept for you to see, but the suggestion is marked unsure, so Add when
 clear never puts it on the board.
 
@@ -293,7 +295,8 @@ Friday.
 ### Known limits
 
 - A capture is handed to the AI by one call made after it is stored. That call
-  is tried twice. If both fail the capture stays in the inbox as "still being
+  is tried twice, and a try that has no answer after a minute counts as failed. If
+  both fail the capture stays in the inbox as "still being
   read", and after one minute the inbox shows its original text for you to
   decide on. It is read by the AI later only if the same message is sent again
   (two minutes or more after the first), or if the run that had claimed it
@@ -323,8 +326,9 @@ Friday.
   a password holding "/" or "@" inside an address, can be missed or only partly
   removed. A setting name longer than 81 characters is not recognised, nor is
   one in square brackets (`[API_TOKEN]: ...`).
-- The weekday check cannot tell this Friday from the Friday after when the text
-  says only "Friday". It reads a written date only when the month is a word or
+- The weekday check takes a plain "Friday" to mean the first one after today. If
+  the writer meant the one after, the date is a week early and is not held. It
+  reads a written date only when the month is a word or
   the date is in the form 2026-12-27. So "Tuesday 5/1", "Tuesday the 5th" and
   "Tuesday 5th of January" are always held, even when the date chosen is right.
 - A browser tab still running the version from before this change keeps its

@@ -1008,6 +1008,7 @@ function AppContent() {
               expiredItems={capture.expiredItems}
               waitingCount={capture.waitingCount}
               notLoaded={capture.notLoaded}
+              olderNotLoaded={capture.olderNotLoaded}
               nowMs={capture.nowMs}
               loadError={capture.loadError}
               columns={state.columns}
@@ -1023,6 +1024,7 @@ function AppContent() {
               onRestore={handleRestoreCapture}
               onIgnore={handleIgnoreCapture}
               onLoadMore={loadMoreCaptures}
+              onLoadOlder={capture.loadOlder}
               onOpenCard={handleOpenCaptureCard}
               onOpenSettings={() => {
                 setCaptureInboxOpen(false);

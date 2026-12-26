@@ -5,8 +5,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
  *
  * The hand-off is one HTTP call made after the response has gone. If it is
  * lost, the capture sits in the inbox unread, so:
- *   - an error answer counts as a failure, not only a thrown error, and the
- *     call is made once more;
+ *   - an error answer, or none within SEND_TIMEOUT_MS, counts as a failure, not
+ *     only a thrown error, and the call is made once more;
  *   - a repeat of a message whose first copy is still waiting after
  *     STUCK_AFTER_MS hands that copy over again (see stuckCapture).
  * Processing claims a capture before it reads it, so a second hand-off for
@@ -16,6 +16,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 /** A capture still unread after this long was not picked up by its first hand-off. */
 export const STUCK_AFTER_MS = 2 * 60_000;
 const RETRY_AFTER_MS = 500;
+/** Far longer than reading a capture takes (seconds), so only a call that has stalled is given up on. */
+const SEND_TIMEOUT_MS = 60_000;
 
 export interface ProcessRequest {
   capture_id: string;
@@ -30,6 +32,7 @@ async function send(url: string, body: ProcessRequest): Promise<string | null> {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     });
     return res && res.ok === false ? `status ${res.status}` : null;
   } catch (err) {

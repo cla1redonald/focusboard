@@ -42,6 +42,8 @@ type Props = {
   waitingCount: number;
   /** Open captures on the server that are not loaded yet. */
   notLoaded: number;
+  /** Added-for-you and expired captures on the server that are not loaded yet. */
+  olderNotLoaded: number;
   nowMs: number;
   loadError?: boolean;
   columns: Column[];
@@ -60,6 +62,7 @@ type Props = {
   /** "Ignore things like this": adds a rule for the item's sender or channel. */
   onIgnore: (item: CaptureQueueItem) => void;
   onLoadMore: () => void;
+  onLoadOlder: () => void;
   onOpenCard?: (cardId: string) => void;
   onOpenSettings?: () => void;
 };
@@ -289,7 +292,8 @@ function SuggestionRow({
   }
 
   const repeat = suggestion.possibleRepeat;
-  const repeatName = repeat ? repeatTitle?.(repeat) : undefined;
+  // The old extractor stored the matching card's title itself.
+  const repeatName = repeat ? repeatTitle?.(repeat) : suggestion.duplicateOf;
   const columnTitle = knownColumn(suggestion.suggestedColumn)
     ? columns.find((c) => c.id === suggestion.suggestedColumn)?.title
     : undefined;
@@ -567,11 +571,13 @@ export function CaptureInbox(props: Props) {
     expiredItems,
     waitingCount,
     notLoaded,
+    olderNotLoaded,
     nowMs,
     loadError,
     onClose,
     onRestore,
     onLoadMore,
+    onLoadOlder,
     onOpenCard,
     onOpenSettings,
   } = props;
@@ -750,6 +756,17 @@ export function CaptureInbox(props: Props) {
                   })}
                 </div>
               )}
+            </div>
+          )}
+
+          {olderNotLoaded > 0 && (
+            <div className="mt-2 flex items-center justify-between rounded-xl border border-dashed border-gray-200 dark:border-gray-700 px-3 py-2">
+              <span className="text-xs text-gray-500 dark:text-gray-400">
+                {olderNotLoaded} older added or expired capture{olderNotLoaded === 1 ? "" : "s"} not loaded
+              </span>
+              <button type="button" onClick={onLoadOlder} className={smallButton}>
+                Load older
+              </button>
             </div>
           )}
         </div>

@@ -218,7 +218,7 @@ function cleanPreparsed(card: ParsedCaptureCard): ParsedCaptureCard {
   const out: ParsedCaptureCard = { ...card, title: text(card.title) || "Captured item" };
   if (typeof card.notes === "string") out.notes = text(card.notes);
   if (typeof card.suggestedColumn === "string") out.suggestedColumn = text(card.suggestedColumn);
-  if (Array.isArray(card.tags)) out.tags = card.tags.filter((t) => typeof t === "string").map(storableText);
+  if (Array.isArray(card.tags)) out.tags = card.tags.filter((t) => typeof t === "string").map(text);
   return out;
 }
 
@@ -417,6 +417,7 @@ export async function expireDue(
   nowMs: number
 ): Promise<string[]> {
   if (settings.retentionDays <= 0) return [];
+  const cutoff = new Date(nowMs - settings.retentionDays * 86_400_000).toISOString();
   const { data, error } = await supabase
     .from("capture_queue")
     .select("id, status, raw_content, raw_metadata, parsed_cards, created_at, snoozed_until, first_shown_at")
@@ -425,7 +426,10 @@ export async function expireDue(
     .not("first_shown_at", "is", null)
     // Nothing shown more recently than the period can be due, and the oldest
     // come first, so a long inbox of recent items cannot crowd out what is due.
-    .lte("first_shown_at", new Date(nowMs - settings.retentionDays * 86_400_000).toISOString())
+    .lte("first_shown_at", cutoff)
+    // The same for a snooze, which pushes the clock back: rows still held by one
+    // must not fill the page in front of a row that is due.
+    .or(`snoozed_until.is.null,snoozed_until.lte.${cutoff}`)
     .order("first_shown_at", { ascending: true })
     .limit(500);
   if (error) {

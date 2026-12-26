@@ -51,6 +51,7 @@ function setup(items: CaptureQueueItem[], extra: Partial<React.ComponentProps<ty
     onRestore: vi.fn(),
     onIgnore: vi.fn(),
     onLoadMore: vi.fn(),
+    onLoadOlder: vi.fn(),
     onOpenCard: vi.fn(),
     onOpenSettings: vi.fn(),
   };
@@ -62,6 +63,7 @@ function setup(items: CaptureQueueItem[], extra: Partial<React.ComponentProps<ty
       expiredItems={items.filter((i) => i.status === "expired")}
       waitingCount={countWaiting(open, NOW)}
       notLoaded={0}
+      olderNotLoaded={0}
       nowMs={NOW}
       columns={DEFAULT_COLUMNS}
       tags={tags}
@@ -242,6 +244,11 @@ describe("CaptureInbox", () => {
       expect(screen.getByText("Possible repeat of a card: Send agenda to venue")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: 'Add "Send the agenda" to the board' })).toBeInTheDocument();
       expect(screen.getByRole("button", { name: 'Dismiss "Send the agenda"' })).toBeInTheDocument();
+    });
+
+    it("names the card on a warning stored before this version", () => {
+      setup([makeItem({ parsed_cards: [{ id: "s1", title: "Send the agenda", confidence: 0.9, duplicateOf: "Send agenda to venue" }] })]);
+      expect(screen.getByText("Possible repeat of a card: Send agenda to venue")).toBeInTheDocument();
     });
 
     it("marks a repeat of another capture", () => {
@@ -456,6 +463,13 @@ describe("CaptureInbox", () => {
       await user.click(screen.getByRole("button", { name: /Expired \(1\)/ }));
       await user.click(screen.getByRole("button", { name: 'Restore "Send the agenda"' }));
       expect(onRestore).toHaveBeenCalledWith("cap-1");
+    });
+
+    it("offers the older added and expired captures that are not loaded", async () => {
+      const { onLoadOlder, user } = setup([makeItem()], { olderNotLoaded: 3 });
+      expect(screen.getByText("3 older added or expired captures not loaded")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Load older" }));
+      expect(onLoadOlder).toHaveBeenCalledTimes(1);
     });
 
     it("has no way to delete a capture", () => {

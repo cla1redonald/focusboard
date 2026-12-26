@@ -1177,6 +1177,108 @@ describe("fixes after review", () => {
   });
 });
 
+describe("fixes from the final review", () => {
+  it("does not bring back a capture dismissed while an older read was on its way", async () => {
+    db.seed("capture_queue", [capture("a"), capture("b")]);
+    const client = db.client() as unknown as CaptureClient;
+    // Holds one answer back after the rows have been read, as a slow network would.
+    let holdNext = false;
+    let release: () => void = () => undefined;
+    const slow = {
+      from: (table: string) => {
+        const query = client.from(table) as unknown as { select: (...args: unknown[]) => PromiseLike<unknown> };
+        const select = query.select.bind(query);
+        query.select = (...args: unknown[]) => {
+          const built = select(...args);
+          if (!holdNext) return built;
+          holdNext = false;
+          const then = built.then.bind(built);
+          const gate = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          built.then = ((ok: (value: unknown) => unknown, bad: (reason: unknown) => unknown) =>
+            then(async (answer: unknown) => {
+              await gate;
+              return answer;
+            }).then(ok, bad)) as typeof built.then;
+          return built;
+        };
+        return query;
+      },
+    } as unknown as CaptureClient;
+    const hook = renderHook(() => useCaptureQueue(USER, { client: slow, now }));
+    await waitFor(() => expect(hook.result.current.items).toHaveLength(2));
+    holdNext = true;
+    let older: Promise<void> | undefined;
+    act(() => {
+      older = hook.result.current.fetchItems();
+    });
+    await act(settle);
+    await act(async () => {
+      expect(await hook.result.current.dismissCapture("a")).toMatchObject({ ok: true });
+    });
+    await act(async () => {
+      release();
+      await older;
+    });
+    expect(hook.result.current.items.map((i) => i.id)).toEqual(["b"]);
+    expect(stored("a").status).toBe("dismissed");
+    // A read that starts afterwards is believed again.
+    stored("a").status = "ready";
+    await act(async () => {
+      await hook.result.current.fetchItems();
+    });
+    expect(hook.result.current.items.map((i) => i.id).sort()).toEqual(["a", "b"]);
+  });
+
+  it("can reach an old expired capture that stands behind 50 newer ones", async () => {
+    db.seed("capture_queue", [
+      ...Array.from({ length: 50 }, (_, i) => capture(`auto${i}`, { status: "auto_added" })),
+      capture("old", { status: "expired", created_at: iso(NOW - 40 * DAY), expired_at: iso(NOW - 60_000) }),
+    ]);
+    const hook = mount();
+    await loaded(hook, 50);
+    expect(hook.result.current.olderNotLoaded).toBe(1);
+    act(() => hook.result.current.loadOlder());
+    await loaded(hook, 51);
+    expect(hook.result.current.expiredItems.map((i) => i.id)).toEqual(["old"]);
+    expect(hook.result.current.olderNotLoaded).toBe(0);
+    await act(async () => {
+      expect(await hook.result.current.restoreItem("old")).toEqual({ ok: true });
+    });
+    expect(stored("old").status).toBe("ready");
+  });
+
+  it("looks again when every capture beyond the page is snoozed, so the first to wake is counted", async () => {
+    const ticks: (() => void)[] = [];
+    const real = window.setInterval.bind(window);
+    const spy = vi.spyOn(window, "setInterval").mockImplementation(((run: () => void, ms?: number) => {
+      if (ms !== 30_000) return real(run, ms);
+      ticks.push(run);
+      return 0;
+    }) as unknown as typeof window.setInterval);
+    try {
+      db.seed(
+        "capture_queue",
+        Array.from({ length: 202 }, (_, i) =>
+          capture(`c${i}`, { created_at: iso(NOW - i * 60_000), snoozed_until: i >= 200 ? iso(NOW + 3_600_000) : null })
+        )
+      );
+      const hook = mount();
+      await loaded(hook, 200);
+      expect(hook.result.current.notLoaded).toBe(0);
+      clock = NOW + 2 * 3_600_000;
+      await act(async () => {
+        ticks.forEach((run) => run());
+        await settle();
+      });
+      await waitFor(() => expect(hook.result.current.waitingCount).toBe(202));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
 describe("shownCandidates", () => {
   const item = (id: string, over: Partial<CaptureQueueItem> = {}): CaptureQueueItem =>
     ({ ...capture(id, { raw_metadata: { fb_mode: "digest" }, source: "slack" }), ...over }) as unknown as CaptureQueueItem;

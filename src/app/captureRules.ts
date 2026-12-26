@@ -294,7 +294,7 @@ const SECRET_PATTERNS: RegExp[] = [
 // A quoted value the text ends inside counts too: its closing quote was cut
 // off. Every repeat is bounded, as above. Read from one fixed position only.
 const VALUE =
-  /(?:(?<q>\\{0,4}["'])(?<quoted>[^\s"']{1,32768}|[^"'\n]{1,200})(?:\k<q>|$)|(?<bare>[^\s"']{1,32768}))/y;
+  /(?:(?<q>\\{0,4}["'])(?<quoted>[^\s"']{1,32768}|[^"'\n]{1,2000})(?:\k<q>|$)|(?<bare>[^\s"']{1,32768}))/y;
 
 // The two patterns below match a label and its separator, never the value. The
 // search goes on right after the separator, so a label cannot hide a secret
@@ -421,6 +421,8 @@ function removeSpans(text: string, spans: Span[]): { text: string; removed: numb
 const SECRET_WORDS = new Set([
   "password",
   "passwd",
+  "pgpassword", // run together, so splitting the name does not find it
+  "dbpassword",
   "passcode",
   "passphrase",
   "pwd",
@@ -470,8 +472,8 @@ function isSettingSecret({ name, kq, sep }: LabelGroups, value: string): boolean
 }
 
 // "Authorization: Bearer ..." and a bare "Bearer ..." followed by a long token.
-const AUTH_HEADER = /\b(authorization\s{0,5}[:=]\s{0,5}["']?(?:bearer|basic|token)\s{1,5})([^\s"',;]{6,10000})/gi;
-const BEARER = /\b(Bearer\s{1,5})([A-Za-z0-9._~+/=-]{20,10000})/g;
+const AUTH_HEADER = /\b(authorization\s{0,5}[:=]\s{0,5}["']?(?:bearer|basic|token)\s{1,5})([^\s"',;]{6,32768})/gi;
+const BEARER = /\b(Bearer\s{1,5})([A-Za-z0-9._~+/=-]{20,32768})/g;
 // The password in scheme://user:password@host.
 // The user name may be empty, as in redis://:password@host.
 const URL_PASSWORD = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:@/]{0,200}:)([^\s@/]{1,1000})@/gi;

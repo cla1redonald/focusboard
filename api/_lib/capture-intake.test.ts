@@ -587,3 +587,30 @@ describe("metadata keys that change when they are cleaned", () => {
     expect(cleanMetadata({ "\u0000from": "a", "from\u0000": "b" })).toEqual({ from: "a" });
   });
 });
+
+describe("fixes from the final review", () => {
+  it("takes a secret out of the tags of an item the caller already split", () => {
+    const key = "AK" + "IA" + "ABCDEFGHIJKLMNOP";
+    const out = prepare({ preparsed: { title: "Rotate the key", confidence: 0, parsed: false, tags: ["ops", key] } });
+    expect(out.row.parsed_cards?.[0].tags).toEqual(["ops", "[removed: looked like a secret]"]);
+  });
+
+  it("expires a due item that stands behind a full page of snoozed ones", async () => {
+    const db = new FakeDb();
+    const row = (id: string, over: Record<string, unknown> = {}) => ({
+      id, user_id: USER, status: "ready", source: "email", raw_content: "Water the plants", raw_metadata: {},
+      parsed_cards: null, created_at: new Date(NOW_MS - 60 * DAY).toISOString(), snoozed_until: null,
+      first_shown_at: new Date(NOW_MS - 20 * DAY).toISOString(), expired_at: null, ...over,
+    });
+    db.seed("capture_queue", [
+      ...Array.from({ length: 500 }, (_, i) => row(`snoozed-${i}`, { snoozed_until: new Date(NOW_MS + DAY).toISOString() })),
+      row("due", { first_shown_at: new Date(NOW_MS - 15 * DAY).toISOString() }),
+      row("snooze-long-over", {
+        first_shown_at: new Date(NOW_MS - 19 * DAY).toISOString(),
+        snoozed_until: new Date(NOW_MS - 16 * DAY).toISOString(),
+      }),
+    ]);
+    const expired = await expireDue(db.client() as never, USER, normalizeCaptureSettings({ retentionDays: 14 }), NOW_MS);
+    expect(expired.sort()).toEqual(["due", "snooze-long-over"]);
+  });
+});

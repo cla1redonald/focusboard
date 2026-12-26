@@ -230,7 +230,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         for (const suggestion of suggestions) {
           if (!isClear(suggestion) || !suggestion.id) continue;
-          if (added > 0 && !(await stillOurs())) break;
+          if (!(await stillOurs())) break;
           const now = new Date().toISOString();
           const swimlane = suggestion.swimlane ?? "work";
           const order = (orderBySwimlane.get(swimlane) ?? 0) + 1;
