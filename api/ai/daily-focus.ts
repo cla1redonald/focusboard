@@ -3,7 +3,7 @@ import { cleanString, isRecord, type JsonSchema } from "../_lib/ai-structured.js
 
 type FocusSuggestion = { cardId: string; reason: string; priority: 1 | 2 | 3 };
 type DailyFocusResponse = { suggestions: FocusSuggestion[]; insight?: string };
-type FocusCard = { id: string; title: string; column: string; dueDate?: string; urgency?: string; tags: string[] };
+type FocusCard = { id: string; title: string; column: string; dueDate?: string; dayCount?: string; urgency?: string; tags: string[] };
 
 const MAX_CARDS = 150;
 const MAX_SUGGESTIONS = 5;
@@ -38,11 +38,33 @@ const SYSTEM = [
   "You help one person choose what to work on today from their kanban board.",
   "Pick 3 to 5 cards from <cards>, or all of them if there are fewer. Never return an empty list. Prefer, in this order: overdue cards, cards due today, urgent cards, cards already in progress, then quick wins.",
   "- cardId: the id exactly as given in <cards>. Never invent one.",
-  '- reason: a few words, such as "Overdue by 2 days" or "Due today".',
+  '- reason: a few words, such as the dayCount of the card, "Urgent" or "Quick win".',
+  "- dayCount on a card says how many days it is overdue or has left. Use it as given. Do not work out day counts from the dates.",
   "- priority: 1 to do first, 2 second, 3 third.",
   "- insight: one short sentence about today's workload, or null.",
   DATA_NOT_INSTRUCTIONS,
 ].join("\n");
+
+/**
+ * The calendar days between today and the due date's date part, in words: a small model
+ * gets the subtraction wrong. Undefined when the due date does not start with a real
+ * YYYY-MM-DD date.
+ */
+function dayCount(dueDate: string, today: string): string | undefined {
+  const key = /^\d{4}-\d{2}-\d{2}(?=$|[T ])/.exec(dueDate)?.[0];
+  if (!key) return undefined;
+
+  const due = new Date(`${key}T00:00:00Z`);
+  // Date rolls 2026-02-30 over into March, so check that it reads back unchanged.
+  if (Number.isNaN(due.getTime()) || !due.toISOString().startsWith(key)) return undefined;
+
+  const days = (due.getTime() - Date.parse(today)) / 86_400_000;
+  if (days === 0) return "Due today";
+
+  const count = Math.abs(days);
+  const unit = count === 1 ? "day" : "days";
+  return days < 0 ? `Overdue by ${count} ${unit}` : `Due in ${count} ${unit}`;
+}
 
 /**
  * How early a card should be offered when the board has more cards than fit: the order
@@ -69,11 +91,13 @@ function usableCards(value: unknown[], today: string): FocusCard[] {
     if (typeof item.title !== "string" || !item.title.trim()) continue;
     const column = typeof item.column === "string" ? item.column : "";
     if (column === "blocked" || column === "done" || item.blockedReason) continue;
+    const dueDate = typeof item.dueDate === "string" && item.dueDate ? item.dueDate.slice(0, 30) : undefined;
     cards.push({
       id: item.id,
       title: item.title.trim().slice(0, 200),
       column: column.slice(0, 60),
-      dueDate: typeof item.dueDate === "string" && item.dueDate ? item.dueDate.slice(0, 30) : undefined,
+      dueDate,
+      dayCount: dueDate && dayCount(dueDate, today),
       urgency: typeof item.urgencyLevel === "string" && item.urgencyLevel !== "none" ? item.urgencyLevel.slice(0, 20) : undefined,
       tags: Array.isArray(item.tags) ? item.tags.filter((t): t is string => typeof t === "string").slice(0, 10).map((t) => t.slice(0, 40)) : [],
     });

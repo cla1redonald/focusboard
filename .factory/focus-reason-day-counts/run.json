@@ -1,0 +1,153 @@
+{
+  "version": 1,
+  "run": "focus-reason-day-counts",
+  "base": "68f5c95dfc88f00c105275ecc55394f7082563f0",
+  "criteria": [
+    {
+      "id": "AC1",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC2",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC3",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC4",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC5",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC6",
+      "verifier": "unit",
+      "route": null
+    }
+  ],
+  "docs": [],
+  "threads": [
+    {
+      "id": "T1",
+      "files": [
+        "api/ai/daily-focus.ts",
+        "docs/API.md"
+      ],
+      "tests": [
+        "api/ai/daily-focus.test.ts"
+      ],
+      "red": "ace7d5f7f9e65ef529085a14055cd2abdd8de2dc",
+      "proves": [
+        {
+          "criterion": "AC1",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC2",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC2",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC2",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC4",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "api/ai/daily-focus.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "api/ai/daily-focus.test.ts"
+        }
+      ]
+    }
+  ]
+}
