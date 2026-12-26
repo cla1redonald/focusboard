@@ -442,7 +442,7 @@ she has set that source to Add when clear.
 | `src/app/captureRules.ts` | Pure rules shared by the API and the web app: modes, the ignore list, suggestion ids and decisions, possible repeats, what is protected, expiry, digest grouping, the inbox count |
 | `src/app/captureTypes.ts` | Types and the list of sources and statuses |
 | `api/_lib/capture-intake.ts` | The one place that decides what a new capture becomes (`prepareCapture`), plus settings load, exact-repeat keys, the metadata size limit (checked on what was sent, before secrets are removed, and again after), repeat labels and the expiry sweep |
-| `api/_lib/capture-extract.ts` | The model request (no board content, captured text and subject fenced as data, structured output) the calendar of dated weekdays in the prompt, the server-side schema check and the weekday check on due dates |
+| `api/_lib/capture-extract.ts` | The model request (no board content, captured text and subject fenced as data, structured output), the calendar of dated weekdays in the prompt, the server-side schema check and the weekday check on due dates |
 | `api/_lib/capture-trigger.ts` | The hand-off of a stored capture to `api/capture/process`: one retry when the call fails or answers with an error, and the test for a capture left unread long enough that a repeat should hand it over again |
 | `api/capture/process.ts` | Claims a capture, asks the model, labels repeats, and adds clear suggestions when both the caller and her setting allow it |
 | `src/app/useCaptureQueue.ts` | Loads the inbox, keeps the true count, writes each decision with a revision guard, marks items shown, expires and restores |

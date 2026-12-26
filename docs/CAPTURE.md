@@ -244,14 +244,22 @@ as its original text.
 
 Due dates. The AI is told today's date with its weekday and given a calendar of
 the next 21 days to read from, because given the date alone it worked out "by
-Friday" as a Thursday. The server also checks the answer: when the text names a
-weekday and gives no date of its own, a due date that falls on a different
-weekday is kept for you to see, but the suggestion is marked unsure, so Add
-when clear never puts it on the board. "Next Tuesday" is marked unsure unless
-the text also writes out the date that was chosen: it can mean either of two
-weeks. The short forms "sat", "sun" and "wed" are read as days only where they
-look like one ("by Sat", "Wed 3pm", "sat/sun"), because "we sat down" and "sun
-cream" are not dates.
+Friday" as a Thursday. The server also checks the answer. When the text holds
+a word that may be a weekday, a due date stays clear only if the text gives
+that date itself ("27 December", "2026-12-27"), or it is the "today" or
+"tomorrow" the text names, or it falls on a weekday the text names. Any other
+date is kept for you to see, but the suggestion is marked unsure, so Add when
+clear never puts it on the board. "Next" before a weekday can mean either of
+two weeks, so "next Tuesday" is always marked unsure unless the text also
+writes out the date that was chosen.
+
+"Sat", "sun" and "wed" always count as possible weekdays, in capitals or not.
+That means a text with "we sat down" or "sun cream" in it can be held for
+review when its date was right. This is on purpose: a suggestion held by
+mistake costs one tap, and a wrong date added without review costs more.
+For the same reason, when the text names another weekday as well, a "sat" does
+not clear a Saturday: "we sat down, send it by Friday" has to come back as a
+Friday.
 
 ### Known limits
 
@@ -272,10 +280,10 @@ cream" are not dates.
 - A one-time code that reads like a year is still removed, so "The security code
   was 2024 last year" loses "2024". A real code can be any four digits, and
   keeping the ones that look like years would keep some real codes.
-- A short day name in lower case with nothing around it to mark it as a day
-  ("lunch sat") is not recognised, so the weekday check does not run on it. The
-  opposite can happen too: an ordinary "sat" or "sun" that reads like a day can
-  mark a suggestion unsure. It then waits for you, with its date kept.
+- The weekday check cannot tell this Friday from the Friday after when the text
+  says only "Friday". It reads a written date only when the month is a word or
+  the date is in the form 2026-12-27, so "Sat 27/12" is held if the date chosen
+  is not a Saturday.
 - A browser tab still running the version from before this change keeps its
   old behaviour until it is reloaded.
 

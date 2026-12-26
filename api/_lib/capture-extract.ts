@@ -202,77 +202,54 @@ export function validateExtraction(value: unknown): ExtractionResult {
   return { ok: true, isTask: suggestions.length > 0, suggestions, dropped };
 }
 
-// "sat", "sun" and "wed" are words in their own right, so the short forms count
-// only where they read as a day: after a word that leads to a date ("by Sat"),
-// before a time ("Wed 3pm", "sat morning"), next to another weekday
-// ("sat/sun"), or with a capital inside or heading a line ("Dentist Wed",
-// "Sat: call Sam"). What follows can still rule them out ("next sun cream").
-const OTHER_DAY =
-  "(?:sun(?:day)?|mon(?:day)?|tue(?:s|sday)?|wed(?:s|nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|sat(?:urday)?)";
-const JOIN = String.raw`(?:\s{0,3}[/&\u2013-]\s{0,3}|\s{1,3}(?:and|or|to)\s{1,3})`;
-const TIME = String.raw`\s{1,3}(?:morning|afternoon|evening|night|noon|(?:at\s{1,3})?\d{1,2}(?:[:.]\d{2})?\s?[ap]m\b|(?:at\s{1,3})?\d{1,2}:\d{2})`;
-
-function shortDay(word: string, leads: string, notBefore: string): RegExp[] {
-  const capital = word[0].toUpperCase() + word.slice(1);
-  const end = String.raw`\b(?!${notBefore})`;
-  return [
-    new RegExp(String.raw`\b(?:by|before|until|till|til|next|every|each|coming|following|${leads})\s{1,3}${word}${end}`, "i"),
-    new RegExp(String.raw`\b${word}(?=${TIME})`, "i"),
-    new RegExp(String.raw`\b(?:${OTHER_DAY}${JOIN}${word}${end}|${word}${JOIN}${OTHER_DAY}\b)`, "i"),
-    new RegExp(String.raw`(?<=[\p{L}\p{N},)]\s{1,3})(?<!\b[Tt]he\s{1,3})${capital}${end}`, "u"),
-    new RegExp(String.raw`(?:^|[\n.!?(])\s{0,3}${capital}\s{0,3}(?=[:)\u2013-])`),
-  ];
-}
-const SAT_NOT = String.raw`\s{1,3}(?:down|up|back|beside|around|there|here|through|still|nav|navs|phone|tv)\b`;
-const SUN_NOT = String.raw`[\s,-]{1,3}(?:cream|screen|lotion|tan|block|hat|hats|bed|beds|lounger|loungers|rise|rises|set|sets|light|damage|exposure|protection|care|goes|comes|is|shines|sea|sand|and\s(?:sea|sand|rain))\b`;
-const WED_NOT = String.raw`\s{1,3}(?:in|her|him|his|each)\b`;
-const SHORT_SUN = shortDay("sun", String.raw`on|(?<!\bin\s)this`, SUN_NOT);
-const SHORT_WED = shortDay("wed", "on|this|from|after|for", WED_NOT);
-const SHORT_SAT = [
-  ...shortDay("sat", "on|from|after|for|to", SAT_NOT),
-  // "this sat on my desk" is the verb.
-  new RegExp(String.raw`\bthis\s{1,3}sat\b(?!${SAT_NOT}|\s{1,3}(?:on|in|with|well|at|for|idle|unread|untouched)\b)`, "i"),
+/**
+ * Weekday names as whole words, Sunday first. "sat", "sun" and "wed" are
+ * ordinary words too ("we sat down", "sun cream"), and no word list tells the
+ * two apart: "Sun cream tea at Mum's" is a day. So every one of them counts as a
+ * possible day. The cost is a suggestion held for review that did not need it.
+ */
+const WEEKDAY_WORDS = [
+  /\bsun(?:days?)?\b/i,
+  /\bmon(?:days?)?\b/i,
+  /\btue(?:s|sdays?)?\b/i,
+  /\bwed(?:s|nesdays?)?\b/i,
+  /\bthu(?:r|rs|rsdays?)?\b/i,
+  /\bfri(?:days?)?\b/i,
+  /\bsat(?:urdays?)?\b/i,
 ];
-
-const WEEKDAY_WORDS: [RegExp[], number][] = [
-  [[/\bsundays?\b/i, ...SHORT_SUN], 0],
-  [[/\bmon(?:days?)?\b/i], 1],
-  [[/\btue(?:s|sdays?)?\b/i], 2],
-  [[/\bwed(?:s|nesdays?)\b/i, ...SHORT_WED], 3],
-  [[/\bthu(?:r|rs|rsdays?)?\b/i], 4],
-  [[/\bfri(?:days?)?\b/i], 5],
-  [[/\bsaturdays?\b/i, ...SHORT_SAT], 6],
-];
-const RELATIVE_DAY = /\b(?:today|tonight|tomorrow|yesterday)\b/i;
+/** The three short forms that may be something other than a day. */
+const MAY_NOT_BE_A_DAY: Record<number, RegExp> = { 0: /\bsundays?\b/i, 3: /\bwed(?:s|nesdays?)\b/i, 6: /\bsaturdays?\b/i };
 /** "next Tuesday" can mean either of two weeks, and people do not agree which. */
-const NEXT_WEEKDAY = new RegExp(
-  String.raw`\bnext\s+(?!sat${SAT_NOT}|sun${SUN_NOT}|wed${WED_NOT})${OTHER_DAY}\b`,
-  "i"
-);
+const NEXT_WEEKDAY = new RegExp(`\\bnext\\s+(?:${WEEKDAY_WORDS.map((p) => p.source).join("|")})`, "i");
+
 /**
  * A check in code on dates the model worked out from a weekday name. When the
- * text names weekdays and gives no date of its own, a due date that falls on a
- * different weekday is a wrong sum. And "next" before a weekday is unsure
- * whatever date came back, unless that date is written in the text: the model was asked to say so and, tried live, did
- * not. Either way the date is kept for her to see, and the suggestion is marked
- * unsure, so "Add when clear" never puts it on the board.
+ * text holds a word that may be a weekday, a due date stays clear only if:
+ *   - the text gives that date itself ("27 December", "2026-12-27"), or
+ *   - there is no "next" before a weekday, and it is the "today" or "tomorrow"
+ *     the text names, or falls on a weekday the text names.
+ * "sat", "sun" and "wed" may not be days, so one of them vouches for a date only
+ * when the text names no other weekday: in "we sat down, send it by Friday" a
+ * Saturday is a wrong sum. Everything else is marked unsure with its date kept
+ * for her to see, so "Add when clear" never puts it on the board. The model was
+ * asked to mark "next" unsure itself and, tried live, did not.
  */
-export function doubtWeekdayDates(suggestions: ParsedCaptureCard[], text: string): ParsedCaptureCard[] {
-  const named = WEEKDAY_WORDS.filter(([patterns]) => patterns.some((p) => p.test(text))).map(([, day]) => day);
+export function doubtWeekdayDates(suggestions: ParsedCaptureCard[], text: string, today: string): ParsedCaptureCard[] {
+  const named = [0, 1, 2, 3, 4, 5, 6].filter((day) => WEEKDAY_WORDS[day].test(text));
   if (named.length === 0) return suggestions;
-  const stated = statedDates(text, Date.now());
+  const vouched = named.length === 1 ? named : named.filter((day) => MAY_NOT_BE_A_DAY[day]?.test(text) ?? true);
   const eitherWeek = NEXT_WEEKDAY.test(text);
-  // Another date somewhere in the text can explain a day that does not match a
-  // weekday name. It says nothing about which week "next Tuesday" meant.
-  if (!eitherWeek && (RELATIVE_DAY.test(text) || stated.length > 0)) return suggestions;
+  const start = promptDate(today).getTime();
   // Month and day only: a date written without a year has none to compare.
-  const written = new Set(stated.map((ms) => new Date(ms).toISOString().slice(5, 10)));
+  const written = new Set(statedDates(text, start).map((ms) => new Date(ms).toISOString().slice(5, 10)));
+  const relative: number[] = [];
+  if (/\b(?:today|tonight)\b/i.test(text)) relative.push(start);
+  if (/\btomorrow\b/i.test(text)) relative.push(start + 86_400_000);
   return suggestions.map((suggestion) => {
     if (!suggestion.dueDate) return suggestion;
     const due = new Date(`${suggestion.dueDate}T00:00:00Z`);
-    if (Number.isNaN(due.getTime()) || (!eitherWeek && named.includes(due.getUTCDay()))) return suggestion;
-    // "next Tuesday, 5 January": the written date settles it.
     if (written.has(suggestion.dueDate.slice(5, 10))) return suggestion;
+    if (!eitherWeek && (relative.includes(due.getTime()) || vouched.includes(due.getUTCDay()))) return suggestion;
     return { ...suggestion, confidence: Math.min(suggestion.confidence, 0.5) };
   });
 }
@@ -312,5 +289,5 @@ export async function extractSuggestions(
   }
   const result = validateExtraction(parsed);
   if (!result.ok) return result;
-  return { ...result, suggestions: doubtWeekdayDates(result.suggestions, `${subject ?? ""}\n${text}`) };
+  return { ...result, suggestions: doubtWeekdayDates(result.suggestions, `${subject ?? ""}\n${text}`, input.today) };
 }

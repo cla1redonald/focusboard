@@ -17,6 +17,9 @@ const task = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
+/** The day the weekday tests are captured on: a Saturday. */
+const TODAY = "2026-12-26";
+
 describe("validateExtraction", () => {
   it("accepts a well-formed reply and maps it to suggestions with ids", () => {
     const result = validateExtraction({
@@ -212,23 +215,23 @@ describe("weekday dates", () => {
   it("marks a suggestion unsure when its date is not the weekday the text names", () => {
     const text = "send the report to Fiona by Friday";
     // 2026-12-31 is a Thursday.
-    expect(doubtWeekdayDates([clear("2026-12-31")], text)[0].confidence).toBe(0.5);
+    expect(doubtWeekdayDates([clear("2026-12-31")], text, TODAY)[0].confidence).toBe(0.5);
     // 2027-01-01 is a Friday.
-    expect(doubtWeekdayDates([clear("2027-01-01")], text)[0].confidence).toBe(0.9);
+    expect(doubtWeekdayDates([clear("2027-01-01")], text, TODAY)[0].confidence).toBe(0.9);
   });
 
   it("leaves a date alone when the text gives the date itself, or names no weekday", () => {
-    expect(doubtWeekdayDates([clear("2026-12-31")], "send it by Friday 31 December")[0].confidence).toBe(0.9);
-    expect(doubtWeekdayDates([clear("2026-12-31")], "send it by 2026-12-31, not Friday")[0].confidence).toBe(0.9);
-    expect(doubtWeekdayDates([clear("2026-12-27")], "send it tomorrow, not Friday")[0].confidence).toBe(0.9);
-    expect(doubtWeekdayDates([clear("2026-12-31")], "send it at the end of the month")[0].confidence).toBe(0.9);
-    expect(doubtWeekdayDates([clear(undefined)], "send it by Friday")[0].confidence).toBe(0.9);
+    expect(doubtWeekdayDates([clear("2026-12-31")], "send it by Friday 31 December", TODAY)[0].confidence).toBe(0.9);
+    expect(doubtWeekdayDates([clear("2026-12-31")], "send it by 2026-12-31, not Friday", TODAY)[0].confidence).toBe(0.9);
+    expect(doubtWeekdayDates([clear("2026-12-27")], "send it tomorrow, not Friday", TODAY)[0].confidence).toBe(0.9);
+    expect(doubtWeekdayDates([clear("2026-12-31")], "send it at the end of the month", TODAY)[0].confidence).toBe(0.9);
+    expect(doubtWeekdayDates([clear(undefined)], "send it by Friday", TODAY)[0].confidence).toBe(0.9);
   });
 
   it("accepts any of the weekdays a text with several tasks names", () => {
     const text = "Call Sam on Monday and send the report by Fri";
     // 2026-12-28 is a Monday, 2027-01-01 a Friday, 2026-12-30 a Wednesday.
-    const out = doubtWeekdayDates([clear("2026-12-28"), clear("2027-01-01"), clear("2026-12-30")], text);
+    const out = doubtWeekdayDates([clear("2026-12-28"), clear("2027-01-01"), clear("2026-12-30")], text, TODAY);
     expect(out.map((s) => s.confidence)).toEqual([0.9, 0.9, 0.5]);
   });
 
@@ -237,12 +240,12 @@ describe("weekday dates", () => {
   it("marks a date unsure when the text says 'next' before a weekday, whichever week the model chose", () => {
     const text = "book the dentist for next Tuesday";
     // 2026-12-29 and 2027-01-05 are both Tuesdays.
-    expect(doubtWeekdayDates([clear("2026-12-29")], text)[0].confidence).toBe(0.5);
-    expect(doubtWeekdayDates([clear("2027-01-05")], text)[0].confidence).toBe(0.5);
-    expect(doubtWeekdayDates([clear("2027-01-05")], "Next, book the dentist for Tuesday")[0].confidence).toBe(0.9);
-    expect(doubtWeekdayDates([clear(undefined)], text)[0].confidence).toBe(0.9);
+    expect(doubtWeekdayDates([clear("2026-12-29")], text, TODAY)[0].confidence).toBe(0.5);
+    expect(doubtWeekdayDates([clear("2027-01-05")], text, TODAY)[0].confidence).toBe(0.5);
+    expect(doubtWeekdayDates([clear("2027-01-05")], "Next, book the dentist for Tuesday", TODAY)[0].confidence).toBe(0.9);
+    expect(doubtWeekdayDates([clear(undefined)], text, TODAY)[0].confidence).toBe(0.9);
     // A date written out settles it.
-    expect(doubtWeekdayDates([clear("2027-01-05")], "book the dentist for next Tuesday, 5 January")[0].confidence).toBe(0.9);
+    expect(doubtWeekdayDates([clear("2027-01-05")], "book the dentist for next Tuesday, 5 January", TODAY)[0].confidence).toBe(0.9);
   });
 
   it("applies the check to what the model returns", async () => {
@@ -288,7 +291,7 @@ describe("review findings", () => {
 // From the second review of pull request 98. 2026-12-26 is a Saturday.
 describe("short weekday names, and 'next' beside other dates", () => {
   const confidence = (text: string, dueDate: string) =>
-    doubtWeekdayDates([{ id: "s1", title: "Call the plumber", confidence: 0.9, parsed: true, dueDate }], text)[0].confidence;
+    doubtWeekdayDates([{ id: "s1", title: "Call the plumber", confidence: 0.9, parsed: true, dueDate }], text, TODAY)[0].confidence;
   const THURSDAY = "2026-12-31";
 
   it.each([
@@ -317,6 +320,9 @@ describe("short weekday names, and 'next' beside other dates", () => {
     expect(confidence("send it by Wed", "2026-12-30")).toBe(0.9);
   });
 
+  // "sat", "sun" and "wed" are words too, and no rule here tells the two apart:
+  // "Sun cream tea at Mum's" is a day. Two word lists that tried let real days
+  // through, so these are held on purpose. A false hold costs one tap.
   it.each([
     "we sat down and agreed to send the invoice at the end of the month",
     "Sat down with Bob, he needs the slides by month end",
@@ -330,13 +336,55 @@ describe("short weekday names, and 'next' beside other dates", () => {
     "Sun, sea and sand: book it by month end",
     "they wed in June, send a card by month end",
     "book by sat nav for month end",
-  ])("does not read a weekday in: %s", (text) => {
-    expect(confidence(text, THURSDAY)).toBe(0.9);
+  ])("holds a text whose short word may not be a day: %s", (text) => {
+    expect(confidence(text, THURSDAY)).toBe(0.5);
   });
 
-  it("does not take 'next sun cream order' for a week that could be either", () => {
+  it("holds 'next sun cream order' too, although Friday is the right day", () => {
     // 2027-01-01 is a Friday.
-    expect(confidence("pay for the next sun cream order by Friday", "2027-01-01")).toBe(0.9);
+    expect(confidence("pay for the next sun cream order by Friday", "2027-01-01")).toBe(0.5);
+  });
+
+  it("reads only whole words as short names", () => {
+    expect(confidence("Sunny and satisfied: send the wedding invoice by month end", THURSDAY)).toBe(0.9);
+  });
+
+  it.each([
+    "Report due sat",
+    "Sat call Sam",
+    "- Sat call Sam",
+    "SAT: call Sam",
+    "call Sam sat am",
+    "call Sam sat 27th",
+    "cover the desk sat, sun",
+    "send it by the end of sat",
+    "Meet Sam on Wed in Leeds",
+    "Sun cream tea at Mum's",
+    "Meet by Sat down at the harbour",
+  ])("holds a date on another day for: %s", (text) => {
+    expect(confidence(text, THURSDAY)).toBe(0.5);
+  });
+
+  it("does not let a word that may not be a day excuse a wrong date", () => {
+    // 2027-01-02 is a Saturday, 2027-01-01 the Friday that was asked for.
+    expect(confidence("we sat down with Bob, send the slides by Friday", "2027-01-02")).toBe(0.5);
+    expect(confidence("we sat down with Bob, send the slides by Friday", "2027-01-01")).toBe(0.9);
+    expect(confidence("we sat down with Bob, send the slides by Sun", "2027-01-02")).toBe(0.5);
+  });
+
+  it("does not let another date in the text excuse a wrong date", () => {
+    expect(confidence("Call Sam on Sat. See you tonight", THURSDAY)).toBe(0.5);
+    expect(confidence("Sam rang yesterday, call him by Friday", THURSDAY)).toBe(0.5);
+    expect(confidence("Call Sam by Friday. The last call was on 3 December", THURSDAY)).toBe(0.5);
+  });
+
+  it("keeps a date the text gives, whatever weekday words are around it", () => {
+    const SUNDAY = "2026-12-27";
+    expect(confidence("we sat down with Bob, slides due 27 December", SUNDAY)).toBe(0.9);
+    expect(confidence("Sat's notes: send by 2026-12-27", SUNDAY)).toBe(0.9);
+    expect(confidence("next Sun, 27 December, call Sam", SUNDAY)).toBe(0.9);
+    expect(confidence("we sat down with Bob, slides due tomorrow", SUNDAY)).toBe(0.9);
+    expect(confidence("we sat down with Bob, slides due tonight", "2026-12-26")).toBe(0.9);
   });
 
   it("reads a long text made of near misses quickly", () => {
@@ -353,6 +401,9 @@ describe("short weekday names, and 'next' beside other dates", () => {
     ["Call the plumber next Sat", "2027-01-02"],
     ["lunch next sun", "2026-12-27"],
     ["Do it next Wed", "2026-12-30"],
+    ["Meet Sam next Wed in Leeds", "2026-12-30"],
+    ["Book tickets, next Sat there is a match", "2027-01-02"],
+    ["next Sat back at Mum's", "2027-01-02"],
     ["Send the report next Tuesday. See you tonight", "2026-12-29"],
     ["Send the report next Tuesday. The last one went out on 3 December", "2026-12-29"],
   ])("marks unsure whichever week was chosen: %s", (text, due) => {
