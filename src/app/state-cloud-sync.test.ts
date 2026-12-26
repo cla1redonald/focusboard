@@ -148,7 +148,7 @@ describe("useAppState ↔ Supabase sync", () => {
       | { kind: "empty" }
       | { kind: "unavailable" };
 
-    async function mountWithCloud(cloud: AppState | Load | null) {
+    async function mountWithCloud(cloud: AppState | Load | null | Promise<Load>) {
       let handlers: Handlers | null = null;
       const debouncedSave = vi.fn();
       vi.doMock("./supabase", () => ({
@@ -157,9 +157,10 @@ describe("useAppState ↔ Supabase sync", () => {
       }));
       vi.doMock("./sync", () => ({
         getSyncSeq: () => 7,
-        loadCloudState: vi.fn(async () =>
-          cloud && "kind" in cloud ? cloud : cloud ? { kind: "loaded", state: cloud } : { kind: "empty" }
-        ),
+        loadCloudState: vi.fn(async () => {
+          const found = await cloud;
+          return found && "kind" in found ? found : found ? { kind: "loaded", state: found } : { kind: "empty" };
+        }),
         saveStateToSupabase: vi.fn(async () => true),
         debouncedSaveToSupabase: debouncedSave,
         flushSaveToSupabase: vi.fn(),
@@ -173,7 +174,7 @@ describe("useAppState ↔ Supabase sync", () => {
       const { useAppState } = await import("./state");
       const hook = renderHook(() => useAppState("user-z"));
       const expected =
-        cloud === null ? null
+        cloud === null || cloud instanceof Promise ? null
         : !("kind" in cloud) ? cloud.cards
         : cloud.kind === "loaded" ? cloud.state.cards
         : cloud.kind === "cards-only" ? cloud.cards
@@ -419,11 +420,87 @@ describe("useAppState ↔ Supabase sync", () => {
       pressUndo();
       expect(lastSeq()).toBe(9);
 
-      // It never goes backwards.
+      // It never goes backwards: a change numbered 8 arrives, and the save
+      // of the next local edit still carries 9.
       const { cards: _cards, ...board } = hook.result.current.state;
       void _cards;
       act(() => remote().onBoard({ ...board, columns: board.columns.slice(0, 2) }, board, 8));
+      const before = debouncedSave.mock.calls.length;
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Another of mine" }));
+      expect(debouncedSave.mock.calls.length).toBeGreaterThan(before);
       expect(lastSeq()).toBe(9);
+
+      // A board change moves it on as a card change does.
+      const { cards: _cardsNow, ...boardNow } = hook.result.current.state;
+      void _cardsNow;
+      act(() => remote().onBoard({ ...boardNow, columns: boardNow.columns.slice(0, 1) }, boardNow, 11));
+      expect(lastSeq()).toBe(11);
+
+      // Undo and redo both keep it. A redone state saved with no number
+      // would be taken as up to date with everything.
+      pressUndo();
+      expect(lastSeq()).toBe(11);
+      act(() => hook.result.current.dispatch({ type: "REDO" }));
+      expect(lastSeq()).toBe(11);
+    });
+
+    it("a card whose creation was undone here, and which the server then changes, survives undoing an older step", async () => {
+      const { hook, remote } = await mountWithCloud(cloudCardsState);
+
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "An older step" }));
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Mine" }));
+      const mine = hook.result.current.state.cards.find((c) => c.title === "Mine")!;
+      // Saved, then the creation is undone. Before that delete is saved, an
+      // agent edits the card: the server's change wins and the card is back.
+      pressUndo();
+      expect(hook.result.current.state.cards.some((c) => c.id === mine.id)).toBe(false);
+      act(() => remote().onCards({ upserts: [{ ...mine, notes: "Edited by an agent" }], removes: [], seq: 9 }));
+      expect(hook.result.current.state.cards.some((c) => c.id === mine.id)).toBe(true);
+
+      // Undoing the older step must not land on a state without the card:
+      // saved, that state would delete the agent's card on the server.
+      pressUndo();
+      expect(hook.result.current.state.cards.some((c) => c.title === "An older step")).toBe(false);
+      expect(hook.result.current.state.cards.find((c) => c.id === mine.id)?.notes).toBe("Edited by an agent");
+    });
+
+    it("a server change to a card deleted here survives undoing a later, unrelated step", async () => {
+      const { hook, remote, debouncedSave } = await mountWithCloud(cloudCardsState);
+      const cardA = hook.result.current.state.cards[0]!;
+
+      act(() => hook.result.current.dispatch({ type: "DELETE_CARD", id: cardA.id }));
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Card B" }));
+      // The server changes A before the local delete lands: its version wins.
+      const changed = { ...cardA, notes: "Changed elsewhere" };
+      act(() => remote().onCards({ upserts: [changed], removes: [], bases: { [cardA.id]: cardA }, seq: 9 }));
+      expect(hook.result.current.state.cards.map((c) => c.title).sort()).toEqual(["Card B", cardA.title].sort());
+
+      // Undo the unrelated addition of B. A, as the server has it, is still
+      // there: a state without it would make the next save delete it.
+      pressUndo();
+      expect(hook.result.current.state.cards.map((c) => c.id)).toEqual([cardA.id]);
+      expect(hook.result.current.state.cards[0]!.notes).toBe("Changed elsewhere");
+      expect(debouncedSave.mock.calls.at(-1)![0].cards.map((c: { id: string }) => c.id)).toEqual([cardA.id]);
+
+      // Undo again, to before the delete: still there, with the server's change.
+      pressUndo();
+      expect(hook.result.current.state.cards.map((c) => c.notes)).toEqual(["Changed elsewhere"]);
+    });
+
+    it("an edit made while the load of a new account is in progress is saved once the load finishes", async () => {
+      let finish: (load: Load) => void = () => {};
+      const pending = new Promise<Load>((resolve) => { finish = resolve; });
+      const { hook, debouncedSave } = await mountWithCloud(pending);
+
+      act(() => hook.result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Typed during the load" }));
+      expect(debouncedSave).not.toHaveBeenCalled(); // held until the load is done
+
+      await act(async () => { finish({ kind: "empty" }); await pending; });
+
+      await waitFor(() => expect(debouncedSave).toHaveBeenCalled());
+      const [saved, seq] = debouncedSave.mock.calls.at(-1)!;
+      expect(saved.cards.map((c: { title: string }) => c.title)).toEqual(["Typed during the load"]);
+      expect(seq).toBe(7);
     });
 
     it("a server change that leaves the state as it is still queues the save again with the new number", async () => {

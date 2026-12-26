@@ -8,6 +8,8 @@ describe("stableJson", () => {
     expect(stableJson(a)).toBe(stableJson(b));
     expect(sameValue(a, b)).toBe(true);
     expect(sameValue({ list: [1, 2] }, { list: [2, 1] })).toBe(false);
+    // Objects inside arrays too: jsonb hands those back in its own key order.
+    expect(sameValue({ list: [{ id: 1, done: true }] }, { list: [{ done: true, id: 1 }] })).toBe(true);
   });
 
   it("treats an undefined field like a missing one, as JSON does", () => {
@@ -47,20 +49,33 @@ describe("mergeRemoteChange", () => {
     const withKey = { toString: "old", title: "T" } as Record<string, unknown>;
     const merged = mergeRemoteChange({ ...withKey }, withKey, { title: "T" });
     expect(Object.prototype.hasOwnProperty.call(merged, "toString")).toBe(false);
-    expect(JSON.stringify(merged)).toBe('{"title":"T"}');
+    expect(merged).toEqual({ title: "T" });
+  });
+
+  it("returns the local copy itself when the server's change is already what it holds", () => {
+    // The server removed a key the local copy no longer has.
+    const empty = {} as Record<string, unknown>;
+    expect(mergeRemoteChange(empty, { x: 1 }, {})).toBe(empty);
+    // The server set a value the local copy already has, at any depth.
+    const local = { title: "Same", settings: { sound: true } } as Record<string, unknown>;
+    const before = { title: "Old", settings: { sound: false } };
+    expect(mergeRemoteChange(local, before, { title: "Same", settings: { sound: true } })).toBe(local);
   });
 
   it("keeps a server field named __proto__ as data", () => {
     const remote = JSON.parse('{"__proto__":{"x":1},"title":"T"}') as Record<string, unknown>;
     const merged = mergeRemoteChange({ title: "T" } as Record<string, unknown>, { title: "T" }, remote);
-    expect(JSON.stringify(merged)).toBe('{"title":"T","__proto__":{"x":1}}');
+    expect(Object.keys(merged).sort()).toEqual(["__proto__", "title"]);
+    expect(Object.getOwnPropertyDescriptor(merged, "__proto__")?.value).toEqual({ x: 1 });
+    expect(merged.title).toBe("T");
     expect(Object.getPrototypeOf(merged)).toBe(Object.prototype);
 
     // And merges into one the local copy already has, keeping the local addition.
     const local = JSON.parse('{"__proto__":{"x":1,"mine":true}}') as Record<string, unknown>;
     const base = JSON.parse('{"__proto__":{"x":1}}') as Record<string, unknown>;
     const next = JSON.parse('{"__proto__":{"x":2}}') as Record<string, unknown>;
-    expect(JSON.stringify(mergeRemoteChange(local, base, next))).toBe('{"__proto__":{"x":2,"mine":true}}');
+    const both = mergeRemoteChange(local, base, next);
+    expect(Object.getOwnPropertyDescriptor(both, "__proto__")?.value).toEqual({ x: 2, mine: true });
   });
 
   it("merges nested objects key by key and replaces arrays whole", () => {
@@ -71,6 +86,25 @@ describe("mergeRemoteChange", () => {
       tags: ["a", "b"],
       settings: { sound: false, theme: "dark" },
     });
+  });
+
+  it("takes the server's array as it is, not element by element", () => {
+    // The local copy changed the array too. The server's change wins whole.
+    const local = { ...base, tags: ["mine"] };
+    expect(mergeRemoteChange(local, base, { ...base, tags: ["a", "b"] }).tags).toEqual(["a", "b"]);
+    expect(mergeRemoteChange({ ...base, tags: ["a", "mine", "more"] }, base, { ...base, tags: ["b"] }).tags).toEqual(["b"]);
+
+    // The same for an array of objects: the local copy ticked an item, the
+    // server appended one. The server's list is taken exactly.
+    const list = { items: [{ id: "1", text: "one", done: false }] };
+    const ticked = { items: [{ id: "1", text: "one", done: true }] };
+    const appended = { items: [{ id: "1", text: "one", done: false }, { id: "2", text: "two", done: false }] };
+    expect(mergeRemoteChange(ticked, list, appended)).toEqual(appended);
+  });
+
+  it("returns the local value itself when it already holds the server's change", () => {
+    const local = { ...base, tags: ["a", "b"] };
+    expect(mergeRemoteChange(local, base, { ...base, tags: ["a", "b"] })).toBe(local);
   });
 
   it("removes a key the server removed and adds one it added", () => {
@@ -85,5 +119,13 @@ describe("mergeRemoteChange", () => {
     const local = { ...base, title: "Mine" };
     const reordered = Object.fromEntries(Object.entries(base).reverse()) as typeof base;
     expect(mergeRemoteChange(local, base, reordered)).toBe(local);
+  });
+
+  it("is not fooled by key order inside the items of an array", () => {
+    // Where jsonb reordering bites: the keys of objects held in arrays.
+    const withList = { ...base, checklist: [{ id: "1", text: "one", done: false }] };
+    const local = { ...withList, title: "Mine" };
+    const fromServer = { ...withList, checklist: [{ done: false, text: "one", id: "1" }] };
+    expect(mergeRemoteChange(local, withList, fromServer)).toBe(local);
   });
 });

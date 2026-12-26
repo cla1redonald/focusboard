@@ -24,8 +24,9 @@ export function sameValue(a: unknown, b: unknown): boolean {
 }
 
 /**
- * Three-way merge. `base` is the server's previous version, `remote` its new
- * one, and `local` a copy that may hold changes of its own. Returns `local`
+ * Three-way merge. `base` is the last version this client knew the server to
+ * hold, `remote` the server's new one, and `local` a copy that may hold
+ * changes of its own. Returns `local`
  * with only what the server actually changed (base to remote) applied:
  *   - a field the server did not change keeps its local value;
  *   - a field the server changed takes the server's value, key by key for
@@ -40,13 +41,14 @@ export function mergeRemoteChange<T>(local: T, base: T, remote: T): T {
   let out: Record<string, unknown> | null = null;
   for (const key of new Set([...Object.keys(base), ...Object.keys(remote)])) {
     if (sameValue(own(base, key), own(remote, key))) continue;
-    const copy: Record<string, unknown> = out ?? (out = { ...local });
     if (hasOwn(remote, key)) {
       const value =
         hasOwn(local, key) && hasOwn(base, key) ? mergeRemoteChange(local[key], base[key], remote[key]) : remote[key];
-      setOwn(copy, key, value);
-    } else {
-      delete copy[key];
+      // Already what the local copy holds: nothing to apply.
+      if (hasOwn(local, key) && (value === local[key] || sameValue(value, local[key]))) continue;
+      setOwn(out ?? (out = { ...local }), key, value);
+    } else if (hasOwn(local, key)) {
+      delete (out ?? (out = { ...local }))[key];
     }
   }
   return (out ?? local) as T;
