@@ -91,6 +91,9 @@ describe("cleanString", () => {
   it("trims, cuts to the limit and rejects blanks and non-strings", () => {
     expect(cleanString("  hello  ", 10)).toBe("hello");
     expect(cleanString("abcdef", 3)).toBe("abc");
+    // Never half an emoji: the database refuses a card that holds one.
+    expect(cleanString("a\u{1F600}", 2)).toBe("a");
+    expect(cleanString("a\u{1F600}b", 3)).toBe("a\u{1F600}");
     expect(cleanString("   ", 10)).toBeNull();
     expect(cleanString(42, 10)).toBeNull();
     expect(cleanString(null, 10)).toBeNull();

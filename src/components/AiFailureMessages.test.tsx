@@ -117,6 +117,35 @@ describe("Daily Focus panel", () => {
     await act(async () => {});
     expect(ai.getDailyFocus).toHaveBeenCalledTimes(1);
   });
+
+  it("asks again for the board as it is now when it was closed and reopened during a load", async () => {
+    const requests: ((value: unknown) => void)[] = [];
+    ai.getDailyFocus.mockImplementation(() => new Promise((resolve) => { requests.push(resolve); }));
+    const { rerender } = render(<FocusSuggestionPanel {...props} />);
+    rerender(<FocusSuggestionPanel {...props} open={false} />);
+    const now = [card({ id: "c2", title: "Call the bank" })];
+    rerender(<FocusSuggestionPanel {...props} cards={now} />);
+    // Still one request at a time.
+    expect(requests).toHaveLength(1);
+    await act(async () => { requests[0]({ suggestions: [], insight: "Old answer" }); });
+    expect(screen.queryByText("Old answer")).toBeNull();
+    expect(requests).toHaveLength(2);
+    expect(ai.getDailyFocus.mock.calls[1][0]).toEqual([expect.objectContaining({ id: "c2" })]);
+    await act(async () => { requests[1]({ suggestions: [{ cardId: "c2", reason: "Due today", priority: 1 }] }); });
+    expect(screen.getByText("Call the bank")).toBeInTheDocument();
+  });
+
+  it("does not keep an answer that lands while it is closed for the next time it opens", async () => {
+    const requests: ((value: unknown) => void)[] = [];
+    ai.getDailyFocus.mockImplementation(() => new Promise((resolve) => { requests.push(resolve); }));
+    const { rerender } = render(<FocusSuggestionPanel {...props} />);
+    rerender(<FocusSuggestionPanel {...props} open={false} />);
+    await act(async () => { requests[0]({ suggestions: [], insight: "Old answer" }); });
+    expect(requests).toHaveLength(1);
+    rerender(<FocusSuggestionPanel {...props} />);
+    expect(screen.queryByText("Old answer")).toBeNull();
+    expect(requests).toHaveLength(2);
+  });
 });
 
 describe("Weekly Plan panel", () => {
@@ -203,6 +232,18 @@ describe("Weekly Plan panel", () => {
       await requests[0].answer(plan("This week goal"));
       expect(screen.getAllByText(/This week goal/)).not.toHaveLength(0);
       expect(requests).toHaveLength(1);
+    });
+
+    it("closing and reopening while a plan is loading asks again for the board as it is now", async () => {
+      const requests = holdAnswers();
+      const { rerender } = render(<WeeklyPlanPanel {...props} />);
+      rerender(<WeeklyPlanPanel {...props} open={false} />);
+      rerender(<WeeklyPlanPanel {...props} cards={[card({ id: "c2", title: "Call the bank" })]} />);
+      expect(requests).toHaveLength(1);
+      await requests[0].answer(plan("Old goal"));
+      expect(screen.queryByText(/Old goal/)).toBeNull();
+      expect(requests).toHaveLength(2);
+      expect(ai.getWeeklyPlan.mock.calls[1][0]).toEqual([expect.objectContaining({ id: "c2" })]);
     });
 
     it("changing week after a plan has loaded takes the old plan off the screen, even if the new week fails", async () => {
@@ -292,6 +333,27 @@ describe("Today view", () => {
     });
     expect(await screen.findByText("AI ranked")).toBeInTheDocument();
     expect(ai.getDailyFocus).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the ranked cards as they are now, and leaves out one that has been finished since", async () => {
+    let answer!: (value: unknown) => void;
+    ai.getDailyFocus.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    const first = card({ title: "Finish the slides" });
+    const second = card({ id: "c2", title: "Old title" });
+    const { rerender } = render(today([first, second]));
+    rerender(today([{ ...first, column: "done" }, { ...second, title: "New title" }]));
+    await act(async () => {
+      answer({ suggestions: [{ cardId: "c1", reason: "Do first", priority: 1 }, { cardId: "c2", reason: "Do next", priority: 2 }] });
+    });
+    expect(screen.getByText("AI ranked")).toBeInTheDocument();
+    expect(screen.queryByText("Do first")).toBeNull();
+    expect(screen.getByText("Do next")).toBeInTheDocument();
+    expect(screen.getByText("New title")).toBeInTheDocument();
+    expect(screen.queryByText("Old title")).toBeNull();
+    // The same holds for a change made after the answer arrived.
+    rerender(today([{ ...first, column: "done" }, { ...second, column: "done" }]));
+    expect(screen.getByText("Rules ranked")).toBeInTheDocument();
+    expect(screen.queryByText("Do next")).toBeNull();
   });
 });
 

@@ -386,6 +386,19 @@ describe("POST /api/ai/agent: the daily limit", () => {
     expect(modelCreate).not.toHaveBeenCalled();
   });
 
+  it("does not keep a failed limit check against the key: nothing ran, so the same submission runs next time", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    consume.mockRejectedValueOnce(new Error("boom"));
+    const failed = await runCommand("add a card to book the venue", SUBMISSION);
+    expect(failed.status).toBe(502);
+    expect(modelCreate).not.toHaveBeenCalled();
+
+    addsOneCard();
+    const res = await runCommand("add a card to book the venue", SUBMISSION);
+    expect(res.status).toBe(200);
+    expect(titles()).toEqual(["Book the venue"]);
+  });
+
   it("counts one request per run, however many model calls the run makes", async () => {
     modelCreate
       .mockResolvedValueOnce(turn([toolUse("t1", "list_cards", {})], "tool_use"))

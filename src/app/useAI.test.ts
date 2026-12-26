@@ -142,19 +142,53 @@ describe("runBoardCommand: the key that makes a retry safe", () => {
     expect(sentKey(1)).toBe(sentKey(0));
   });
 
-  it("stops treating the same words as a retry after ten minutes", async () => {
+  it("keeps the key however long the wait, because the screen still says nothing will be repeated", async () => {
     const now = vi.spyOn(Date, "now");
     now.mockReturnValue(1_000_000);
     const { result } = renderHook(() => useAI());
-    answers.push(timedOut(), timedOut(), done());
+    answers.push(timedOut(), done());
     await run(result, "add a card to book the venue");
-    now.mockReturnValue(1_000_000 + 9 * 60_000);
+    now.mockReturnValue(1_000_000 + 60 * 60_000);
+    expect(result.current.error).toMatch(/nothing already done will be repeated/);
     await run(result, "add a card to book the venue");
     expect(sentKey(1)).toBe(sentKey(0));
-    now.mockReturnValue(1_000_000 + 11 * 60_000);
-    await run(result, "add a card to book the venue");
-    expect(sentKey(2)).not.toBe(sentKey(0));
     now.mockRestore();
+  });
+
+  it("still knows an unanswered command after another one has run in between", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(timedOut(), done(), done());
+    await run(result, "add a card to book the venue");
+    await run(result, "archive the old cards");
+    await run(result, "add a card to book the venue");
+    expect(sentKey(1)).not.toBe(sentKey(0));
+    expect(sentKey(2)).toBe(sentKey(0));
+  });
+
+  it("keeps the key when a retry is turned away before the server looked the first attempt up", async () => {
+    const { result } = renderHook(() => useAI());
+    const couldNotStart = json(503, { ok: false, error: { code: "AI_UNAVAILABLE", message: "The assistant could not start. Try again in a minute." } });
+    const signedOut = json(401, { ok: false, error: { code: "NOT_AUTHENTICATED", message: "Sign in again." } });
+    answers.push(timedOut(), couldNotStart, signedOut, done());
+    for (let i = 0; i < 4; i++) await run(result, "add a card to book the venue");
+    expect(new Set([0, 1, 2, 3].map(sentKey)).size).toBe(1);
+  });
+
+  it("drops the key when a retry gets the first attempt's stored failure", async () => {
+    const { result } = renderHook(() => useAI());
+    const stored = json(502, { ok: false, error: { code: "AI_UNAVAILABLE", message: "The assistant could not complete this request." } }, { "Idempotent-Replayed": "true" });
+    answers.push(timedOut(), stored, done());
+    for (let i = 0; i < 3; i++) await run(result, "tidy the board");
+    expect(sentKey(1)).toBe(sentKey(0));
+    expect(sentKey(2)).not.toBe(sentKey(0));
+  });
+
+  it("says when a result is the earlier attempt's, and only then", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(timedOut(), json(200, { ok: true, data: RESULT }, { "Idempotent-Replayed": "true" }), done());
+    await run(result, "add a card to book the venue");
+    expect((await run(result, "add a card to book the venue"))?.replayed).toBe(true);
+    expect(await run(result, "add a card to book the venue")).not.toHaveProperty("replayed");
   });
 
   it("shows the daily limit message as the server wrote it, with no reference", async () => {

@@ -84,10 +84,10 @@ export default aiHandler<ParseCardResponse>({
     const input = textField(body.input, 1000);
     if (!input) return { kind: "bad_request", error: "Input is required" };
 
-    const givenColumns = options(body.availableColumns, "title");
-    const givenTags = options(body.availableTags, "name");
-    const columns = givenColumns.length ? givenColumns : DEFAULT_COLUMNS;
-    const tags = givenTags.length ? givenTags : DEFAULT_TAGS;
+    // The defaults are for a caller that sent no list. A list with nothing usable in it stays
+    // empty: a default id would name a column or tag that the board does not have.
+    const columns = Array.isArray(body.availableColumns) ? options(body.availableColumns, "title") : DEFAULT_COLUMNS;
+    const tags = Array.isArray(body.availableTags) ? options(body.availableTags, "name") : DEFAULT_TAGS;
     const today = now.toISOString().slice(0, 10);
 
     const list = (items: Option[]) => items.map((item) => `${item.id} (${item.label})`).join("\n");

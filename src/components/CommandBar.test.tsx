@@ -36,9 +36,9 @@ beforeEach(() => {
     "fetch",
     vi.fn((url: string, init: RequestInit) => {
       sent.push({ url, body: JSON.parse(init.body as string) as Record<string, unknown> });
-      const next = answers.shift() as { status?: number; body: unknown } | undefined;
+      const next = answers.shift() as { status?: number; body: unknown; headers?: Record<string, string> } | undefined;
       if (!next) throw new Error(`unexpected request to ${url}`);
-      return Promise.resolve(new Response(JSON.stringify(next.body), { status: next.status ?? 200 }));
+      return Promise.resolve(new Response(JSON.stringify(next.body), { status: next.status ?? 200, headers: next.headers }));
     })
   );
 });
@@ -255,6 +255,15 @@ describe("CommandBar: acting at once, with one Undo", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Undo this command" }));
     expect(await within(panel).findByText("Undid the changes to 1 card.")).toBeInTheDocument();
     expect(sent[2]).toEqual({ url: "/api/ai/agent/undo", body: { runId: "run-12345678" } });
+  });
+
+  it("says when the result on show is what the first attempt did", async () => {
+    renderBar();
+    answers.push({ body: agentResult({ summary: "Added it." }), headers: { "Idempotent-Replayed": "true" } }, { body: agentResult({ summary: "Added another." }) });
+    expect(await submit("add a card")).toHaveTextContent("From your first attempt. Nothing was run again.");
+    await submit("add a card");
+    await waitFor(() => expect(screen.getByRole("status", { name: "Command result" })).toHaveTextContent("Added another."));
+    expect(screen.queryByText(/From your first attempt/)).toBeNull();
   });
 
   it("replaces the last result, and what was undone, when the next command succeeds", async () => {

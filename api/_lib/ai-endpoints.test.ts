@@ -273,6 +273,17 @@ describe("ai/suggest", () => {
     expect(prompt).not.toContain(long);
   });
 
+  it("returns a name with spaces round it exactly as the board has it", async () => {
+    create.mockResolvedValue(answer({ suggestedTags: ["Bug"] }));
+    const reply = await call(suggest, { title: "Fix login", availableTags: [{ id: "t1", name: " Bug " }] });
+    expect(reply.body.suggestedTags).toEqual([" Bug "]);
+  });
+
+  it("suggests nothing for a board that has no tags, instead of tags it does not have", async () => {
+    create.mockResolvedValue(answer({ suggestedTags: ["Bug"] }));
+    expect((await call(suggest, { title: "Fix login", availableTags: [] })).body).toEqual({ success: true, suggestedTags: [] });
+  });
+
   it("returns an empty list when the model picks nothing", async () => {
     create.mockResolvedValue(answer({ suggestedTags: [] }));
     expect((await call(suggest, { title: "Fix login bug", availableTags })).body).toEqual({ success: true, suggestedTags: [] });
@@ -327,6 +338,12 @@ describe("ai/parse-card", () => {
     const prompt = create.mock.calls[0][0].messages[0].content as string;
     expect(prompt).not.toContain(cut);
     expect(prompt).toContain("todo (To Do)");
+  });
+
+  it("gives no tag on a board that has no tags, instead of one it does not have", async () => {
+    create.mockResolvedValue(answer({ title: "Call the plumber", column: "todo", tags: ["high"], dueDate: null, swimlane: null, notes: null }));
+    const reply = await call(parseCard, { ...body, availableTags: [] });
+    expect(reply.body.card).toEqual({ title: "Call the plumber", column: "todo" });
   });
 
   it("drops a date that is not a real calendar date", async () => {
@@ -391,9 +408,9 @@ describe("ai/daily-focus", () => {
   it("does not pass off an empty answer as a clear board: the panel would say there is nothing to do", async () => {
     create.mockResolvedValue(answer({ suggestions: [], insight: null }));
     expect((await call(dailyFocus, { cards })).status).toBe(502);
-    // An empty list that comes with a reason is an answer.
-    create.mockResolvedValue(answer({ suggestions: [], insight: "Everything is waiting on someone else." }));
-    expect((await call(dailyFocus, { cards })).body).toEqual({ success: true, suggestions: [], insight: "Everything is waiting on someone else." });
+    // Nor with a remark: there are cards to pick from, and the panel would show the remark as a clear board.
+    create.mockResolvedValue(answer({ suggestions: [], insight: "You have a busy day." }));
+    expect((await call(dailyFocus, { cards })).status).toBe(502);
   });
 
   it("does not offer a card whose id is too long, and never returns a cut id", async () => {
@@ -421,6 +438,14 @@ describe("ai/daily-focus", () => {
     // The rest are the first plain cards, still in board order.
     expect(sent[3].id).toBe("p0");
     expect(sent[149].id).toBe("p146");
+  });
+
+  it("keeps an overdue card ahead of any number that are only due today", async () => {
+    const dueToday = Array.from({ length: 160 }, (_, i) => ({ id: `d${i}`, title: `Due ${i}`, column: "todo", tags: [], dueDate: "2026-03-10" }));
+    const overdue = { id: "overdue", title: "Send the invoice", column: "todo", tags: [], dueDate: "2026-03-09" };
+    create.mockResolvedValue(answer({ suggestions: [{ reason: "Overdue", priority: "1", cardId: "overdue" }], insight: null }));
+    const reply = await call(dailyFocus, { cards: [...dueToday, overdue] });
+    expect(reply.body.suggestions).toEqual([{ cardId: "overdue", reason: "Overdue", priority: 1 }]);
   });
 
   it("answers an empty board itself: no model call and nothing counted", async () => {

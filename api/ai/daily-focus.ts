@@ -36,7 +36,7 @@ const SCHEMA: JsonSchema = {
 
 const SYSTEM = [
   "You help one person choose what to work on today from their kanban board.",
-  "Pick 3 to 5 cards from <cards>. Prefer, in this order: overdue cards, cards due today, urgent cards, cards already in progress, then quick wins.",
+  "Pick 3 to 5 cards from <cards>, or all of them if there are fewer. Never return an empty list. Prefer, in this order: overdue cards, cards due today, urgent cards, cards already in progress, then quick wins.",
   "- cardId: the id exactly as given in <cards>. Never invent one.",
   '- reason: a few words, such as "Overdue by 2 days" or "Due today".',
   "- priority: 1 to do first, 2 second, 3 third.",
@@ -49,11 +49,13 @@ const SYSTEM = [
  * the prompt asks the model to prefer. Lower comes first.
  */
 function rank(card: FocusCard, today: string): number {
-  if (card.dueDate && card.dueDate.slice(0, 10) <= today) return 0; // overdue or due today
-  if (card.urgency) return 1;
-  if (card.column === "doing") return 2;
-  if (card.dueDate) return 3;
-  return 4;
+  const due = card.dueDate?.slice(0, 10);
+  if (due && due < today) return 0; // overdue
+  if (due === today) return 1;
+  if (card.urgency) return 2;
+  if (card.column === "doing") return 3;
+  if (due) return 4;
+  return 5;
 }
 
 /**
@@ -130,11 +132,10 @@ export default aiHandler<DailyFocusResponse>({
           suggestions.push({ cardId: item.cardId, reason: cleanString(item.reason, 200) ?? "Suggested", priority });
           if (suggestions.length === MAX_SUGGESTIONS) break;
         }
+        // No usable suggestion is not an answer, with or without a remark: there were cards
+        // to pick from, and the panel would tell the person that they have nothing to do.
+        if (suggestions.length === 0) return null;
         const insight = cleanString(value.insight, 300);
-        // Suggestions that all pointed at cards we never sent are not an answer. Nor is an
-        // empty list with no reason: there were cards to pick from, and the panel would
-        // tell the person that they have nothing to do.
-        if (suggestions.length === 0 && (value.suggestions.length > 0 || !insight)) return null;
         return insight ? { suggestions, insight } : { suggestions };
       },
     };

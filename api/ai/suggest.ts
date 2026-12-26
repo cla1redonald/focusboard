@@ -34,9 +34,9 @@ function tagNames(value: unknown): TagName[] {
   const names: TagName[] = [];
   for (const item of value.slice(0, 200)) {
     const raw = typeof item === "string" ? item : isRecord(item) && typeof item.name === "string" ? item.name : "";
-    const name = raw.trim();
+    const trimmed = raw.trim();
     // Names over 200 characters are not offered at all.
-    if (name && name.length <= 200) names.push({ shown: name.slice(0, MAX_SHOWN_CHARS), name });
+    if (trimmed && trimmed.length <= 200) names.push({ shown: trimmed.slice(0, MAX_SHOWN_CHARS), name: raw });
   }
   return names;
 }
@@ -47,8 +47,11 @@ export default aiHandler<SuggestResponse>({
     const title = textField(body.title, 300);
     if (!title) return { kind: "bad_request", error: "Title is required" };
     const description = textField(body.description, 2000);
-    const given = tagNames(body.availableTags);
-    const available: TagName[] = given.length ? given : DEFAULT_TAGS.map((name) => ({ shown: name, name }));
+    // The defaults are for a caller that sent no list, not for a board with no tags.
+    const available: TagName[] = Array.isArray(body.availableTags)
+      ? tagNames(body.availableTags)
+      : DEFAULT_TAGS.map((name) => ({ shown: name, name }));
+    if (available.length === 0) return { kind: "answer", payload: { suggestedTags: [] } };
     // Two names that are the same once cut: the first keeps the entry.
     const byLowerName = new Map<string, string>();
     for (const tag of available) {

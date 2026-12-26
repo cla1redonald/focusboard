@@ -173,6 +173,7 @@ export function registerAgentRoutes(app: Hono<AuthEnv>): void {
     }
 
     const recorded: JournalEntry[] = [];
+    let started = false;
     try {
       // Counted once per run, after the claim: a replay above costs nothing.
       const quota = await agentRouteDeps.consumeAiCall(userId);
@@ -186,6 +187,7 @@ export function registerAgentRoutes(app: Hono<AuthEnv>): void {
         return send(c, failure(429, "RATE_LIMITED", quotaMessage(quota), requestId));
       }
 
+      started = true;
       const result = await runBoardAgent({
         app,
         authHeader,
@@ -221,6 +223,11 @@ export function registerAgentRoutes(app: Hono<AuthEnv>): void {
       });
     } catch (err) {
       logAiError("ai/agent", requestId, err);
+      if (!started) {
+        // The limit check itself failed. A stored failure would answer every repeat of the id.
+        await giveBack("the daily limit could not be checked");
+        return send(c, aiFailure(undefined, requestId));
+      }
       // The run failed inside this server after it had started on the board. The reply
       // must still name the run and what it recorded, or those changes could not be undone.
       if (recorded.length > 0) {

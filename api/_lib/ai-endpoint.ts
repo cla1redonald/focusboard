@@ -17,7 +17,7 @@ import { verifySession } from "./auth.js";
 import { setCorsHeaders, handlePreflight } from "./cors.js";
 import { AI_ERROR_CODES, AI_FAILURES, describeAiError, logAiError, newRequestId, type AiFailure } from "./ai-errors.js";
 import { consumeAiCall, quotaMessage, retryAfterSeconds } from "./ai-quota.js";
-import { callStructured, isRecord, type JsonSchema } from "./ai-structured.js";
+import { callStructured, cut, isRecord, type JsonSchema } from "./ai-structured.js";
 import type { MessagesClient } from "./models.js";
 
 /** Bodies are small JSON. Anything near this size is a mistake or abuse. */
@@ -124,7 +124,7 @@ export function aiHandler<Out extends Record<string, unknown>>(endpoint: AiEndpo
 
 /** A trimmed string from the body, cut to `max` characters; "" when absent or not a string. */
 export function textField(value: unknown, max: number): string {
-  return typeof value === "string" ? value.trim().slice(0, max) : "";
+  return typeof value === "string" ? cut(value.trim(), max) : "";
 }
 
 /** The strings in an array from the body, trimmed, non-empty, cut to `max` each, at most `limit`. */
@@ -132,7 +132,7 @@ export function stringList(value: unknown, limit: number, max: number): string[]
   if (!Array.isArray(value)) return [];
   return value
     .filter((item): item is string => typeof item === "string")
-    .map((item) => item.trim().slice(0, max))
+    .map((item) => cut(item.trim(), max))
     .filter((item) => item !== "")
     .slice(0, limit);
 }

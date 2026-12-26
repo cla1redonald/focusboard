@@ -51,6 +51,8 @@ export function WeeklyPlanPanel({
   const [weekStart, setWeekStart] = React.useState(() => getMonday(new Date()));
   // The week on screen now, readable when an answer lands: the user may have moved on from the week it is for.
   const shownWeekRef = React.useRef(formatDate(weekStart));
+  // Goes up each time the panel closes: an answer belongs to the opening that asked for it.
+  const openingRef = React.useRef(0);
   // Goes up when an answer is thrown away, so the week on screen is asked for in its place.
   const [discardedAnswers, setDiscardedAnswers] = React.useState(0);
   const [suggestions, setSuggestions] = React.useState<PlanSuggestion[]>([]);
@@ -107,6 +109,7 @@ export function WeeklyPlanPanel({
     loadingRef.current = true;
     setLoadFailed(false);
     const askedWeek = formatDate(weekStart);
+    const opening = openingRef.current;
     let result: Awaited<ReturnType<typeof getWeeklyPlan>>;
     try {
       result = await getWeeklyPlan(cardData, {
@@ -117,7 +120,7 @@ export function WeeklyPlanPanel({
       loadingRef.current = false;
     }
 
-    if (askedWeek !== shownWeekRef.current) {
+    if (askedWeek !== shownWeekRef.current || opening !== openingRef.current) {
       setDiscardedAnswers((n) => n + 1);
       return;
     }
@@ -143,6 +146,7 @@ export function WeeklyPlanPanel({
   // Reset when panel closes or week changes
   React.useEffect(() => {
     if (!open) {
+      openingRef.current += 1;
       setHasLoaded(false);
       setSuggestions([]);
       setWeeklyGoal(undefined);

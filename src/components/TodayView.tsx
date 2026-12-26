@@ -72,7 +72,7 @@ export function TodayView({
   const { getDailyFocus, isLoading: aiLoading, error: aiError } = useAI();
   // True when the AI ranking was asked for and failed, so the rules order below is a fallback.
   const [aiFailed, setAiFailed] = React.useState(false);
-  const [aiRecommendations, setAiRecommendations] = React.useState<TodayRecommendation[] | null>(null);
+  const [aiSuggestions, setAiSuggestions] = React.useState<{ cardId: string; reason: string; priority: number }[]>([]);
   const [aiInsight, setAiInsight] = React.useState<string | undefined>();
   const aiAttemptedRef = React.useRef(false);
   const openingRef = React.useRef(0);
@@ -88,6 +88,17 @@ export function TodayView({
     const terminalColumnIds = new Set(columns.filter((column) => column.isTerminal).map((column) => column.id));
     return cards.filter((card) => !card.archivedAt && !terminalColumnIds.has(card.column));
   }, [cards, columns]);
+  // The AI's order over the cards as they are now, not as they were when it was asked: a card
+  // finished or archived since is left out. Null when nothing it picked is still active.
+  const aiRecommendations = React.useMemo(() => {
+    const cardById = new Map(aiCandidateCards.map((card) => [card.id, card]));
+    const recommendations: TodayRecommendation[] = aiSuggestions.flatMap(({ cardId, reason, priority }) => {
+      const card = cardById.get(cardId);
+      const weight = 120 - priority;
+      return card ? [{ card, score: weight, reasons: [{ kind: "ai" as const, label: reason, weight }] }] : [];
+    });
+    return recommendations.length > 0 ? recommendations : null;
+  }, [aiCandidateCards, aiSuggestions]);
   const doingColumn = columns.find((column) => column.id === "doing");
   const wipLimit = doingColumn?.wipLimit ?? 3;
 
@@ -101,7 +112,6 @@ export function TodayView({
     const opening = openingRef.current;
 
     const loadAiRecommendations = async () => {
-      const cardById = new Map(aiCandidateCards.map((card) => [card.id, card]));
       const result = await getDailyFocus(
         aiCandidateCards.map((card) => ({
           id: card.id,
@@ -121,25 +131,8 @@ export function TodayView({
       if (result === null) setAiFailed(true);
       if (!result?.suggestions.length) return;
 
-      const recommendations: TodayRecommendation[] = result.suggestions
-        .flatMap((suggestion) => {
-          const card = cardById.get(suggestion.cardId);
-          if (!card) return [];
-          return [{
-            card,
-            score: 120 - suggestion.priority,
-            reasons: [{
-              kind: "ai" as const,
-              label: suggestion.reason,
-              weight: 120 - suggestion.priority,
-            }],
-          }];
-        });
-
-      if (recommendations.length > 0) {
-        setAiRecommendations(recommendations);
-        setAiInsight(result.insight);
-      }
+      setAiSuggestions(result.suggestions);
+      setAiInsight(result.insight);
     };
 
     void loadAiRecommendations();
@@ -150,7 +143,7 @@ export function TodayView({
     aiAttemptedRef.current = false;
     openingRef.current += 1;
     setAiFailed(false);
-    setAiRecommendations(null);
+    setAiSuggestions([]);
     setAiInsight(undefined);
   }, [open]);
 
@@ -314,7 +307,7 @@ export function TodayView({
               <div>
                 <h3 className="text-sm font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Recommended focus</h3>
                 <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">
-                  {aiInsight ?? "Start with the work that has the clearest reason to matter today."}
+                  {(aiRecommendations && aiInsight) ?? "Start with the work that has the clearest reason to matter today."}
                 </p>
                 {aiFailed && !aiRecommendations && (
                   <p role="status" className="mt-1 text-xs text-amber-700 dark:text-amber-400">

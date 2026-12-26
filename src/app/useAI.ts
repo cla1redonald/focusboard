@@ -9,10 +9,6 @@ const DEFAULT_TIMEOUT_MS = 45000;
 // The command bar's agent makes several model calls. The server stops itself well before this.
 const AGENT_TIMEOUT_MS = 90000;
 const UNDO_TIMEOUT_MS = 30000;
-// How long a submission that got no answer keeps its key. After this the first attempt has
-// certainly ended (the server closes a silent run after 2 minutes), so typing the same
-// words again is a new request, not a retry.
-const RETRY_WINDOW_MS = 10 * 60 * 1000;
 
 /**
  * An AI request that failed. `message` is written for the person using the app.
@@ -194,6 +190,8 @@ export type AgentCommandResult = {
   runId?: string;
   /** True when at least one of the changes can be put back. */
   undoable: boolean;
+  /** True when this is what an earlier attempt did, and nothing ran this time. */
+  replayed?: true;
 };
 
 export type AgentUndoResult = {
@@ -573,8 +571,8 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
     [setError]
   );
 
-  // The submission that has not had an answer yet, with the key it was sent under.
-  const pendingRun = React.useRef<{ instruction: string; key: string; at: number } | null>(null);
+  // The submissions that have not had an answer yet: the words, and the key they were sent under.
+  const unanswered = React.useRef(new Map<string, string>());
 
   // Natural-language board command: runs the server-side agent tool loop.
   // Board changes arrive via Supabase realtime, so callers don't refresh after this resolves.
@@ -582,7 +580,9 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
   // Each submission carries an Idempotency-Key. The server runs a key once and answers a
   // repeat with the first run's result, so pressing Run again after a timeout cannot add
   // the same card twice. The key is kept only while the outcome is unknown (no readable
-  // answer, or "still running") and only for the same words; any real answer ends it.
+  // answer, or "still running") and only for the same words; any real answer ends it. It is
+  // kept however long that takes and whatever else is run in between, because the message
+  // on screen promises that nothing already done will be repeated.
   const runBoardCommand = React.useCallback(
     async (instruction: string): Promise<AgentCommandResult | null> => {
       const text = instruction.trim();
@@ -591,12 +591,11 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
       setIsLoading(true);
       setError(null);
 
-      const held = pendingRun.current;
-      const retrying = held !== null && held.instruction === text && Date.now() - held.at < RETRY_WINDOW_MS;
-      const run = retrying ? held : { instruction: text, key: newSubmissionKey(), at: Date.now() };
-      pendingRun.current = run;
+      const held = unanswered.current.get(text);
+      const submission = held ?? newSubmissionKey();
+      unanswered.current.set(text, submission);
       const settle = () => {
-        if (pendingRun.current === run) pendingRun.current = null;
+        unanswered.current.delete(text);
       };
 
       try {
@@ -604,7 +603,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           "/api/ai/agent",
           {
             method: "POST",
-            headers: { ...(await getAuthHeaders()), "Idempotency-Key": run.key },
+            headers: { ...(await getAuthHeaders()), "Idempotency-Key": submission },
             body: JSON.stringify({ instruction: text }),
           },
           AGENT_TIMEOUT_MS
@@ -615,9 +614,12 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           // Not from the API: an error page from the hosting layer. The run may be going.
           throw new AiRequestError("The server did not answer.", true);
         }
+        const replayed = response.headers.get("Idempotent-Replayed") === "true";
         if (!response.ok || data.ok !== true) {
-          // "Still running" keeps the key, so the next press asks about the same run.
-          if (response.status !== 409) settle();
+          // "Still running" keeps the key, so the next press asks about the same run. So does
+          // a retry turned away for a reason of its own (signed out, the database not
+          // answering): that says nothing about what the first attempt did.
+          if (response.status !== 409 && (held === undefined || replayed)) settle();
           throw new AiRequestError(failureMessage(response, data, "Command failed"), false, undefined, response.status);
         }
         const result = toAgentCommandResult(data.data);
@@ -625,7 +627,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
         // again must ask about that run, not start a second one.
         if (!result) throw new AiRequestError("Command failed");
         settle();
-        return result;
+        return replayed ? { ...result, replayed } : result;
       } catch (err) {
         const noAnswer = err instanceof AiRequestError && err.noAnswer;
         // "Nothing will be repeated" holds because the retry reuses the Idempotency-Key.
@@ -636,8 +638,9 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
           : err instanceof Error
             ? err.message
             : "Unknown error";
-        // A failure before anything was sent (reading the session) leaves nothing to retry.
-        if (!(err instanceof AiRequestError)) settle();
+        // A failure before anything was sent (reading the session) leaves nothing to retry,
+        // unless an earlier attempt was sent.
+        if (!(err instanceof AiRequestError) && held === undefined) settle();
         logger.error("Board command failed", { action: "runBoardCommand" }, err);
         setError(message, err);
         return null;

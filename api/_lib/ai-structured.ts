@@ -86,9 +86,14 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** At most `max` characters, never ending in half an emoji: neither the database nor the model takes one. */
+export function cut(text: string, max: number): string {
+  return text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
+}
+
 /** A trimmed, non-empty string no longer than `max`, or null. */
 export function cleanString(value: unknown, max: number): string | null {
   if (typeof value !== "string") return null;
   const text = value.trim();
-  return text === "" ? null : text.slice(0, max);
+  return text === "" ? null : cut(text, max);
 }

@@ -365,13 +365,13 @@ Returns `{ summary, steps, stoppedAtCap, outcome, changes, runId, undoable }`:
 
 A run writes down each change before making it, and that write is only accepted while the run still holds its claim. So a run that was taken for dead cannot start another change. A step whose result was never recorded is reported as not confirmed, because it may or may not have happened.
 
-The key is claimed before the server checks that AI is set up, so a retry of a finished run gets its stored reply even if the model key has been removed since. A request refused because AI is not set up keeps no claim, as with the daily limit.
+The key is claimed before the server checks that AI is set up, so a retry of a finished run gets its stored reply even if the model key has been removed since. A request refused because AI is not set up keeps no claim, as with the daily limit. Nor does one whose limit check failed.
 
 Inside a run, three more rules apply. No tool call, a read included, starts after the time limit. For a change the limit is checked again after each change has been written down and before it is made, and a change that would start too late is recorded as not made (`outcome: "out_of_time"`). A change whose result is unknown is reported to the model as possibly made, and the same call is not run a second time in that run. And if the server itself fails after the run has changed something, the answer is still a `200` built from the journal, with the `runId`, so the changes are listed and can be undone.
 
 Without a key the route behaves as it always did: every request is a new run.
 
-The web app sends a fresh key with each submission. It keeps the key only while the outcome is unknown (no readable answer, or a 409) and only for the same words, for at most 10 minutes. Any real answer ends it.
+The web app sends a fresh key with each submission. It keeps the key only while the outcome is unknown (no readable answer, or a 409) and only for the same words, however long that takes and whatever else is run in between, until the page is reloaded. Any real answer ends it. A retry that is refused without `Idempotent-Replayed` (signed out, say, or the claim failed) keeps the key too, because that refusal says nothing about the first attempt. When a retry gets the first attempt's result, the command bar says that nothing was run again.
 
 Errors: `400 VALIDATION` (missing or over-long `instruction`, or a malformed key), `403 INSUFFICIENT_SCOPE` (the token lacks `card:write` or `board:read`), `409 ALREADY_ACTIVE`, `422 VALIDATION` (key reused for a different instruction), `429 RATE_LIMITED` (daily AI limit, with `Retry-After`), and `AI_UNAVAILABLE` with status `502` (the model call failed), `503` (the model service is busy, AI is not set up, or the run could not be claimed) or `504` (timed out). A failed change does not fail the request: it is reported in `steps` with `ok: false`. A model failure after the run has already changed something is a `200` with `outcome: "model_error"`, so the changes are still reported. If the run store answers a claim in a shape the server does not recognise, the request is refused with `503` and nothing runs: that answer may mean the key is already held.
 
@@ -508,8 +508,8 @@ Five standalone Vercel functions backing the web app's AI helpers. They are **no
 
 **Shared contract (all five):**
 
-- **Method:** `POST` only (`OPTIONS` handled for CORS; any other method → `405 { error: "Method not allowed" }`).
-- **Auth:** `Authorization: Bearer <supabase access JWT>` verified by `verifySession`: a **session principal only** (no PATs, no webhook secret). Missing or invalid → `401 { error: "Unauthorized" }`.
+- **Method:** `POST` only (`OPTIONS` handled for CORS; any other method → `405 { error: "Method not allowed", requestId }`).
+- **Auth:** `Authorization: Bearer <supabase access JWT>` verified by `verifySession`: a **session principal only** (no PATs, no webhook secret). Missing or invalid → `401 { error: "Unauthorized", requestId }`.
 - **Model:** one Messages API call to Claude Haiku 5.5 (`claude-haiku-5-5`, effort `low`, 4096 output tokens including thinking, at most two attempts of 20 seconds each). Every request that reaches the model is billable.
 - **Structured output:** the call asks for JSON that matches a fixed schema (`output_config.format` with `type: "json_schema"`). The server reads the answer from the reply's last text block, chosen by type, and only when the reply finished normally. It then checks the JSON against the request: card ids, tags, columns and dates that were not in the request are dropped. There is no made-up fallback: if the model gives no usable answer the endpoint says so.
 - **Untrusted text:** card titles, notes and typed input are wrapped in tags in the prompt, and the system prompt says to treat them as data, not instructions.
@@ -538,15 +538,15 @@ Break a task into ordered, actionable subtasks. Body: `{ title* (required), note
 
 #### `POST /api/ai/daily-focus`
 
-Pick up to 5 cards to focus on today. Body: `{ cards*: CardInput[], completedToday?, avgCycleTime?, wipLimit? }`. Blocked and done cards are filtered out first, and at most 150 cards are sent to the model. On a bigger board the 150 are chosen in this order: due today or overdue, then marked urgent, then in progress, then with a later due date, then the rest in board order. A card whose id is longer than 100 characters is not offered. Returns `{ success, suggestions: [{ cardId, reason, priority: 1|2|3 }], insight? }`. A suggestion for a card id that was not in the request is dropped. No usable suggestion and no insight is `502 AI_NO_RESULT`, not an empty list. An empty board gets a fixed insight with no model call and nothing counted against the daily limit.
+Pick up to 5 cards to focus on today. Body: `{ cards*: CardInput[], completedToday?, avgCycleTime?, wipLimit? }`. Blocked and done cards are filtered out first, and at most 150 cards are sent to the model. On a bigger board the 150 are chosen in this order: overdue, then due today, then marked urgent, then in progress, then with a later due date, then the rest in board order. A card whose id is longer than 100 characters is not offered. Returns `{ success, suggestions: [{ cardId, reason, priority: 1|2|3 }], insight? }`. A suggestion for a card id that was not in the request is dropped. No usable suggestion is `502 AI_NO_RESULT`, with or without an insight, not an empty list. An empty board gets a fixed insight with no model call and nothing counted against the daily limit.
 
 #### `POST /api/ai/parse-card`
 
-Parse a natural-language task request into structured card fields. Body: `{ input* (required), availableColumns?: {id,title}[], availableTags?: {id,name}[] }`. Returns `{ success, card: { title, column?, tags?, dueDate?, swimlane?, notes? } }`. `column` and `tags` are kept only if they are on the board (a column or tag whose id is longer than 100 characters is not offered), and `dueDate` only if it is a real calendar date. If the model gives no title the endpoint answers `502 AI_NO_RESULT`; the web app then adds the card with the typed text as its title.
+Parse a natural-language task request into structured card fields. Body: `{ input* (required), availableColumns?: {id,title}[], availableTags?: {id,name}[] }`. Returns `{ success, card: { title, column?, tags?, dueDate?, swimlane?, notes? } }`. `column` and `tags` are kept only if they are on the board (a column or tag whose id is longer than 100 characters is not offered). Leave a list out and a default set is used; send an empty one and none is returned. `dueDate` is kept only if it is a real calendar date. If the model gives no title the endpoint answers `502 AI_NO_RESULT`; the web app then adds the card with the typed text as its title.
 
 #### `POST /api/ai/suggest`
 
-Suggest up to 3 tags for a card title. Body: `{ title* (required), availableTags?: {id,name}[] }`. Returns `{ success, suggestedTags: string[] }`: tag **names**, spelled as the board spells them, and only tags that exist. A tag name longer than 60 characters is shown to the model cut to 60 and returned whole.
+Suggest up to 3 tags for a card title. Body: `{ title* (required), availableTags?: {id,name}[] }`. Returns `{ success, suggestedTags: string[] }`: tag **names**, spelled as the board spells them, and only tags that exist. A tag name longer than 60 characters is shown to the model cut to 60 and returned whole. Leave `availableTags` out and a default set is used; send a list with no usable tag and the answer is an empty list with no model call.
 
 #### `POST /api/ai/weekly-plan`
 

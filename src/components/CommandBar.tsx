@@ -250,6 +250,9 @@ export function CommandBar({
             // The error above is for a newer command. Without this the old result reads as its answer.
             <p className="mb-1 text-xs font-medium text-gray-500 dark:text-gray-400">From your earlier command</p>
           )}
+          {result.replayed && (
+            <p className="mb-1 text-xs font-medium text-gray-500 dark:text-gray-400">From your first attempt. Nothing was run again.</p>
+          )}
           <div className="flex items-start gap-2">
             <div className={`max-h-48 min-w-0 flex-1 overflow-y-auto ${undone ? "opacity-60" : ""}`}>
               <FormattedReply text={result.summary} />

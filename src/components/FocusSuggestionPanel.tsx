@@ -34,6 +34,10 @@ export function FocusSuggestionPanel({
   // runs twice (React's development double run, or the cards changing while it loads),
   // and each one counts against the daily limit.
   const loadingRef = React.useRef(false);
+  // Goes up each time the panel closes: an answer belongs to the opening that asked for it.
+  const openingRef = React.useRef(0);
+  // Goes up when an answer is thrown away, so the board as it is now is asked about in its place.
+  const [discardedAnswers, setDiscardedAnswers] = React.useState(0);
   const [suggestions, setSuggestions] = React.useState<FocusSuggestion[]>([]);
   const [insight, setInsight] = React.useState<string | undefined>();
   const [dismissed, setDismissed] = React.useState<Set<string>>(new Set());
@@ -61,6 +65,7 @@ export function FocusSuggestionPanel({
     if (loadingRef.current) return;
     loadingRef.current = true;
     setLoadFailed(false);
+    const opening = openingRef.current;
     let result: Awaited<ReturnType<typeof getDailyFocus>>;
     try {
       result = await getDailyFocus(cardData, {
@@ -70,6 +75,11 @@ export function FocusSuggestionPanel({
       });
     } finally {
       loadingRef.current = false;
+    }
+
+    if (opening !== openingRef.current) {
+      setDiscardedAnswers((n) => n + 1);
+      return;
     }
 
     if (result) {
@@ -88,11 +98,12 @@ export function FocusSuggestionPanel({
     // A failed load waits for "Try again". It is not sent again by itself.
     if (!open || hasLoaded || loadFailed) return;
     void loadSuggestions();
-  }, [open, hasLoaded, loadFailed, loadSuggestions]);
+  }, [open, hasLoaded, loadFailed, loadSuggestions, discardedAnswers]);
 
   // Reset when panel closes
   React.useEffect(() => {
     if (!open) {
+      openingRef.current += 1;
       setHasLoaded(false);
       setSuggestions([]);
       setInsight(undefined);
