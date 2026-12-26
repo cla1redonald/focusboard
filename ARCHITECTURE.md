@@ -269,7 +269,8 @@ When Supabase is configured:
    (`SyncStatus.tsx`, bottom left) says saved, saving, offline, or could not
    save with a Retry button, and shows a standing notice while no load has
    answered. The browser asks before a tab with unsaved changes closes, and
-   signing out sends what is waiting first and asks if it could not be sent.
+   signing out sends what is waiting first (board and metrics) and asks if it
+   could not be sent.
    When realtime reconnects, the tab comes back after a while, or the command
    bar finishes a run, the client reads the server again and merges what it
    missed (`catchUpWithCloud`). A save that follows a failed save or a dropped
@@ -385,10 +386,13 @@ filterCards(cards, filter) {
   (a save elsewhere, an agent's edit), the draft is merged with the change
   the way the reducer merges (`mergeRemoteChange`): what was typed here wins,
   every other field takes the new value, and a notice names the fields where
-  saving will replace the other change. Nothing typed is thrown away.
-- Clicking the backdrop or the X with unsaved changes does not close the
-  editor: a notice asks to save or to choose Cancel. Cancel is the one way to
-  discard. Archive and Complete do the same check.
+  saving will replace the other change.
+- Clicking the backdrop or the X, or pressing Escape, with unsaved changes does
+  not close the editor: a notice asks to save, or to discard with its own
+  button (Cancel in the footer discards too). Archive and Complete do the same
+  check. Escape is left to whatever is inside or on top first (a drag, the
+  command palette).
+- The dialog takes the focus when it opens and gives it back when it closes.
 - If the card is deleted or archived elsewhere while it is open, the editor
   says so and keeps the draft.
 - Attachments are added with a functional update, so two files uploaded at

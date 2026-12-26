@@ -55,7 +55,19 @@ export function nonCardsOf(state: AppState): Record<string, unknown> {
  * logic is exercised against real(ish) server behavior: updates and deletes
  * only land when the version filter matches, exactly like Postgres.
  */
-export function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbRow[]; blobError?: boolean } = {}) {
+export function makeDb(
+  opts: {
+    blob?: Record<string, unknown> | null;
+    rows?: DbRow[];
+    blobError?: boolean;
+    /**
+     * Cut every read of the cards at this many rows, as the server does, and
+     * answer reads made in pages. Without it no read is cut, and a read made
+     * in pages fails.
+     */
+    rowCap?: number;
+  } = {}
+) {
   const rows = new Map<string, DbRow>((opts.rows ?? []).map((r) => [r.id, { ...r }]));
   let blob = opts.blob ?? null;
   let blobUpdatedAt: string | undefined;
@@ -77,6 +89,8 @@ export function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbR
     throwUpdate?: (id: string) => boolean;
     /** Return true to make a read of all cards fail. */
     failCardsRead?: () => boolean;
+    /** Return true to make one page of a read made in pages fail. `after`: the id the page starts after. */
+    failCardsPage?: (after: string | undefined) => boolean;
     /** Return true to refuse a write outright: nothing is applied and the answer is an error. */
     refuseWrite?: (kind: "insert" | "update" | "delete" | "board") => boolean;
   } = {};
@@ -95,6 +109,8 @@ export function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbR
     const filters: Record<string, unknown> = {};
     let op: "select" | "update" | "delete" = "select";
     let updatePayload: Record<string, unknown> = {};
+    let paged = false;
+    let after: string | undefined;
 
     const allRows = () =>
       [...rows.values()].map((r) => ({ id: r.id, card_json: r.card_json, version: r.version, updated_at: r.updated_at }));
@@ -131,6 +147,17 @@ export function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbR
       },
       eq(col: string, val: unknown) {
         filters[col] = val;
+        return b;
+      },
+      gt(_col: string, val: string) {
+        after = val;
+        return b;
+      },
+      order() {
+        paged = true;
+        return b;
+      },
+      limit() {
         return b;
       },
       maybeSingle: async () => {
@@ -190,7 +217,14 @@ export function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbR
       // Awaiting the bare select().eq() chain resolves every row (the load path).
       then(resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) {
         // The rows are read now; the hook runs before the answer is delivered.
-        const data = allRows();
+        let data = allRows();
+        if (paged) {
+          data = data.sort((x, y) => (x.id < y.id ? -1 : 1)).filter((r) => after === undefined || r.id > after);
+          if (opts.rowCap === undefined || hooks.failCardsPage?.(after)) {
+            return Promise.resolve({ data: null, error: { code: "NETWORK", message: "page failed" } }).then(resolve, reject);
+          }
+        }
+        if (opts.rowCap !== undefined) data = data.slice(0, opts.rowCap);
         calls.cardReads++;
         hooks.cardsRead?.();
         if (hooks.failCardsRead?.()) {

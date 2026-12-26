@@ -13,7 +13,7 @@ const VIEWS: Record<Exclude<Status["state"], "off">, (unsaved: boolean) => { tex
   }),
   offline: (unsaved) =>
     unsaved
-      ? { text: "Offline. Your changes are kept here and will be saved when you are back online.", notice: true }
+      ? { text: "Offline. Your changes are kept in this tab and will be saved when you are back online. Keep this tab open.", notice: true }
       : { text: "Offline", notice: true },
   failed: () => ({ text: "Could not save. Trying again.", notice: true }),
 };
@@ -21,25 +21,40 @@ const VIEWS: Record<Exclude<Status["state"], "off">, (unsaved: boolean) => { tex
 /**
  * The one place the board says whether the owner's work has reached the
  * server. Quiet while it has; a plain notice while it has not.
+ *
+ * Every edit goes through "Saving" and "Saved", so a screen reader is not told
+ * about those: it hears the notices, and "Saved" once when one is over.
  */
 export function SyncStatus() {
   const status = React.useSyncExternalStore(subscribeSyncStatus, getSyncStatus, getSyncStatus);
-  if (status.state === "off") return null;
-  const view = VIEWS[status.state](status.unsaved);
+  const view = status.state === "off" ? null : VIEWS[status.state](status.unsaved);
+
+  const [spoken, setSpoken] = React.useState("");
+  const toSay = !view ? "" : view.notice ? view.text : status.state === "saved" && spoken ? view.text : spoken;
+  if (toSay !== spoken) setSpoken(toSay);
+
+  // Always on the page, so that it is already there when its text changes.
+  const announcer = (
+    <div role="status" aria-live="polite" className="sr-only">
+      {toSay}
+    </div>
+  );
+  if (!view) return announcer;
 
   return (
+    <>
+    {announcer}
     <div
-      role="status"
-      aria-live="polite"
       data-testid="sync-status"
       data-state={status.state}
       className={
         view.notice
-          ? "fixed bottom-3 left-3 z-40 flex max-w-sm items-center gap-2 rounded-lg border border-amber-500/40 bg-white/95 px-3 py-2 text-xs text-amber-800 shadow-sm backdrop-blur dark:border-amber-400/40 dark:bg-gray-900/95 dark:text-amber-300"
+          ? "fixed bottom-3 left-3 z-40 flex max-w-[min(24rem,calc(100vw-1.5rem))] items-center gap-2 rounded-lg border border-amber-500/40 bg-white/95 px-3 py-2 text-xs text-amber-800 shadow-sm backdrop-blur dark:border-amber-400/40 dark:bg-gray-900/95 dark:text-amber-300"
           : "fixed bottom-3 left-3 z-40 rounded-lg bg-white/70 px-2 py-1 text-xs text-gray-500 backdrop-blur dark:bg-gray-900/70 dark:text-gray-400"
       }
     >
-      <span>{view.text}</span>
+      {/* A notice is in the announcer already; reading it twice helps nobody. */}
+      <span aria-hidden={view.notice}>{view.text}</span>
       {status.state === "failed" && (
         <button
           type="button"
@@ -50,5 +65,6 @@ export function SyncStatus() {
         </button>
       )}
     </div>
+    </>
   );
 }

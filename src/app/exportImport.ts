@@ -132,6 +132,25 @@ export function validateImportData(jsonString: string): ImportValidationResult {
     return validateAppState(obj.data as Record<string, unknown>);
   }
 
+  // A backup from a version of the app this one does not know. Read as a bare
+  // board it would look like an empty one, and replacing the board with it
+  // would delete every card.
+  if (obj.data !== undefined && obj.version !== undefined) {
+    return {
+      valid: false,
+      errors: ["This backup was made by a different version of the app and cannot be read here."],
+      warnings: [],
+    };
+  }
+  // The same for a file that is not a backup of a board at all.
+  if (obj.cards === undefined && obj.columns === undefined && obj.settings === undefined) {
+    return {
+      valid: false,
+      errors: ["This file does not hold a board: it has no cards, columns or settings."],
+      warnings: [],
+    };
+  }
+
   // Try to parse as raw AppState
   return validateAppState(obj);
 }

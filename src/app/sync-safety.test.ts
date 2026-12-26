@@ -28,8 +28,8 @@ const row = (id: string, over: Partial<Card> = {}, version = 1): DbRow => ({
  * `handOver`: after applying a change from the server the model queues a save
  * of the merged state, as the board's save effect does.
  */
-async function open(rows: DbRow[] = [row("card-1")], options: { handOver?: boolean } = {}) {
-  const db = makeDb({ blob: nonCardsOf(baseState), rows });
+async function open(rows: DbRow[] = [row("card-1")], options: { handOver?: boolean; rowCap?: number } = {}) {
+  const db = makeDb({ blob: nonCardsOf(baseState), rows, rowCap: options.rowCap });
   const sync: Sync = await importSyncWith(db);
   // Loaded for a named account, as the board does it: the status follows those loads.
   const load = await sync.loadCloudState(TEST_USER);
@@ -994,7 +994,386 @@ describe("a catch-up read that may have been cut short", () => {
   });
 });
 
+describe("a board with more cards than one read returns", () => {
+  const many = (count: number): DbRow[] =>
+    Array.from({ length: count }, (_, i) => row(`card-${String(i).padStart(5, "0")}`, { title: `Invented card ${i}` }));
+
+  it("loads every card, and a save after it deletes none", async () => {
+    const t = await open(many(2300), { rowCap: 1000 });
+    expect(t.app().cards).toHaveLength(2300);
+    expect(new Set(t.app().cards.map((c) => c.id)).size).toBe(2300);
+    t.edit(retitle("card-02299", "Changed"));
+    expect(await t.save()).toBe(true);
+    expect(t.db.calls.cardDeletes).toHaveLength(0);
+    expect(t.db.rows.size).toBe(2300);
+    expect(t.db.rows.get("card-02299")!.card_json.title).toBe("Changed");
+  });
+
+  it("the catch-up sees a card added, changed and deleted elsewhere past the first thousand", async () => {
+    const t = await open(many(1200), { rowCap: 1000 });
+    t.db.rows.delete("card-01150");
+    t.db.rows.set("card-01160", row("card-01160", { title: "Changed elsewhere" }, 2));
+    t.db.rows.set("card-01999", row("card-01999", { title: "Added elsewhere" }));
+    expect(await t.sync.catchUpWithCloud()).toBe(true);
+    const change = t.onCards.mock.calls[0]![0];
+    expect(change.removes).toEqual(["card-01150"]);
+    expect(change.upserts.map((c) => c.id).sort()).toEqual(["card-01160", "card-01999"]);
+  });
+
+  it("a card deleted between two pages does not make the read miss another", async () => {
+    const t = await open(many(1200), { rowCap: 1000 });
+    let pages = 0;
+    t.db.hooks.failCardsPage = (after) => {
+      // Just before the second page is read, a card from the first one goes.
+      if (after !== undefined && ++pages === 1) t.db.rows.delete("card-00003");
+      return false;
+    };
+    expect(await t.sync.catchUpWithCloud()).toBe(true);
+    expect(t.onCards).not.toHaveBeenCalled();
+  });
+
+  it("a page that fails during the load makes the load fail: the missing cards are not taken for deleted ones", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = makeDb({ blob: nonCardsOf(baseState), rows: many(1200), rowCap: 1000 });
+    db.hooks.failCardsPage = (after) => after !== undefined;
+    const sync = await importSyncWith(db);
+    expect((await sync.loadCloudState(TEST_USER)).kind).toBe("unavailable");
+    expect(sync.getSyncStatus().state).toBe("unavailable");
+    db.hooks.failCardsPage = undefined;
+    expect((await sync.loadCloudState(TEST_USER)).kind).toBe("loaded");
+  });
+
+  it("a page that fails during a catch-up removes nothing", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = await open(many(1200), { rowCap: 1000 });
+    t.db.hooks.failCardsPage = () => true;
+    expect(await t.sync.catchUpWithCloud()).toBe(true);
+    expect(t.onCards).not.toHaveBeenCalled();
+  });
+});
+
+describe("what counts as unsaved", () => {
+  const fail = (t: Awaited<ReturnType<typeof open>>) => (t.db.hooks.refuseWrite = () => true);
+
+  it("a state that only holds what the server sent is queued without a word, and asks nothing on close", async () => {
+    vi.useFakeTimers();
+    const t = await open();
+    t.sync.debouncedSaveToSupabase(t.app(), t.seq(), TEST_USER, false);
+    expect(t.sync.getSyncStatus()).toEqual({ state: "saved", unsaved: false });
+    const closing = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(closing);
+    expect(closing.defaultPrevented).toBe(false);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(t.sync.getSyncStatus()).toEqual({ state: "saved", unsaved: false });
+    expect(t.db.calls.blobUpserts).toHaveLength(0);
+  });
+
+  it("says Saving from the moment the save sends something, not only if it fails", async () => {
+    const t = await open();
+    const during: unknown[] = [];
+    t.db.hooks.cardWrite = () => during.push(t.sync.getSyncStatus());
+    vi.useFakeTimers();
+    t.sync.debouncedSaveToSupabase(t.edit(retitle("card-1", "Merged here")), t.seq(), TEST_USER, false);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(during).toEqual([{ state: "saving", unsaved: true }]);
+    expect(t.sync.getSyncStatus()).toEqual({ state: "saved", unsaved: false });
+  });
+
+  it("it does count once the save finds something to send, and until that lands", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = await open();
+    fail(t);
+    t.sync.debouncedSaveToSupabase(t.edit(retitle("card-1", "Merged here")), t.seq(), TEST_USER, false);
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(t.sync.getSyncStatus()).toEqual({ state: "saving", unsaved: true });
+    t.db.hooks.refuseWrite = undefined;
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(t.sync.getSyncStatus()).toEqual({ state: "saved", unsaved: false });
+    expect(t.db.rows.get("card-1")!.card_json.title).toBe("Merged here");
+  });
+
+  it("a change made here stays unsaved when a server change is queued on top of it", async () => {
+    vi.useFakeTimers();
+    const t = await open();
+    t.sync.debouncedSaveToSupabase(t.edit(retitle("card-1", "Mine")), t.seq(), TEST_USER);
+    t.sync.debouncedSaveToSupabase(t.app(), t.seq(), TEST_USER, false);
+    expect(t.sync.getSyncStatus()).toEqual({ state: "saving", unsaved: true });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(t.sync.getSyncStatus()).toEqual({ state: "saved", unsaved: false });
+  });
+});
+
+describe("another device's board, when this one cannot count on an event", () => {
+  type Settings = AppState["settings"];
+  const setting = (change: Partial<Record<keyof Settings, unknown>>) => (state: AppState): AppState => ({
+    ...state,
+    settings: { ...state.settings, ...change } as Settings,
+  });
+  const report = (t: Awaited<ReturnType<typeof open>>, status: string) => {
+    for (const call of t.db.mockChannel.subscribe.mock.calls) ((call as unknown[])[0] as (s: string) => void)(status);
+  };
+  /** Another device saves the board the server holds, with one thing changed. Returns its event. */
+  const elsewhere = (t: Awaited<ReturnType<typeof open>>, change: Record<string, unknown>, at: string) => {
+    const now = t.db.currentBlob() as { settings: Record<string, unknown> };
+    const next = { ...now, settings: { ...now.settings, ...change } };
+    t.db.setBlob(next, at);
+    return { new: { user_id: TEST_USER, state: next, updated_at: at } };
+  };
+  const server = (t: Awaited<ReturnType<typeof open>>) => t.db.currentBlob() as { settings: Settings; tags: unknown[] };
+  /** The event of the last board this client sent. */
+  const ownEvent = (t: Awaited<ReturnType<typeof open>>) => {
+    const sent = t.db.calls.blobUpserts.at(-1)!;
+    return { new: { user_id: TEST_USER, state: sent.state, updated_at: sent.updated_at } };
+  };
+
+  // Found on a live run. The first write of a new account's board is an
+  // INSERT, and the subscription listens for UPDATEs: no event ever comes.
+  // The client waited for one all the same, with no board to compare with,
+  // and took the next board from another device whole: the change made here
+  // and not yet saved was gone from the screen and from the server.
+  it.each(["setting", "tag"] as const)(
+    "a new account: a change that could not be saved survives another device's %s",
+    async (kind) => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const db = makeDb({ blob: null, rows: [] });
+      const sync = await importSyncWith(db);
+      expect((await sync.loadCloudState(TEST_USER)).kind).toBe("empty");
+      let app: AppState = { ...baseState, cards: [] };
+      let seq = sync.getSyncSeq();
+      sync.subscribeToBoardChanges(TEST_USER, {
+        onCards: () => {},
+        onBoard: (board: Record<string, unknown>, base: Record<string, unknown> | null, at: number) => {
+          const merged = base ? mergeRemoteChange(nonCardsOf(app), base, board) : board;
+          app = { ...(merged as unknown as AppState), cards: app.cards };
+          seq = Math.max(seq, at);
+          sync.debouncedSaveToSupabase(app, seq, TEST_USER);
+        },
+      } as never);
+      for (const call of db.mockChannel.subscribe.mock.calls) ((call as unknown[])[0] as (s: string) => void)("SUBSCRIBED");
+      await vi.advanceTimersByTimeAsync(500);
+      sync.debouncedSaveToSupabase(app, seq, TEST_USER);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(db.calls.blobUpserts).toHaveLength(1); // the INSERT
+
+      // Two seconds later a setting is changed here, and the write is refused.
+      await vi.advanceTimersByTimeAsync(2000);
+      db.hooks.refuseWrite = (what) => what === "board";
+      app = setting({ celebrations: false })(app);
+      sync.debouncedSaveToSupabase(app, seq, TEST_USER);
+      await vi.advanceTimersByTimeAsync(1500);
+
+      // Another device saves something else. Its event arrives.
+      const held = db.currentBlob() as { settings: Record<string, unknown> };
+      const theirs =
+        kind === "tag"
+          ? { ...held, tags: [{ id: "tag-b", name: "B", color: "#000000", categoryId: "c" }] }
+          : { ...held, settings: { ...held.settings, staleCardThreshold: 14 } };
+      const at = new Date().toISOString();
+      db.setBlob(theirs, at);
+      db.fire("UPDATE", "app_state", { new: { user_id: TEST_USER, state: theirs, updated_at: at } });
+      db.hooks.refuseWrite = undefined;
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      const board = db.currentBlob() as { settings: Settings; tags: unknown[] };
+      expect(app.settings.celebrations).toBe(false);
+      expect(board.settings.celebrations).toBe(false);
+      if (kind === "tag") expect(board.tags).toHaveLength(1);
+      else expect(board.settings.staleCardThreshold).toBe(14);
+    }
+  );
+
+  it("while realtime stays down, every board save reads the board first, not only the first one", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = await open([]);
+    report(t, "CHANNEL_ERROR");
+    t.edit(setting({ staleCardThreshold: 14 }));
+    expect(await t.save()).toBe(true);
+    elsewhere(t, { staleBacklogThreshold: 14 }, "2026-11-02T10:00:00.000Z"); // no event
+    t.edit(setting({ celebrations: false }));
+    await t.save();
+    expect(await t.save()).toBe(true); // the merged board
+    expect(server(t).settings).toMatchObject({ staleCardThreshold: 14, staleBacklogThreshold: 14, celebrations: false });
+  });
+
+  it("so does a save made after the load and before realtime has joined", async () => {
+    const t = await open([]);
+    elsewhere(t, { staleBacklogThreshold: 14 }, "2026-11-02T10:00:00.000Z"); // no event
+    t.edit(setting({ staleCardThreshold: 14 }));
+    await t.save();
+    expect(await t.save()).toBe(true);
+    expect(server(t).settings).toMatchObject({ staleCardThreshold: 14, staleBacklogThreshold: 14 });
+  });
+
+  it("a save made before realtime joined is not waited for: a board that arrives later is newer than it", async () => {
+    const t = await open([]);
+    t.edit(setting({ staleCardThreshold: 14 }));
+    expect(await t.save()).toBe(true); // no event will come for this
+    report(t, "SUBSCRIBED");
+    // Another device puts the setting back, before the catch-up has run.
+    t.db.fire("UPDATE", "app_state", elsewhere(t, { staleCardThreshold: 7 }, "2026-11-02T10:00:05.000Z"));
+    expect(t.app().settings.staleCardThreshold).toBe(7);
+    t.edit(setting({ celebrations: false }));
+    expect(await t.save()).toBe(true);
+    expect(server(t).settings.staleCardThreshold).toBe(7);
+  });
+
+  it("a write whose answer was lost and whose event then came plays no part in a later catch-up", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = await open([]);
+    t.edit(setting({ staleCardThreshold: 14 }));
+    t.db.hooks.loseResponse = (kind) => kind === "board";
+    expect(await t.save()).toBe(false);
+    t.db.hooks.loseResponse = undefined;
+    t.db.fire("UPDATE", "app_state", ownEvent(t));
+    expect(await t.save()).toBe(true);
+    expect(t.db.calls.blobUpserts).toHaveLength(1);
+
+    t.db.fire("UPDATE", "app_state", elsewhere(t, { staleBacklogThreshold: 14 }, "2026-11-02T10:00:00.000Z"));
+    // Missed: the same device puts it back, and changes something else.
+    elsewhere(t, { staleBacklogThreshold: 7, autoArchive: false }, "2026-11-02T10:05:00.000Z");
+    expect(await t.sync.catchUpWithCloud()).toBe(true);
+    expect(t.app().settings).toMatchObject({ autoArchive: false, staleBacklogThreshold: 7 });
+  });
+
+  it("a board built on a write whose answer was lost does not undo what was typed since", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = await open([]);
+    t.edit(setting({ staleCardThreshold: 14 }));
+    t.db.hooks.loseResponse = (kind) => kind === "board";
+    expect(await t.save()).toBe(false);
+    t.db.hooks.loseResponse = undefined;
+    t.edit(setting({ staleCardThreshold: 21 }));
+
+    // Theirs went on top of ours, and its event is the first one seen here.
+    t.db.fire("UPDATE", "app_state", elsewhere(t, { staleBacklogThreshold: 30 }, "2026-11-02T10:00:00.000Z"));
+    expect(t.app().settings).toMatchObject({ staleCardThreshold: 21, staleBacklogThreshold: 30 });
+
+    // From here on that write is known to have landed: putting a setting back
+    // to the value it held is their change, and is taken.
+    t.db.fire("UPDATE", "app_state", elsewhere(t, { staleBacklogThreshold: 7 }, "2026-11-02T10:01:00.000Z"));
+    expect(t.app().settings).toMatchObject({ staleCardThreshold: 21, staleBacklogThreshold: 7 });
+    t.db.fire("UPDATE", "app_state", elsewhere(t, { staleBacklogThreshold: 30 }, "2026-11-02T10:02:00.000Z"));
+    // The same when a read finds it.
+    elsewhere(t, { staleBacklogThreshold: 7, autoArchive: false }, "2026-11-02T10:03:00.000Z");
+    expect(await t.sync.catchUpWithCloud()).toBe(true);
+    expect(t.app().settings).toMatchObject({ staleCardThreshold: 21, staleBacklogThreshold: 7, autoArchive: false });
+
+    expect(await t.save()).toBe(true);
+    expect(server(t).settings).toMatchObject({ staleCardThreshold: 21, staleBacklogThreshold: 7, autoArchive: false });
+  });
+
+  it("older boards that arrive after a catch-up has read the newest do not undo what was saved here since", async () => {
+    const t = await open([]);
+    report(t, "SUBSCRIBED");
+    await t.sync.catchUpWithCloud();
+    const late = [
+      elsewhere(t, { staleBacklogThreshold: 3 }, "2026-11-02T10:00:00.000Z"),
+      elsewhere(t, { staleBacklogThreshold: 14 }, "2026-11-02T10:00:02.000Z"),
+    ];
+    expect(await t.sync.catchUpWithCloud()).toBe(true);
+    expect(t.app().settings.staleBacklogThreshold).toBe(14);
+    t.edit(setting({ staleBacklogThreshold: 30 }));
+    expect(await t.save()).toBe(true);
+    for (const event of [...late, ownEvent(t)]) t.db.fire("UPDATE", "app_state", event);
+    expect(t.app().settings.staleBacklogThreshold).toBe(30);
+    await t.save();
+    expect(server(t).settings.staleBacklogThreshold).toBe(30);
+  });
+
+  it("a board taken for older than a save of ours is checked with a read too: the save's own event may be lost", async () => {
+    vi.useFakeTimers();
+    const t = await open([], { handOver: true });
+    report(t, "SUBSCRIBED");
+    await vi.advanceTimersByTimeAsync(500);
+    t.edit(setting({ staleBacklogThreshold: 14 }));
+    expect(await t.save()).toBe(true);
+    // The event of that save never comes. Another device puts the setting back.
+    t.db.fire("UPDATE", "app_state", elsewhere(t, { staleBacklogThreshold: 7 }, new Date().toISOString()));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(t.app().settings.staleBacklogThreshold).toBe(7);
+    expect(server(t).settings.staleBacklogThreshold).toBe(7);
+  });
+
+  it("a board held back as older is checked with another read: if it was newer after all, it is shown", async () => {
+    vi.useFakeTimers();
+    const t = await open([], { handOver: true });
+    report(t, "SUBSCRIBED");
+    await vi.advanceTimersByTimeAsync(500);
+    // A catch-up reads a board whose own event is then lost.
+    elsewhere(t, { staleBacklogThreshold: 3 }, "2026-11-02T10:00:00.000Z");
+    expect(await t.sync.catchUpWithCloud()).toBe(true);
+    // The next one is newer, and arrives.
+    t.db.fire("UPDATE", "app_state", elsewhere(t, { staleBacklogThreshold: 14 }, "2026-11-02T10:00:03.000Z"));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(t.app().settings.staleBacklogThreshold).toBe(14);
+  });
+});
+
+describe("a card whose earlier write or delete is still in the air", () => {
+  it("a new card changed elsewhere before its lost insert was settled keeps what was typed into it here", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = await open([]);
+    t.edit((state) => ({ ...state, cards: [makeCard("new-1", { title: "New" })] }));
+    t.db.hooks.loseResponse = (kind) => kind === "insert";
+    expect(await t.save()).toBe(false);
+    t.db.hooks.loseResponse = undefined;
+    const held = t.db.rows.get("new-1")!;
+    t.db.rows.set("new-1", { ...held, card_json: { ...held.card_json, tags: ["agent"] }, version: 2, updated_at: "2026-11-02T10:00:00.000Z" });
+    t.edit((state) => ({ ...state, cards: state.cards.map((c) => ({ ...c, notes: "typed here" })) }));
+    await t.save();
+    await t.save();
+    expect(t.app().cards[0]).toMatchObject({ notes: "typed here", tags: ["agent"] });
+    expect(t.db.rows.get("new-1")!.card_json).toMatchObject({ notes: "typed here", tags: ["agent"] });
+  });
+
+  it("a card inserted twice before realtime joined: a change made to it elsewhere afterwards is shown", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = await open([]);
+    t.edit((state) => ({ ...state, cards: [makeCard("new-1")] }));
+    t.db.hooks.refuseWrite = (kind) => kind === "insert";
+    expect(await t.save()).toBe(false);
+    t.db.hooks.refuseWrite = undefined;
+    expect(await t.save()).toBe(true); // no event for this one either
+    for (const call of t.db.mockChannel.subscribe.mock.calls) ((call as unknown[])[0] as (s: string) => void)("SUBSCRIBED");
+    const next = { ...t.db.rows.get("new-1")!, version: 2, updated_at: "2026-11-02T10:00:10.000Z" };
+    next.card_json = { ...next.card_json, notes: "from the phone" };
+    t.db.rows.set("new-1", next);
+    t.db.fire("UPDATE", "cards", { new: { ...next, user_id: TEST_USER } });
+    expect(t.app().cards[0]?.notes).toBe("from the phone");
+  });
+
+  it("a card deleted and put back: the late event of a change to the deleted row is not put on the new one", async () => {
+    const t = await open([row("card-1", { title: "Original" })]);
+    // An agent changes the card, and its event is slow. The delete here loses
+    // to it, fetches the row, and the owner deletes the card again.
+    const changed = { ...row("card-1", { title: "Agent's" }, 5), updated_at: "2026-11-02T10:00:00.000Z" };
+    const kept = t.app().cards;
+    t.edit((state) => ({ ...state, cards: [] }));
+    expect(await t.save()).toBe(true);
+    // Undo: the card is created again. Its versions start over.
+    t.edit((state) => ({ ...state, cards: kept }));
+    expect(await t.save()).toBe(true);
+    expect(t.db.rows.get("card-1")!.version).toBe(1);
+    // Now the event of a change made to the row that was deleted arrives.
+    t.db.fire("UPDATE", "cards", { new: { ...changed, user_id: TEST_USER } });
+    expect(t.app().cards[0]?.title).toBe("Original");
+  });
+});
+
 describe("before signing out, what is waiting is sent", () => {
+  it("offline the answer is no at once, and nothing is sent", async () => {
+    const t = await open();
+    t.sync.debouncedSaveToSupabase(t.edit(retitle("card-1", "Offline")), t.seq(), TEST_USER);
+    vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    const asked = t.db.supabase.auth.getUser.mock.calls.length;
+    const before = Date.now();
+    expect(await t.sync.finishSaving(3000)).toBe(false);
+    expect(Date.now() - before).toBeLessThan(500);
+    expect(t.db.supabase.auth.getUser.mock.calls.length).toBe(asked);
+  });
+
   it("a queued save is sent at once and the answer is yes when it lands", async () => {
     const t = await open([row("card-1", { title: "Before" })]);
     t.edit((state) => ({ ...state, cards: [makeCard("card-1", { title: "After" })] }));
@@ -1114,20 +1493,13 @@ describe("an insert whose answer was lost", () => {
   });
 });
 
-describe("a delete event that says which version was deleted", () => {
-  it("is ignored when the card held here is at a higher version, and applied otherwise", async () => {
-    const t = await open([row("card-1", {}, 3), row("card-2", {}, 3), row("card-3", {}, 3)]);
-
-    // A row at its last version is the one that gets deleted. Version 1 was an earlier row of this id.
-    t.db.fire("DELETE", "cards", { old: { id: "card-1", user_id: TEST_USER, version: 1 } });
-    expect(t.app().cards.some((c) => c.id === "card-1")).toBe(true);
-
-    t.db.fire("DELETE", "cards", { old: { id: "card-2", user_id: TEST_USER, version: 3 } });
-    expect(t.app().cards.some((c) => c.id === "card-2")).toBe(false);
-
-    // No version in the event (the server sends the key only): as before.
-    t.db.fire("DELETE", "cards", { old: { id: "card-3", user_id: TEST_USER } });
-    expect(t.app().cards.some((c) => c.id === "card-3")).toBe(false);
+describe("a delete event names the card and nothing else", () => {
+  it("removes the card held here, whatever version it is at", async () => {
+    // The server cuts the old row down to its key on a table with row level
+    // security, so there is no version in the event to compare.
+    const t = await open([row("card-1", {}, 3)]);
+    t.db.fire("DELETE", "cards", { old: { id: "card-1", user_id: TEST_USER } });
+    expect(t.app().cards.some((c) => c.id === "card-1")).toBe(false);
   });
 });
 
@@ -1294,6 +1666,25 @@ describe("metrics are merged with the server's, never written over them", () => 
     sync.debouncedSaveMetricsToSupabase(history);
     await vi.advanceTimersByTimeAsync(1500);
     expect(table.writes).toHaveLength(1);
+  });
+
+  it("before signing out, metrics that are waiting are sent and waited for", async () => {
+    const { sync, table } = await withMetrics(null, TEST_USER);
+    sync.debouncedSaveMetricsToSupabase(history);
+    expect(await sync.finishSaving(1000)).toBe(true);
+    expect(table.row).toEqual(history);
+  });
+
+  it("metrics that could not be saved count as not saved, and go with the next attempt", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { sync, table } = await withMetrics(history, TEST_USER);
+    const more: MetricsState = { ...history, completedCards: [completed("b", "2026-11-05T10:00:00.000Z")] };
+    table.failRead = true;
+    sync.debouncedSaveMetricsToSupabase(more);
+    expect(await sync.finishSaving(300)).toBe(false);
+    table.failRead = false;
+    expect(await sync.finishSaving(300)).toBe(true);
+    expect(table.row!.completedCards.map((c) => c.cardId)).toEqual(["b", "a"]);
   });
 
   it("ending the session drops a metrics save that was waiting", async () => {

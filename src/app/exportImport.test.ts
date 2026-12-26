@@ -182,6 +182,18 @@ describe("exportImport", () => {
       expect(result.data?.cards).toHaveLength(1);
     });
 
+    it.each([
+      ["a file that is not a board", { name: "something else" }],
+      ["an empty object", {}],
+      ["a list", []],
+      ["a backup from a later version", { version: 3, data: { cards: [] } }],
+    ])("refuses %s, which would otherwise replace the board with an empty one", (_what, file) => {
+      const result = validateImportData(JSON.stringify(file));
+      expect(result.valid).toBe(false);
+      expect(result.errors).toHaveLength(1);
+      expect(result.data).toBeUndefined();
+    });
+
     it("validates raw AppState format", () => {
       const state = makeState({ cards: [makeCard()] });
       const result = validateImportData(JSON.stringify(state));
@@ -606,6 +618,31 @@ describe("exportImport", () => {
       expect(card.links).toEqual([{ id: "ok", url: "https://example.com" }]);
       expect(card.attachments).toEqual([fullCard.attachments[0]]);
       expect(result.data!.dailyPlan).toBeUndefined();
+    });
+  });
+
+  describe("one bad field is enough to drop a record", () => {
+    const read = (extra: object, plan?: object) =>
+      validateImportData(
+        JSON.stringify({ cards: [{ ...makeCard(), ...extra }], columns: DEFAULT_COLUMNS, settings: DEFAULT_SETTINGS, dailyPlan: plan })
+      ).data!;
+    const file = { id: "f", name: "a.pdf", size: 1, type: "application/pdf", storagePath: "u/c/f", createdAt: "2026-11-01T00:00:00.000Z" };
+    const plan = { date: "2026-11-03", supportCardIds: ["a"], createdAt: "2026-11-03T08:00:00.000Z", updatedAt: "2026-11-03T08:00:00.000Z" };
+
+    it("a link with an id and no url", () => {
+      expect(read({ links: [{ id: "x" }, { id: "ok", url: "https://example.com" }] }).cards[0].links).toEqual([
+        { id: "ok", url: "https://example.com" },
+      ]);
+    });
+
+    it("an attachment with everything but the stored file's path", () => {
+      const noPath = { ...file, storagePath: undefined };
+      expect(read({ attachments: [noPath, file] }).cards[0].attachments).toEqual([file]);
+    });
+
+    it("a plan whose date is not text, and ids in a plan that are not text", () => {
+      expect(read({}, { ...plan, date: 20261103 }).dailyPlan).toBeUndefined();
+      expect(read({}, { ...plan, supportCardIds: ["a", 7, null] }).dailyPlan?.supportCardIds).toEqual(["a"]);
     });
   });
 

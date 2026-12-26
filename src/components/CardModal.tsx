@@ -26,6 +26,15 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 
+// Whether another full-screen layer lies over this one: Escape is for that one.
+function isCovered(overlay: HTMLElement | null): boolean {
+  if (!overlay) return false;
+  const level = (el: Element) => Number(getComputedStyle(el).zIndex) || 0;
+  return [...document.querySelectorAll(".fixed.inset-0:not(.pointer-events-none)")].some(
+    (el) => el !== overlay && level(el) >= level(overlay)
+  );
+}
+
 // Checklist types and components
 type ChecklistItem = { id: string; text: string; done: boolean };
 
@@ -516,24 +525,63 @@ export function CardModal({
     });
   };
 
+  const hasUnsavedChanges = draft !== null && baseCard !== null && !sameValue(draft, baseCard);
+
+  const shown = open && draft !== null;
+  const overlayRef = React.useRef<HTMLDivElement>(null);
+  const dialogRef = React.useRef<HTMLDivElement>(null);
+  const noticeRef = React.useRef<HTMLDivElement>(null);
+
+  // The dialog takes the focus when it opens, so the keyboard and a screen
+  // reader start inside it, and gives it back when it closes. The dialog
+  // itself and not its first field: focusing a field opens the keyboard on a
+  // phone.
+  React.useEffect(() => {
+    if (!shown) return;
+    const before = document.activeElement;
+    dialogRef.current?.focus({ preventScroll: true });
+    return () => {
+      const held = document.activeElement;
+      if (held && held !== document.body) return; // Something else took it.
+      if (before instanceof HTMLElement && before.isConnected) before.focus({ preventScroll: true });
+    };
+  }, [shown]);
+
+  React.useEffect(() => {
+    if (unsavedNotice) noticeRef.current?.focus();
+  }, [unsavedNotice]);
+
+  // Closing by the backdrop, the X or Escape is easy to do by accident. With
+  // unsaved changes it is refused and says why; discarding them is a choice of
+  // its own.
+  const closeUnlessUnsaved = React.useCallback(() => {
+    if (hasUnsavedChanges) {
+      setUnsavedNotice(true);
+      noticeRef.current?.focus();
+      return;
+    }
+    onClose();
+  }, [hasUnsavedChanges, onClose]);
+
+  React.useEffect(() => {
+    if (!shown) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Already used by something inside (cancelling a drag, closing the
+      // command palette), or part of typing with an input method.
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (isCovered(overlayRef.current)) return;
+      closeUnlessUnsaved();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [shown, closeUnlessUnsaved]);
+
   if (!open || !draft) return null;
 
   // Applied to the draft as it is when the update runs, so a change made in
   // the same moment as another (an upload finishing while a key is pressed)
   // does not put back an older copy of the fields it did not touch.
   const update = (patch: Partial<Card>) => setDraft((d) => (d ? { ...d, ...patch } : d));
-
-  const hasUnsavedChanges = baseCard !== null && !sameValue(draft, baseCard);
-
-  // Closing by the backdrop or the X is easy to do by accident. With unsaved
-  // changes it is refused and says why; Cancel is the way to discard them.
-  const closeUnlessUnsaved = () => {
-    if (hasUnsavedChanges) {
-      setUnsavedNotice(true);
-      return;
-    }
-    onClose();
-  };
 
   // Archive and Complete close the dialog and act on the saved card, which
   // would drop what was typed. They wait for a Save or a Cancel too.
@@ -568,13 +616,15 @@ export function CardModal({
   };
 
   return (
-    <div className="fixed inset-0 z-[1100] flex items-center justify-center p-4">
+    <div ref={overlayRef} className="fixed inset-0 z-[1100] flex items-center justify-center p-4">
       <div className="absolute inset-0 bg-gray-900/30 dark:bg-gray-900/50 backdrop-blur-sm" onClick={closeUnlessUnsaved} />
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="Edit card"
-        className="relative flex max-h-[90vh] w-full max-w-[720px] flex-col rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shadow-xl"
+        className="outline-none relative flex max-h-[90vh] w-full max-w-[720px] flex-col rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shadow-xl"
       >
         {/* Fixed Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-gray-100 dark:border-gray-700 px-4 py-3 sm:px-6 sm:py-4">
@@ -1378,8 +1428,8 @@ export function CardModal({
         </div>
         </div>
 
-        {(overwrites.length > 0 || unsavedNotice || goneFromBoard) && (
-          <div role="status" data-testid="card-modal-notice" className="shrink-0 border-t border-gray-100 dark:border-gray-700 px-4 py-2 text-sm text-amber-700 dark:text-amber-400 sm:px-6">
+        {(overwrites.length > 0 || (unsavedNotice && hasUnsavedChanges) || goneFromBoard) && (
+          <div ref={noticeRef} tabIndex={-1} role="status" data-testid="card-modal-notice" className="shrink-0 outline-none border-t border-gray-100 dark:border-gray-700 px-4 py-2 text-sm text-amber-700 dark:text-amber-400 sm:px-6">
             {goneFromBoard && (
               <div>
                 This card was deleted or archived somewhere else while you had it open. Saving may not keep your changes,
@@ -1392,7 +1442,18 @@ export function CardModal({
                 kept here, and saving will replace the other one.
               </div>
             )}
-            {unsavedNotice && <div>You have unsaved changes. Save them, or choose Cancel to discard them.</div>}
+            {unsavedNotice && hasUnsavedChanges && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>You have unsaved changes. Save them, or discard them to close this card.</span>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="shrink-0 rounded-md border border-amber-500/40 px-2 py-0.5 font-medium transition hover:bg-amber-50 dark:hover:bg-amber-900/30"
+                >
+                  Discard changes
+                </button>
+              </div>
+            )}
           </div>
         )}
 

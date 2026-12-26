@@ -85,6 +85,35 @@ describe("mergeMetrics", () => {
     expect(merged.longestStreak).toBe(9);
   });
 
+  it("a card completed twice counts twice", () => {
+    const again = { ...empty, completedCards: [completed("a", "2026-11-05T10:00:00.000Z")] };
+    expect(mergeMetrics(again, cloud).completedCards.filter((c) => c.cardId === "a").map((c) => c.completedAt)).toEqual([
+      "2026-11-05T10:00:00.000Z",
+      "2026-11-01T10:00:00.000Z",
+    ]);
+  });
+
+  it("cuts each list to the length the app keeps, oldest first to go", () => {
+    const at = (i: number) => new Date(Date.UTC(2020, 0, 1) + i * 86_400_000).toISOString();
+    const lists = (from: number, to: number): MetricsState => {
+      const n = Array.from({ length: to - from }, (_, i) => from + i);
+      return {
+        ...empty,
+        completedCards: n.map((i) => completed(`c${i}`, at(i))),
+        dailySnapshots: n.map((i) => snapshot(at(i).slice(0, 10), 1)),
+        focusSessions: n.map((i) => session(`s${i}`, at(i))),
+        wipOverrides: n.map((i) => ({ ...cloud.wipOverrides![0], id: `w${i}`, createdAt: at(i) })),
+      };
+    };
+    const merged = mergeMetrics(lists(0, 400), lists(300, 700));
+    expect(merged.completedCards).toHaveLength(500);
+    expect(merged.dailySnapshots).toHaveLength(90);
+    expect(merged.focusSessions).toHaveLength(500);
+    expect(merged.wipOverrides).toHaveLength(500);
+    expect(merged.completedCards[0].cardId).toBe("c699");
+    expect(merged.completedCards.at(-1)!.cardId).toBe("c200");
+  });
+
   it("copes with copies stored before some lists existed", () => {
     const old = { completedCards: [completed("a", "2026-11-01T10:00:00.000Z")], dailySnapshots: [], wipViolations: 0, currentStreak: 2, longestStreak: 2 } as MetricsState;
     const merged = mergeMetrics(empty, old);

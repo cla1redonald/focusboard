@@ -61,7 +61,7 @@ function mockEdges(status: { state: string; unsaved: boolean } = { state: "off",
     appendFocusSessionToSupabase: vi.fn(async () => true),
     finishSaving: vi.fn(async () => true),
   };
-  const signOut = vi.fn(async () => {});
+  const signOut = vi.fn(async () => true);
   vi.doMock("./sync", () => sync);
   vi.doMock("./supabase", () => ({ supabase: { auth: { getUser: vi.fn() }, from: vi.fn() }, isSupabaseConfigured: () => true }));
   vi.doMock("./AuthContext", () => {
@@ -228,6 +228,17 @@ describe("App", () => {
     });
   });
 
+  it("says so when signing out does not go through, which leaves the owner signed in", async () => {
+    const sync = mockEdges();
+    sync.signOut.mockResolvedValue(false);
+    signedIn = { id: "user-a" };
+    const { default: App } = await import("./App");
+    render(<App />);
+    (await screen.findByRole("button", { name: "Settings" })).click();
+    (await screen.findByRole("button", { name: "Sign out" })).click();
+    expect(await screen.findByText(/you are still signed in/i)).toBeInTheDocument();
+  });
+
   describe("metrics held on the server", () => {
     async function openWithMetrics(local: MetricsState, cloud: () => Promise<MetricsState | null>) {
       const sync = mockEdges();
@@ -267,6 +278,21 @@ describe("App", () => {
           "done-here",
         ])
       );
+    });
+
+    it("that arrive after another account has signed in are not added to that account's", async () => {
+      const local = { ...emptyMetrics(), completedCards: [completed("done-here", "2026-11-03T10:00:00.000Z")] };
+      let answer: (cloud: MetricsState) => void = () => {};
+      const { sync, metricsStore } = await openWithMetrics(local, () => new Promise((resolve) => (answer = resolve)));
+      await waitFor(() => expect(sync.loadMetricsFromSupabase).toHaveBeenCalledTimes(1));
+
+      sync.loadMetricsFromSupabase.mockResolvedValue(null);
+      act(() => signInAs("user-b"));
+      await waitFor(() => expect(sync.loadMetricsFromSupabase).toHaveBeenCalledTimes(2));
+      const before = metricsStore.loadMetrics();
+      await act(async () => answer({ ...emptyMetrics(), completedCards: [completed("user-a-card", "2026-11-02T10:00:00.000Z")] }));
+      expect(metricsStore.loadMetrics()).toEqual(before);
+      expect(completedIds(metricsStore.loadMetrics())).not.toContain("user-a-card");
     });
 
     it("that cannot be read leave this device's metrics as they are", async () => {

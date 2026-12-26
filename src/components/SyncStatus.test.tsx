@@ -57,6 +57,29 @@ describe("SyncStatus", () => {
     expect(screen.getByRole("status").textContent).toBe("Saved");
   });
 
+  it("a screen reader hears the notices, and Saved once when one is over, but not every save", () => {
+    render(<SyncStatus />);
+    const heard = screen.getByRole("status");
+    expect(heard).toHaveAttribute("aria-live", "polite");
+    set({ state: "saving", unsaved: true });
+    set({ state: "saved", unsaved: false });
+    expect(heard.textContent).toBe("");
+    set({ state: "failed", unsaved: true });
+    expect(heard.textContent).toBe("Could not save. Trying again.");
+    set({ state: "saving", unsaved: true });
+    expect(heard.textContent).toBe("Could not save. Trying again.");
+    set({ state: "saved", unsaved: false });
+    expect(heard.textContent).toBe("Saved");
+    set({ state: "saving", unsaved: true });
+    expect(heard.textContent).toBe("Saved");
+  });
+
+  it("offline with unsaved changes, asks for the tab to be kept open", () => {
+    render(<SyncStatus />);
+    set({ state: "offline", unsaved: true });
+    expect(screen.getByTestId("sync-status").textContent).toMatch(/keep this tab open/i);
+  });
+
   it("offers a retry when saving keeps failing, and only then", () => {
     render(<SyncStatus />);
     set({ state: "failed", unsaved: true });

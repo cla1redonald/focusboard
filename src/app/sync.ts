@@ -2,7 +2,7 @@ import { supabase } from "./supabase";
 import type { AppState, Card, FocusSession, MetricsState } from "./types";
 import { mergeRemoteChange, stableJson } from "./merge";
 import { mergeMetrics } from "./metricsMerge";
-import { getStorageUserId } from "./storage";
+import { getDefaultState, getStorageUserId } from "./storage";
 
 /**
  * Cloud sync (Phase 4b: per-card row writes).
@@ -49,7 +49,7 @@ export type BoardChangeHandlers = {
   onCards: (change: RemoteCardChange) => void;
   /**
    * External non-card board state (settings, columns, tags, …), with the
-   * version this client last saw, or null when it had none.
+   * version this client last saw, or the default board when it had none.
    */
   onBoard: (board: NonCardState, base: NonCardState | null, seq: number) => void;
 };
@@ -143,6 +143,9 @@ const pendingCardStamps = new Map<string, number>();
 const pendingCardDeletes = new Map<string, number>();
 let pendingBoardJson: string | null = null;
 let pendingBoardStamp: number | null = null;
+// The stamp of the last such write that another writer's board was seen to
+// hold: that one landed, whatever became of its answer.
+let landedBoardStamp: number | null = null;
 // Whether the in-flight board save's own event has arrived.
 let boardEchoSeen = false;
 // A board write whose answer was an error or never came. The server holds
@@ -191,10 +194,39 @@ const BOARD_ECHO_WAIT_MS = 15_000;
 const awaitedBoardEchoes: {
   json: string;
   stamp: number;
-  base: string | null;
+  base: string;
   until: number;
+  /** Its place among the waits and read-ahead marks (see echoOrder). */
+  at: number;
   newer?: { base: string; board: string };
 }[] = [];
+// One counter for the awaited board saves and the read-ahead mark below, so
+// the handler can tell which of the two was recorded first.
+let echoOrder = 0;
+// A catch-up can read a board from another writer before that board's own
+// event has arrived. Events come in commit order, so any other board event
+// that arrives ahead of it was committed before it: the board already read
+// has replaced it on the server, and handing it over would put old values
+// back on screen (and over anything the user has changed since). Such events
+// are not applied until the event of the board that was read arrives.
+// If that event was in fact missed, one of them could be newer than the read
+// and not older. The two cannot be told apart here, so each one that is held
+// back asks for another read, and no board is saved before that read: what
+// the server holds decides. The mark is only set while realtime is believed
+// to be delivering, and it runs out so that a missed event does not cost a
+// read per change for the rest of the session.
+const BOARD_READ_AHEAD_MS = 60_000;
+let boardReadAhead: { json: string; stamp: number | null; until: number; at: number } | null = null;
+
+// Whether each realtime channel is delivering. "unknown" until the channel
+// first reports (between subscribing and the first join), "down" after an
+// error, a timeout or a close, until it joins again.
+// A write sent while its channel is down has no event coming, so nothing is
+// awaited for it. And while the board channel is not joined, a board save
+// reads the board row before it writes (see readBoardBeforeWrite).
+type ChannelState = "unknown" | "joined" | "down";
+let boardChannelState: ChannelState = "unknown";
+let cardsChannelState: ChannelState = "unknown";
 // An insert whose answer was lost may have landed, and another writer may
 // have deleted the row before this client's next save looked for it. That
 // save finds no row, cannot tell which it was, and inserts the card again.
@@ -269,6 +301,29 @@ function stripCards(state: AppState): NonCardState {
   return rest as NonCardState;
 }
 
+// The board this client last knew the server to hold, as the base to merge
+// another writer's board against. Before it has seen or saved one (a new
+// account) that is the default board, which is what every device starts from:
+// what differs from it here was changed here. What this client has tried to
+// send is not a base. Taken for one, a change that never reached the server
+// would look unchanged here, and the other writer's value would replace it.
+function lastKnownBoard(): NonCardState {
+  return lastSyncedNonCardsJson
+    ? (JSON.parse(lastSyncedNonCardsJson) as NonCardState)
+    : stripCards(getDefaultState());
+}
+
+/**
+ * The board of a write that has no answer and that may or may not be part of
+ * the next board seen, or null. Once a board held it, the last known board
+ * holds it too, and comparing with that one is enough.
+ */
+function unansweredBoard(): NonCardState | null {
+  if (!boardOutcomeUnknown || pendingBoardJson === null || pendingBoardJson === lastSyncedNonCardsJson) return null;
+  if (pendingBoardStamp !== null && pendingBoardStamp === landedBoardStamp) return null;
+  return JSON.parse(pendingBoardJson) as NonCardState;
+}
+
 // The account the snapshot was loaded for. A save for any other account must
 // not be diffed against it.
 let snapshotUserId: string | null = null;
@@ -290,8 +345,10 @@ export function resetCloudSyncState(): void {
   pendingCardDeletes.clear();
   pendingBoardJson = null;
   pendingBoardStamp = null;
+  landedBoardStamp = null;
   boardOutcomeUnknown = false;
   awaitedBoardEchoes.length = 0;
+  boardReadAhead = null;
   ownBoardWrites.clear();
   ownCardWrites.clear();
   awaitedDeleteEchoes.clear();
@@ -389,7 +446,7 @@ async function readCloudState(expectedUserId?: string): Promise<CloudLoad> {
 
   const [blobRes, cardsRes] = await Promise.all([
     supabase.from("app_state").select("state").eq("user_id", user.id).maybeSingle(),
-    supabase.from("cards").select("id, card_json, version").eq("user_id", user.id),
+    readAllCards(supabase, user.id, "id, card_json, version"),
   ]);
 
   // A newer load, or a reset, happened while this one was waiting. Do not
@@ -409,6 +466,11 @@ async function readCloudState(expectedUserId?: string): Promise<CloudLoad> {
       "Failed to load state from Supabase:",
       blobRes.error ?? cardsRes.error
     );
+    return unavailable;
+  }
+  if (!cardsRes.complete) {
+    // Some cards could not be read. Shown as the whole board they would look
+    // deleted, so this is a load that failed, and it is tried again.
     return unavailable;
   }
 
@@ -464,6 +526,56 @@ async function readCloudState(expectedUserId?: string): Promise<CloudLoad> {
   lastSyncedNonCardsJson = stableJson(nonCards);
 
   return { kind: "loaded", state: { ...nonCards, cards: newestFirst(rows) } as AppState };
+}
+
+// The most rows one read returns on a Supabase project with default settings.
+// A read that comes back this long may have been cut short.
+const READ_ROW_CAP = 1000;
+
+type CardsAnswer = {
+  data: (CardRow & { updated_at?: unknown })[] | null;
+  error: unknown;
+  /** False when the rows are known not to be, or may not be, every card. */
+  complete: boolean;
+};
+
+/**
+ * Every card row of the account. Almost always one request. When the answer is
+ * as long as the server's limit, the rows are read again in pages, in id
+ * order, each page starting after the last id of the one before. (Counting
+ * rows from the start instead would skip a card whenever one was deleted
+ * between two pages.) A row that is added, changed or deleted while the pages
+ * are being read has its own event, as during any other read.
+ * If a page cannot be read, the first, partial answer is given and marked so.
+ */
+async function readAllCards(client: NonNullable<typeof supabase>, userId: string, columns: string): Promise<CardsAnswer> {
+  const failed = (thrown: unknown) => ({ data: null, error: thrown ?? new Error("request failed") });
+  type Answer = { data: unknown; error: unknown };
+  const first: Answer = await Promise.resolve(client.from("cards").select(columns).eq("user_id", userId)).then(
+    (res) => res,
+    failed
+  );
+  if (first.error) return { data: null, error: first.error, complete: false };
+  const partial = (first.data ?? []) as NonNullable<CardsAnswer["data"]>;
+  if (partial.length < READ_ROW_CAP) return { data: partial, error: null, complete: true };
+
+  const rows: NonNullable<CardsAnswer["data"]> = [];
+  for (;;) {
+    const last = rows.at(-1)?.id;
+    const query = client.from("cards").select(columns).eq("user_id", userId);
+    const page: Answer = await Promise.resolve(
+      (last === undefined ? query : query.gt("id", last)).order("id").limit(READ_ROW_CAP)
+    ).then((res) => res, failed);
+    if (page.error) {
+      console.error("Failed to read all the cards:", page.error);
+      return { data: partial, error: null, complete: false };
+    }
+    const got = (page.data ?? []) as NonNullable<CardsAnswer["data"]>;
+    // An empty page is the only sure sign of the end: a server set to a lower
+    // limit than ours gives short pages all the way.
+    if (got.length === 0) return { data: rows, error: null, complete: true };
+    rows.push(...got);
+  }
 }
 
 function newestFirst(rows: CardRow[]): Card[] {
@@ -631,7 +743,15 @@ async function settleUnknownWrites(
     const seq = ++syncSeq;
     snap.set(id, { json, version, seq });
     removedSeq.delete(id);
-    const bases = prev ? { [id]: JSON.parse(prev.json) as Card } : undefined;
+    // For a card this client created (no entry yet) the row is its insert
+    // with another writer's change on top. What was sent is the base, so the
+    // app merges their change into the card and keeps what was typed since.
+    const sent = pendingCardWrites.get(id);
+    const bases = prev
+      ? { [id]: JSON.parse(prev.json) as Card }
+      : sent !== undefined
+        ? { [id]: JSON.parse(sent) as Card }
+        : undefined;
     boardHandlers?.onCards({ upserts: [row.card_json], removes: [], bases, seq });
   }
   pendingCardWrites.clear();
@@ -665,7 +785,7 @@ export function saveStateToSupabase(state: AppState, stateSeq: number, ownerId: 
   return runSave(state, stateSeq, ownerId).then((outcome) => outcome === "saved");
 }
 
-function runSave(state: AppState, stateSeq: number, ownerId: string): Promise<SaveOutcome> {
+function runSave(state: AppState, stateSeq: number, ownerId: string, onWrite?: () => void): Promise<SaveOutcome> {
   const step = async (): Promise<SaveOutcome> => {
     // A save never goes ahead of a catch-up that is due (see "Catch-up").
     // The board has no version to compare, so a save sent after a gap would
@@ -675,8 +795,13 @@ function runSave(state: AppState, stateSeq: number, ownerId: string): Promise<Sa
     // has seen, so the save below leaves those parts out, and the app hands
     // over the merged state as a new save. If the read fails, nothing is
     // written and the save counts as failed, to be tried again.
-    if (catchUpDue && (await doCatchUp()) === "failed") return "failed";
-    const outcome = await doSaveStateToSupabase(state, stateSeq, ownerId);
+    let boardJustRead = false;
+    if (catchUpDue) {
+      const caughtUp = await doCatchUp();
+      if (caughtUp === "failed") return "failed";
+      boardJustRead = caughtUp === "done";
+    }
+    const outcome = await doSaveStateToSupabase(state, stateSeq, ownerId, boardJustRead, onWrite);
     // A request failed or went unanswered: the connection may have been down,
     // and realtime with it. The next save reads before it writes.
     if (outcome === "failed") catchUpDue = true;
@@ -692,7 +817,14 @@ function isSignedOut(error: unknown): boolean {
   return (error as { name?: unknown } | null)?.name === "AuthSessionMissingError";
 }
 
-async function doSaveStateToSupabase(state: AppState, stateSeq: number, ownerId: string): Promise<SaveOutcome> {
+async function doSaveStateToSupabase(
+  state: AppState,
+  stateSeq: number,
+  ownerId: string,
+  boardJustRead = false,
+  /** Called once this save turns out to have something to send, before it is sent. */
+  onWrite?: () => void
+): Promise<SaveOutcome> {
   if (!supabase) return "refused";
   const client = supabase;
 
@@ -744,8 +876,28 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number, ownerId:
   // on app_state (see "Known limits" in docs/SUPABASE.md).
   const nonCards = stripCards(state);
   const nonCardsJson = stableJson(nonCards);
-  if ((nonCardsJson !== lastSyncedNonCardsJson || boardOutcomeUnknown) && boardSeq <= stateSeq) {
+  const boardToWrite = () => (nonCardsJson !== lastSyncedNonCardsJson || boardOutcomeUnknown) && boardSeq <= stateSeq;
+  // While the board channel is not joined (before the first join, or after it
+  // dropped) another device's board has no event, so the guard above cannot
+  // see it. The row is read first, every time: if it holds a board this
+  // client has not seen, that board is handed to the app and this state's
+  // board is not written (the app hands over the merged state next).
+  // The same goes for the first board of a new account, joined or not:
+  // another device may have created the row since this one loaded, and that is
+  // an INSERT, which the subscription does not listen for.
+  const boardUnseen = boardChannelState !== "joined" || lastSyncedNonCardsJson === null;
+  if (boardToWrite() && boardUnseen && !boardJustRead && boardHandlers) {
+    const read = await readBoardBeforeWrite(client, snap, user.id);
+    if (read === "reset") return "refused";
+    if (read === "failed") return "failed";
+  }
+  if (boardToWrite()) {
+    onWrite?.();
     const updatedAt = new Date();
+    const boardBefore = lastSyncedNonCardsJson;
+    // No event comes for a write sent while the channel is down, and none for
+    // the first write of a board row (the subscription listens for updates).
+    const echoComing = boardChannelState !== "down" && boardBefore !== null;
     boardEchoSeen = false;
     pendingBoardJson = nonCardsJson;
     pendingBoardStamp = updatedAt.getTime();
@@ -776,12 +928,15 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number, ownerId:
         // seen so far, during this write or before the event arrives, was
         // committed before ours (events come in commit order), so the server
         // holds ours. The board it replaced is kept as the base for those.
-        awaitedBoardEchoes.push({
-          json: nonCardsJson,
-          stamp: updatedAt.getTime(),
-          base: lastSyncedNonCardsJson,
-          until: Date.now() + BOARD_ECHO_WAIT_MS,
-        });
+        if (echoComing && lastSyncedNonCardsJson !== null) {
+          awaitedBoardEchoes.push({
+            json: nonCardsJson,
+            stamp: updatedAt.getTime(),
+            base: lastSyncedNonCardsJson,
+            until: Date.now() + BOARD_ECHO_WAIT_MS,
+            at: ++echoOrder,
+          });
+        }
         lastSyncedNonCardsJson = nonCardsJson;
       }
       // If its event has been seen, the handler took it and anything after it
@@ -819,6 +974,8 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number, ownerId:
   // them): a save still to come may carry a state from before the removal,
   // and without the tombstone it would create the card again. They cost one
   // number per card deleted elsewhere during the session.
+
+  if (inserts.length > 0 || updates.length > 0 || removes.length > 0) onWrite?.();
 
   // Everything about to be written is recorded as in flight first, so its
   // echo is recognised even if it arrives before the write's own response.
@@ -865,8 +1022,11 @@ async function doSaveStateToSupabase(state: AppState, stateSeq: number, ownerId:
       rememberOwnWrite(ownCardWrites, `${card.id}:${insertedAt.getTime()}:${json}`);
       // A second insert of a card whose first insert may have landed: until
       // this one's own event arrives, a DELETE event for the id is for the
-      // earlier row (see awaitedInsertEchoes).
-      if (maybeLanded.has(card.id)) awaitInsertEcho(card.id, `${card.id}:${insertedAt.getTime()}:${json}`);
+      // earlier row (see awaitedInsertEchoes). Nothing is awaited while the
+      // channel is down: no event is coming.
+      if (maybeLanded.has(card.id) && cardsChannelState !== "down") {
+        awaitInsertEcho(card.id, `${card.id}:${insertedAt.getTime()}:${json}`);
+      }
     }
     const seqBefore = syncSeq;
     // The rows asked back are the ones this call actually inserted. A row the
@@ -1116,6 +1276,8 @@ export function subscribeToBoardChanges(
   if (!supabase) return null;
 
   boardHandlers = handlers;
+  boardChannelState = "unknown";
+  cardsChannelState = "unknown";
   const client = supabase; // Capture for closure
 
   // Rows carry their owner. The channel filter already asks for this account
@@ -1143,8 +1305,10 @@ export function subscribeToBoardChanges(
     // An UPDATE for a card this client has deleted, while that delete's own
     // event is still to come: events arrive in commit order, so the update was
     // committed before the delete. The row is gone. Taking the event in would
-    // bring the card back here and nowhere else.
-    if (!isInsert && !prev && liveDeleteWaits(row.id).length > 0) return;
+    // bring the card back here and nowhere else. If the card has been created
+    // again since (an undo), it would put the deleted row's content on the
+    // new card.
+    if (!isInsert && liveDeleteWaits(row.id).length > 0) return;
     // An UPDATE for a card this client has inserted a second time, while
     // that insert's own event is still to come: it was committed before the
     // insert, so it changed the earlier row of this id, which is gone. Taken
@@ -1197,7 +1361,7 @@ export function subscribeToBoardChanges(
   };
 
   const onCardDelete = (payload: { old: Record<string, unknown> }) => {
-    const old = payload.old as { user_id?: string; id?: string; version?: unknown };
+    const old = payload.old as { user_id?: string; id?: string };
     if (!old?.id) return;
     if (old.user_id && old.user_id !== userId) return;
     const snap = cardSnapshot;
@@ -1238,15 +1402,7 @@ export function subscribeToBoardChanges(
     // An insert of ours whose own event is still to come: this delete was
     // committed before it, so it removed an earlier row of the same id.
     if (awaitsInsertEcho(old.id)) return;
-    const held = snap.get(old.id);
-    if (!held) return; // Nothing here to remove.
-    // When the event says which version was deleted (the table has REPLICA
-    // IDENTITY FULL and the server passes the old row on), a version lower
-    // than the one held here cannot be this row: a row is at its highest
-    // version when it is deleted. It was an earlier row of the same id, and
-    // the card held here was created after it. Without a version, as before.
-    const deletedVersion = Number(old.version);
-    if (old.version != null && Number.isFinite(deletedVersion) && deletedVersion < held.version) return;
+    if (!snap.has(old.id)) return; // Nothing here to remove.
     const seq = ++syncSeq;
     snap.delete(old.id);
     removedSeq.set(old.id, seq);
@@ -1266,27 +1422,46 @@ export function subscribeToBoardChanges(
   // The first time covers the gap between the load and the subscription going
   // live; every later time is a reconnection, after which the events this
   // client was still waiting for are known to be lost.
-  const logStatus = (label: string) => {
-    let joinedBefore = false;
+  const logStatus = (label: "cards" | "board") => {
+    const setState = (state: ChannelState) => {
+      if (boardHandlers !== handlers) return;
+      if (label === "board") boardChannelState = state;
+      else cardsChannelState = state;
+    };
     return (status: string, err?: Error) => {
       if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
         console.error(`Realtime ${label} subscription failed:`, status, err ?? "");
       }
       if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
-        // Not joined: from now on a change made elsewhere has no event. Until
-        // the channel is back, each save reads the server before it writes.
+        // Not joined: from now on a change made elsewhere has no event. The
+        // next save reads cards and board before it writes, and for as long
+        // as the board channel stays down every board save reads the board
+        // row first (see readBoardBeforeWrite).
+        setState("down");
         if (boardHandlers === handlers && cardSnapshot) catchUpDue = true;
       }
       if (status === "SUBSCRIBED") {
         if (boardHandlers !== handlers) return;
+        setState("joined");
+        // Every join drops what was still awaited, the first one included: a
+        // write made before the channel was joined has no event coming, and
+        // after a reconnection the events in flight are lost. What this
+        // channel was waiting for goes at once, so that an event arriving
+        // ahead of the catch-up is not taken for an older one.
+        if (label === "board") {
+          awaitedBoardEchoes.length = 0;
+          boardReadAhead = null;
+        } else {
+          awaitedDeleteEchoes.clear();
+          awaitedInsertEchoes.clear();
+        }
         // Both channels report here, and `eventsLost` drops every awaited
         // echo, cards and board alike, even when only one of the two had
         // dropped. An echo of ours that does still arrive on the other is
         // then delivered as a change from elsewhere with the content the app
         // already holds, which merges to nothing.
-        if (cardSnapshot) requestCloudCatchUp({ eventsLost: joinedBefore });
+        if (cardSnapshot) requestCloudCatchUp({ eventsLost: true });
         else if (loadEvents) catchUpWhenLoaded = true;
-        joinedBefore = true;
       }
     };
   };
@@ -1303,7 +1478,9 @@ export function subscribeToBoardChanges(
     }
     const away = hiddenSince === null ? 0 : Date.now() - hiddenSince;
     hiddenSince = null;
-    if (away >= HIDDEN_CATCH_UP_MS) requestCloudCatchUp();
+    // After that long in the background the connection may have been
+    // suspended without a word: what was still awaited is taken as lost.
+    if (away >= HIDDEN_CATCH_UP_MS) requestCloudCatchUp({ eventsLost: true });
   };
   const onOnline = () => requestCloudCatchUp({ eventsLost: true });
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibilityChange);
@@ -1367,17 +1544,33 @@ export function subscribeToBoardChanges(
           // as well as its content: the event of an earlier save of the same
           // content, or another writer's, is not this one.) Events come in commit order, so this
           // is the newest board the server holds so far, and the save did land.
+          // The write is settled: its marker goes, so no later read takes it
+          // for a write that is still unanswered.
           lastSyncedNonCardsJson = json;
           boardEchoSeen = true;
           boardOutcomeUnknown = false;
+          pendingBoardJson = null;
+          pendingBoardStamp = null;
           return;
         }
+        if (boardReadAhead && boardReadAhead.until <= now) boardReadAhead = null;
+        // The event of the board a catch-up read ahead of. Everything that
+        // arrives from here on was committed after it.
+        if (json === boardReadAhead?.json && stamp === boardReadAhead.stamp) boardReadAhead = null;
         if (json === lastSyncedNonCardsJson) return; // Nothing new.
         // Our own older save, seen after a newer one was confirmed.
         if (stamp !== null && ownBoardWrites.has(`${stamp}:${json}`)) return;
 
         // Another writer's board.
         const waiting = awaitedBoardEchoes[0];
+        // Committed before a board that a catch-up has already read and
+        // handed over (see boardReadAhead): that board replaced this one.
+        // (A save of ours that was confirmed before the read is still dealt
+        // with below: this event may be older than that save too.)
+        if (boardReadAhead && (!waiting || waiting.at > boardReadAhead.at)) {
+          requestCloudCatchUp();
+          return;
+        }
         if (waiting) {
           // It arrived before the event of a save of ours that the server has
           // confirmed, so it was committed BEFORE that save and the server
@@ -1389,7 +1582,7 @@ export function subscribeToBoardChanges(
           // app already has that one, and this older board must not put its
           // values back over it: the newer board's change is laid on top
           // before it is handed over.
-          const base = waiting.base ? (JSON.parse(waiting.base) as NonCardState) : null;
+          const base = JSON.parse(waiting.base) as NonCardState;
           const board = waiting.newer
             ? mergeRemoteChange(
                 nonCards,
@@ -1398,21 +1591,35 @@ export function subscribeToBoardChanges(
               )
             : nonCards;
           waiting.base = json;
+          // Should the awaited event have been missed, this board is newer
+          // than ours and not older. The next read tells.
+          requestCloudCatchUp();
           boardSeq = ++syncSeq;
           handlers.onBoard(board, base, boardSeq);
           return;
         }
-        const base = lastSyncedNonCardsJson ? (JSON.parse(lastSyncedNonCardsJson) as NonCardState) : null;
+        const base = lastKnownBoard();
+        // A write of ours without an answer may be part of this board. What it
+        // holds is then our own older value and not their change, so only what
+        // differs from that write is handed over (as in settleBoardFromRow).
+        const unanswered = unansweredBoard();
+        const board = unanswered ? mergeRemoteChange(base, unanswered, nonCards) : nonCards;
+        // Laying our write on their board changes nothing: theirs already holds it.
+        if (unanswered && stableJson(mergeRemoteChange(nonCards, base, unanswered)) === json) landedBoardStamp = pendingBoardStamp;
         lastSyncedNonCardsJson = json;
         boardSeq = ++syncSeq;
-        handlers.onBoard(nonCards, base, boardSeq);
+        handlers.onBoard(board, base, boardSeq);
       }
     )
     .subscribe(logStatus("board"));
 
   return () => {
     // Only if a newer subscription has not already taken over.
-    if (boardHandlers === handlers) boardHandlers = null;
+    if (boardHandlers === handlers) {
+      boardHandlers = null;
+      boardChannelState = "unknown";
+      cardsChannelState = "unknown";
+    }
     if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
     if (typeof window !== "undefined") window.removeEventListener("online", onOnline);
     void client.removeChannel(cardsChannel);
@@ -1447,10 +1654,6 @@ let catchUpTimer: ReturnType<typeof setTimeout> | null = null;
 let catchUpEventsLost = false;
 // The server may hold changes this client has not been told about.
 let catchUpDue = false;
-// The most rows one read returns on a Supabase project with default settings.
-// A read that comes back this long may have been cut short.
-const READ_ROW_CAP = 1000;
-
 /**
  * Ask for a catch-up soon. Requests made close together become one read.
  * Called when realtime reconnects, when the tab comes back, and by the
@@ -1466,6 +1669,113 @@ export function requestCloudCatchUp(options: { eventsLost?: boolean } = {}): voi
     // A save that started in the meantime has done the read already.
     if (catchUpDue) void catchUpWithCloud();
   }, CATCH_UP_DELAY_MS);
+}
+
+type BoardRow = { state?: AppState | null; updated_at?: unknown };
+
+// What a read of the board row says, set against what this client believes.
+// The caller has checked that no event changed that belief during the read,
+// and that no board write of this client's is in flight.
+function settleBoardFromRow(boardRow: BoardRow & { state: AppState }, deliver: BoardChangeHandlers, eventsLost: boolean): void {
+  const nonCards = stripCards(boardRow.state);
+  const json = stableJson(nonCards);
+  const stamp = stampOf(boardRow.updated_at);
+  // An event is on its way for what the row holds only if realtime was
+  // delivering when it was written, as far as this client can tell.
+  const delivering = !eventsLost && boardChannelState !== "down";
+  if (boardOutcomeUnknown && stamp !== null && stamp === pendingBoardStamp && json === pendingBoardJson) {
+    // The write that got no answer did land, and nothing has replaced it.
+    // It is now a confirmed save like any other: unless the connection was
+    // down, its event is still to come, and another writer's board that
+    // arrives before it was committed before it (see awaitedBoardEchoes).
+    if (delivering && lastSyncedNonCardsJson !== null) {
+      awaitedBoardEchoes.push({
+        json,
+        stamp,
+        base: lastSyncedNonCardsJson,
+        until: Date.now() + BOARD_ECHO_WAIT_MS,
+        at: ++echoOrder,
+      });
+    }
+    lastSyncedNonCardsJson = json;
+    pendingBoardJson = null;
+    pendingBoardStamp = null;
+    boardOutcomeUnknown = false;
+  } else if (json !== lastSyncedNonCardsJson) {
+    const before = lastSyncedNonCardsJson;
+    const base = lastKnownBoard();
+    // Only a write that is still unanswered counts. One whose event has
+    // arrived, or that a read has settled, plays no part here.
+    const unanswered = unansweredBoard();
+    lastSyncedNonCardsJson = json;
+    if (stamp === null || !ownBoardWrites.has(`${stamp}:${json}`)) {
+      // Another writer's board. If a write of ours has no answer, theirs
+      // went in instead of it or on top of it, and which cannot be told
+      // from here. Either way that write is not sent again as it was: the
+      // app merges their change into what it holds, and the merged board
+      // is what the next save writes.
+      // If theirs went on top of ours, it carries the values we sent, and
+      // those are not their change: handed over as theirs, an older value
+      // of our own would beat what the user has typed since. So what is
+      // handed over is only what differs from the write we sent, laid on
+      // the board this client last knew. (Where their board equals ours,
+      // that is the last known value, and the app keeps its own.)
+      const board = unanswered ? mergeRemoteChange(base, unanswered, nonCards) : nonCards;
+      pendingBoardJson = null;
+      pendingBoardStamp = null;
+      boardOutcomeUnknown = false;
+      // A save of ours whose event is still awaited was committed before
+      // this board. Events that arrive ahead of that save's own are older
+      // still (see awaitedBoardEchoes).
+      if (before) for (const w of awaitedBoardEchoes) w.newer = { base: w.newer?.base ?? before, board: json };
+      // And any other board event that arrives ahead of this board's own
+      // event is older than it (see boardReadAhead).
+      boardReadAhead = delivering
+        ? { json, stamp, until: Date.now() + BOARD_READ_AHEAD_MS, at: ++echoOrder }
+        : null;
+      boardSeq = ++syncSeq;
+      (boardHandlers ?? deliver).onBoard(board, base, boardSeq);
+    }
+  }
+  // Otherwise the server holds the board this client last recorded. A write
+  // with no answer did not land; its marker stays and the next save sends
+  // the board again, over a board that has just been read.
+}
+
+// The board row has no version to compare, so a board write replaces
+// whatever the server holds. With realtime joined, another device's board is
+// known by its event before this client writes. Without it (before the first
+// join, or while the channel is down) the row is read here, just before the
+// write, and settled exactly as a catch-up settles it.
+// This narrows the gap to the moment between the read and the write. It does
+// not close it: only a compare-and-swap on app_state can (see "Known limits"
+// in docs/SUPABASE.md).
+async function readBoardBeforeWrite(
+  client: NonNullable<typeof supabase>,
+  snap: NonNullable<typeof cardSnapshot>,
+  userId: string
+): Promise<"read" | "failed" | "reset"> {
+  const boardBefore = lastSyncedNonCardsJson;
+  const boardUnknownBefore = boardOutcomeUnknown;
+  const { data, error } = await Promise.resolve(
+    client.from("app_state").select("state, updated_at").eq("user_id", userId).maybeSingle()
+  ).then((res) => res, (thrown: unknown) => ({ data: null, error: thrown ?? new Error("request failed") }));
+  if (cardSnapshot !== snap) return "reset";
+  if (error) {
+    console.error("Failed to read the board before saving it:", error);
+    return "failed";
+  }
+  const deliver = boardHandlers;
+  const boardRow = data as BoardRow | null;
+  if (
+    deliver &&
+    boardRow?.state &&
+    lastSyncedNonCardsJson === boardBefore &&
+    boardOutcomeUnknown === boardUnknownBefore
+  ) {
+    settleBoardFromRow(boardRow as BoardRow & { state: AppState }, deliver, false);
+  }
+  return "read";
 }
 
 /** Read the server now and deliver the differences. False when nothing could be read. */
@@ -1526,10 +1836,7 @@ async function doCatchUp(): Promise<CatchUpResult> {
   const boardUnknownBefore = boardOutcomeUnknown;
   const thrown = (error: unknown) => ({ data: null, error: error ?? new Error("request failed") });
   const [cardsRes, boardRes] = await Promise.all([
-    Promise.resolve(client.from("cards").select("id, card_json, version, updated_at").eq("user_id", owner)).then(
-      (res) => res,
-      thrown
-    ),
+    readAllCards(client, owner, "id, card_json, version, updated_at"),
     Promise.resolve(
       client.from("app_state").select("state, updated_at").eq("user_id", owner).maybeSingle()
     ).then((res) => res, thrown),
@@ -1551,6 +1858,7 @@ async function doCatchUp(): Promise<CatchUpResult> {
     awaitedDeleteEchoes.clear();
     awaitedInsertEchoes.clear();
     awaitedBoardEchoes.length = 0;
+    boardReadAhead = null;
   }
 
   // Cards. Everything found is one server change with one number.
@@ -1582,10 +1890,10 @@ async function doCatchUp(): Promise<CatchUpResult> {
     upserts.push(row.card_json);
   }
   // A card the snapshot holds and the read does not was deleted elsewhere.
-  // That only follows when the read is the whole table: one that came back
-  // at the row cap may have been cut short, and the cards past the cut are
-  // not gone. Nothing is removed on the strength of such a read.
-  const wholeTable = read.length < READ_ROW_CAP;
+  // That only follows when the read is the whole table. One that was cut
+  // short (see readAllCards) says nothing about the cards past the cut, so
+  // nothing is removed on the strength of it.
+  const wholeTable = cardsRes.complete;
   if (!wholeTable) {
     console.error(`The catch-up read returned ${read.length} cards, which may not be all of them. No card was removed.`);
   }
@@ -1605,67 +1913,14 @@ async function doCatchUp(): Promise<CatchUpResult> {
   // Board. Left alone if an event changed what is known of it during the read.
   // No board write of ours is in flight here (this runs in the save queue),
   // so a marker still set belongs to a write that got an error or no answer.
-  const boardRow = boardRes.data as { state?: AppState | null; updated_at?: unknown } | null;
+  const boardRow = boardRes.data as BoardRow | null;
   if (
     boardRow?.state &&
     cardSnapshot === snap &&
     lastSyncedNonCardsJson === boardBefore &&
     boardOutcomeUnknown === boardUnknownBefore
   ) {
-    const nonCards = stripCards(boardRow.state);
-    const json = stableJson(nonCards);
-    const stamp = stampOf(boardRow.updated_at);
-    if (boardOutcomeUnknown && stamp !== null && stamp === pendingBoardStamp && json === pendingBoardJson) {
-      // The write that got no answer did land, and nothing has replaced it.
-      // It is now a confirmed save like any other: unless the connection was
-      // down, its event is still to come, and another writer's board that
-      // arrives before it was committed before it (see awaitedBoardEchoes).
-      if (!eventsLost) {
-        awaitedBoardEchoes.push({ json, stamp, base: lastSyncedNonCardsJson, until: Date.now() + BOARD_ECHO_WAIT_MS });
-      }
-      lastSyncedNonCardsJson = json;
-      pendingBoardJson = null;
-      pendingBoardStamp = null;
-      boardOutcomeUnknown = false;
-    } else if (json !== lastSyncedNonCardsJson) {
-      const before = lastSyncedNonCardsJson;
-      let base = before ? (JSON.parse(before) as NonCardState) : null;
-      const unanswered =
-        pendingBoardJson !== null && pendingBoardJson !== lastSyncedNonCardsJson
-          ? (JSON.parse(pendingBoardJson) as NonCardState)
-          : null;
-      lastSyncedNonCardsJson = json;
-      if (stamp === null || !ownBoardWrites.has(`${stamp}:${json}`)) {
-        // Another writer's board. If a write of ours has no answer, theirs
-        // went in instead of it or on top of it, and which cannot be told
-        // from here. Either way that write is not sent again as it was: the
-        // app merges their change into what it holds, and the merged board
-        // is what the next save writes.
-        // If theirs went on top of ours, it carries the values we sent, and
-        // those are not their change: handed over as theirs, an older value
-        // of our own would beat what the user has typed since. So what is
-        // handed over is only what differs from the write we sent, laid on
-        // the board this client last knew. (Where their board equals ours,
-        // that is the last known value, and the app keeps its own.)
-        let board = nonCards;
-        if (unanswered) {
-          if (base) board = mergeRemoteChange(base, unanswered, nonCards);
-          else base = unanswered;
-        }
-        pendingBoardJson = null;
-        pendingBoardStamp = null;
-        boardOutcomeUnknown = false;
-        // A save of ours whose event is still awaited was committed before
-        // this board. Events that arrive ahead of that save's own are older
-        // still (see awaitedBoardEchoes).
-        if (before) for (const w of awaitedBoardEchoes) w.newer = { base: w.newer?.base ?? before, board: json };
-        boardSeq = ++syncSeq;
-        (boardHandlers ?? deliver).onBoard(board, base, boardSeq);
-      }
-    }
-    // Otherwise the server holds the board this client last recorded. A write
-    // with no answer did not land; its marker stays and the next save sends
-    // the board again, over a board that has just been read.
+    settleBoardFromRow(boardRow as BoardRow & { state: AppState }, deliver, eventsLost);
   }
   return "done";
 }
@@ -1686,6 +1941,9 @@ let stateIdleHandle: number | null = null;
 let metricsTimeout: ReturnType<typeof setTimeout> | null = null;
 let queuedSave: QueuedSave | null = null;
 let queuedMetrics: { metrics: MetricsState; owner: string | null } | null = null;
+// Metrics saves sent and not yet answered, counted for this session only.
+let metricsSending = 0;
+let metricsSession = 0;
 const SAVE_DEBOUNCE_MS = 1000;
 
 // The newest state handed over is the only one whose result counts: an older
@@ -1733,7 +1991,14 @@ function clearRetry(): void {
 // Send one state and act on what became of it.
 function startSave(save: QueuedSave): void {
   publishStatus();
-  void runSave(save.state, save.seq, save.owner)
+  // A state that came from the server is queued without a word (see
+  // debouncedSaveToSupabase). If it does hold something the server lacks, the
+  // owner has unsaved changes from the moment the save finds that out.
+  const onWrite = () => {
+    setUnsaved(true);
+    publishStatus();
+  };
+  void runSave(save.state, save.seq, save.owner, onWrite)
     .then(
       (outcome) => outcome,
       (error: unknown): SaveOutcome => {
@@ -1749,11 +2014,16 @@ function startSave(save: QueuedSave): void {
       if (save.token === latestToken) {
         if (outcome === "saved") {
           saveFailures = 0;
-          setUnsaved(false);
+          // If the save met another writer's change, that change was handed
+          // to the app and this state's version of it was not written. The
+          // app queues the merged state once it has rendered, a moment from
+          // now. Until that state lands the owner's edit is only in this tab.
+          if (save.seq >= syncSeq) setUnsaved(false);
         } else if (outcome === "failed") {
           // The same state again, later. A newer state replaces it: handing
           // one over clears the retry (see debouncedSaveToSupabase).
           saveFailures += 1;
+          setUnsaved(true);
           const delay = SAVE_RETRY_DELAYS_MS[saveFailures - 1] ?? SAVE_RETRY_EVERY_MS;
           clearRetry();
           retrySave = save;
@@ -1778,13 +2048,19 @@ export function retrySaveNow(): void {
 
 // `stateSeq` and `ownerId`: see saveStateToSupabase. They travel with the
 // state they describe, through the debounce, a flush and any retry.
-export function debouncedSaveToSupabase(state: AppState, stateSeq: number, ownerId: string): void {
+// `changedHere` is false for a state that differs from the last one handed
+// over only by what the server sent (a load, a change made elsewhere). It is
+// queued like any other, because it may hold local work merged with that
+// change, but it is not in itself something the owner has yet to save: the
+// status stays as it was, and closing the tab asks nothing, unless the save
+// finds that there is something to send.
+export function debouncedSaveToSupabase(state: AppState, stateSeq: number, ownerId: string, changedHere = true): void {
   // Demo mode: there is nowhere to save to and nothing to report.
   if (!supabase) return;
   queuedSave = { state, seq: stateSeq, owner: ownerId, token: ++latestToken };
   // This state has everything the failed one had, and more.
   clearRetry();
-  setUnsaved(true);
+  if (changedHere) setUnsaved(true);
   if (stateTimeout) clearTimeout(stateTimeout);
   cancelStateIdle();
   stateTimeout = setTimeout(() => {
@@ -1806,16 +2082,29 @@ export function debouncedSaveMetricsToSupabase(metrics: MetricsState): void {
   // one signed in when the timer fires.
   queuedMetrics = { metrics, owner: getStorageUserId() };
   if (metricsTimeout) clearTimeout(metricsTimeout);
-  metricsTimeout = setTimeout(() => {
-    metricsTimeout = null;
-    const pending = queuedMetrics;
-    queuedMetrics = null;
-    if (pending) void saveMetricsToSupabase(pending.metrics, pending.owner).catch(logMetricsFailure);
-  }, SAVE_DEBOUNCE_MS);
+  metricsTimeout = setTimeout(flushSaveMetricsToSupabase, SAVE_DEBOUNCE_MS);
 }
 
-function logMetricsFailure(error: unknown): void {
-  console.error("Failed to save metrics to Supabase:", error);
+/** Send the metrics that are waiting now. Metrics that could not be saved wait for the next flush. */
+export function flushSaveMetricsToSupabase(): void {
+  if (metricsTimeout) clearTimeout(metricsTimeout);
+  metricsTimeout = null;
+  const pending = queuedMetrics;
+  queuedMetrics = null;
+  if (!pending) return;
+  const session = metricsSession;
+  metricsSending += 1;
+  void saveMetricsToSupabase(pending.metrics, pending.owner)
+    .catch((error: unknown) => {
+      console.error("Failed to save metrics to Supabase:", error);
+      return false;
+    })
+    .then((saved) => {
+      if (session !== metricsSession) return; // The session ended meanwhile.
+      metricsSending -= 1;
+      // Newer metrics hold everything these do.
+      if (!saved && !queuedMetrics) queuedMetrics = pending;
+    });
 }
 
 export function flushSaveToSupabase(): void {
@@ -1832,22 +2121,28 @@ export function flushSaveToSupabase(): void {
 }
 
 /**
- * Send whatever is waiting, and say whether everything has reached the server.
- * For the moment before the cloud session is ended by choice (signing out):
- * ending it drops a save that is queued or waiting for its retry, so the
- * owner should hear first if that save could not be made. Waits `waitMs` at
- * most, and not at all when the browser is offline.
+ * Send whatever is waiting, board and metrics, and say whether everything has
+ * reached the server. For the moment before the cloud session is ended by
+ * choice (signing out): ending it drops what is queued or waiting for its
+ * retry, so the owner should hear first if it could not be saved. Waits
+ * `waitMs` at most, and not at all when the browser is offline.
  */
 export function finishSaving(waitMs = 4000): Promise<boolean> {
-  if (!unsaved) return Promise.resolve(true);
+  const allSaved = () => !unsaved && !queuedMetrics && metricsSending === 0;
+  if (allSaved()) return Promise.resolve(true);
   if (!isOnline()) return Promise.resolve(false);
-  flushSaveToSupabase();
+  if (unsaved) flushSaveToSupabase();
+  flushSaveMetricsToSupabase();
   return new Promise((resolve) => {
     const started = Date.now();
     const check = setInterval(() => {
-      if (unsaved && Date.now() - started < waitMs) return;
+      // The save met another writer's change, and the app has queued the
+      // merged state since: that one goes at once too.
+      if (queuedSave) flushSaveToSupabase();
+      const waiting = unsaved || metricsSending > 0;
+      if (waiting && Date.now() - started < waitMs) return;
       clearInterval(check);
-      resolve(!unsaved);
+      resolve(allSaved());
     }, 50);
   });
 }
@@ -1869,16 +2164,6 @@ export function cancelPendingSaveToSupabase(): void {
   clearRetry();
 }
 
-export function flushSaveMetricsToSupabase(): void {
-  if (metricsTimeout) {
-    clearTimeout(metricsTimeout);
-    metricsTimeout = null;
-  }
-  const pending = queuedMetrics;
-  queuedMetrics = null;
-  if (pending) void saveMetricsToSupabase(pending.metrics, pending.owner).catch(logMetricsFailure);
-}
-
 /**
  * The board for this account is going away: sign-out, or another account
  * taking over the tab. Nothing queued for it may run afterwards, and nothing
@@ -1890,6 +2175,8 @@ export function endCloudSession(): void {
   if (metricsTimeout) clearTimeout(metricsTimeout);
   metricsTimeout = null;
   queuedMetrics = null;
+  metricsSending = 0;
+  metricsSession += 1;
   // Also drops the queued save and any retry (cancelPendingSaveToSupabase).
   resetCloudSyncState();
   saveFailures = 0;

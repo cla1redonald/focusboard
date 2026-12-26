@@ -106,6 +106,29 @@ describe("CardModal attachments", () => {
     expect(deleteFile).toHaveBeenCalledWith("user-1/card-1/att-remove.txt");
   });
 
+  it("a file removed from a card that was then left unsaved is not deleted by saving another card", async () => {
+    const user = userEvent.setup();
+    const p = props();
+    const { rerender } = render(<CardModal {...p} card={card({ attachments: [stored("remove.txt")] })} />);
+    await user.click(screen.getByTitle("Delete"));
+    rerender(<CardModal {...p} card={card({ id: "card-2", title: "Another card" })} />);
+    await user.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(p.onSave).toHaveBeenCalledTimes(1);
+    expect(deleteFile).not.toHaveBeenCalled();
+  });
+
+  it("a file removed here that the card still lists when it is saved is kept", async () => {
+    const user = userEvent.setup();
+    const p = props();
+    // The same stored file listed twice: one entry is removed, one stays.
+    const twice = { ...stored("shared.txt"), id: "second-entry" };
+    render(<CardModal {...p} card={card({ attachments: [stored("shared.txt"), twice] })} />);
+    await user.click(screen.getAllByTitle("Delete")[0]);
+    await user.click(screen.getByRole("button", { name: /^save$/i }));
+    expect((p.onSave.mock.calls[0][0] as Card).attachments).toEqual([twice]);
+    expect(deleteFile).not.toHaveBeenCalled();
+  });
+
   it("cancelling after removing an attachment leaves the stored file alone", async () => {
     const user = userEvent.setup();
     const p = props();

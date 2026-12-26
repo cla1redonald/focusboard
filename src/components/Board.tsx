@@ -533,7 +533,7 @@ export function Board({
       </div>
 
       <DndContext sensors={sensors} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={onDragCancel}>
-        <div ref={scrollContainerRef} className="flex-1 overflow-y-auto pb-6 relative">
+        <div ref={scrollContainerRef} className="flex-1 overflow-y-auto pb-28 md:pb-16 relative">
           {DEFAULT_SWIMLANES.map((swimlane, swimlaneIdx) => {
             const isSwimlaneFocused = isNavigating && swimlaneIdx === 0; // TODO: multi-swimlane keyboard nav
             return (

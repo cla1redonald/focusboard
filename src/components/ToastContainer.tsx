@@ -122,7 +122,7 @@ export function ToastContainer() {
   const toasts = useToastData();
 
   return (
-    <div className="fixed bottom-6 right-6 z-[1600] flex flex-col gap-2">
+    <div className="fixed bottom-28 right-6 z-[1600] md:bottom-6 flex flex-col gap-2">
       <AnimatePresence>
         {toasts.map((toast) => (
           <ToastItem key={toast.id} toast={toast} />

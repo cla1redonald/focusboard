@@ -22,6 +22,10 @@ import { mergeRemoteChange, stableJson } from "./merge";
 // realtime reports that it has joined again, and the session goes on at
 // once, so a save can come before the catch-up that the rejoin asked for.
 //
+// Two more modes lose realtime alone, while requests still get through: one
+// where it drops and returns at random, and two where it joins for the first
+// time only part way through the session.
+//
 // The seeds are fixed, so a failure is reproducible: the test prints the
 // seed and the shortest failing session. All data is invented.
 
@@ -40,7 +44,14 @@ function rng(seed: number) {
   };
 }
 
-type Opts = { steps: number; pLose: number; pB: number; pDeliver: number; boards: boolean; pFail: number; undo: boolean; pGap: number };
+type Opts = { steps: number; pLose: number; pB: number; pDeliver: number; boards: boolean; pFail: number; undo: boolean; pGap: number;
+  /** A gap takes realtime down only: requests still get through. */
+  realtimeOnly?: boolean;
+  /** Realtime joins for the first time at this step. Until then no event is sent. */
+  joinAt?: number;
+  /** With joinAt: when the other writer saves the board. */
+  bBoardWhen?: "before" | "after";
+};
 
 async function runSeed(seed: number, o: Opts) {
   vi.resetModules();
@@ -67,12 +78,14 @@ async function runSeed(seed: number, o: Opts) {
   const problems: string[] = [];
   // The connection. While it is down no event is sent.
   let connected = true;
+  // Whether realtime is joined. Not joined, no event is sent either.
+  let joined = o.joinAt === undefined;
   // The last value each writer gave its own board setting.
   // Held in an object: both are set from inside the step functions.
   const last: { boardB: number | null; boardA: number | null } = { boardB: null, boardA: null };
 
   const pushCardEvent = (kind: "INSERT" | "UPDATE" | "DELETE", id: string, who: string) => {
-    if (!connected) return;
+    if (!connected || !joined) return;
     if (kind === "DELETE") {
       cardQ.push(() => { log.push(`  ev DELETE ${id} (${who})`); db.fire("DELETE", "cards", { old: { id, user_id: TEST_USER } }); });
     } else {
@@ -82,7 +95,7 @@ async function runSeed(seed: number, o: Opts) {
     }
   };
   const pushBoardEvent = (state: unknown, updated_at: unknown, who: string) => {
-    if (!connected) return;
+    if (!connected || !joined) return;
     boardQ.push(() => { log.push(`  ev BOARD (${who}) ${bd(state)}`); db.fire("UPDATE", "app_state", { new: { state, updated_at } }); });
   };
   const deliverSome = (max: number) => {
@@ -134,7 +147,7 @@ async function runSeed(seed: number, o: Opts) {
       bWritten.add(stableJson(card));
       log.push(`  B insert ${id}`);
       pushCardEvent("INSERT", id, "B");
-    } else if (o.boards && o.pGap === 0) {
+    } else if (o.boards && o.pGap === 0 && (o.joinAt === undefined || (o.bBoardWhen === "after" && joined))) {
       bBoard(stamp);
     }
   };
@@ -276,6 +289,19 @@ async function runSeed(seed: number, o: Opts) {
     log.push("CONNECTION back");
   };
 
+  const realtimeDown = () => {
+    joined = false;
+    cardQ.length = 0;
+    boardQ.length = 0;
+    reportToChannels("CHANNEL_ERROR");
+    log.push("REALTIME down, requests still work");
+  };
+  const realtimeJoins = () => {
+    joined = true;
+    reportToChannels("SUBSCRIBED");
+    log.push("REALTIME joined");
+  };
+
   const spy = vi.spyOn(console, "error").mockImplementation(() => {});
   // Realtime joins when the board opens, as it does in the app.
   if (o.pGap > 0) reportToChannels("SUBSCRIBED");
@@ -285,17 +311,28 @@ async function runSeed(seed: number, o: Opts) {
     // their sessions are the same as before the mode was added.)
     if (o.pGap > 0) {
       if (chance(o.pGap)) {
-        if (connected) disconnect();
+        if (o.realtimeOnly) {
+          if (joined) realtimeDown();
+          else realtimeJoins();
+        } else if (connected) disconnect();
         else reconnect();
       }
+      const cutOff = !connected || !joined;
       // In this mode the other writer saves the board only while this
       // client is cut off, so the one way its change can go missing is a save
       // made after the gap without reading first. (While connected, a board
       // saved here before the other writer's event has arrived replaces
       // theirs on the server: the known limit of a board with no version,
       // which would hide what this mode is looking for.)
-      if (!connected && chance(0.5)) bBoard();
-      if (!connected && chance(0.5)) aBoard();
+      if (cutOff && chance(0.5)) bBoard();
+      if (cutOff && chance(0.5)) aBoard();
+    }
+    if (o.joinAt !== undefined) {
+      if (step === o.joinAt) realtimeJoins();
+      // Between saves only: a board that lands between a save's read and its
+      // write is the window that a board with no version leaves open (see
+      // "Known limits" in docs/SUPABASE.md).
+      if (!joined && o.bBoardWhen === "before" && chance(0.3)) bBoard();
     }
     const r = rand();
     if (r < 0.4) localOp();
@@ -308,6 +345,7 @@ async function runSeed(seed: number, o: Opts) {
   }
   chaosOn = false;
   if (!connected) reconnect();
+  if (!joined) realtimeJoins();
 
   // Quiesce.
   let stable = false;
@@ -316,7 +354,7 @@ async function runSeed(seed: number, o: Opts) {
     // After a gap the catch-up the rejoin asked for has its turn. (In the
     // app a timer starts it; here it is started by hand so the test does not
     // have to wait.)
-    if (o.pGap > 0) await sync.catchUpWithCloud();
+    if (o.pGap > 0 || o.joinAt !== undefined) await sync.catchUpWithCloud();
     const before = app;
     const seqBefore = appSeq;
     log.push(`FINAL SAVE seq=${appSeq}`);
@@ -350,12 +388,14 @@ async function runSeed(seed: number, o: Opts) {
 // Enough sessions to meet the common interleavings many times over, and few
 // enough to run in a few seconds, plus the seeds that have found a defect
 // before (2190 and 2291: an insert whose answer was lost, deleted by the other
-// writer before the next save). FUZZ_N and FUZZ_START widen the search by
+// writer before the next save; 11133, 11729: board events older than a board
+// already read; 13293: events of a deleted row after an undo; 12831, 12203,
+// 11137: board saves while realtime was not joined). FUZZ_N and FUZZ_START widen the search by
 // hand: FUZZ_N=3000 npx vitest run src/app/sync-fuzz.test.ts
 const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
 const START = Number(env.FUZZ_START ?? 1);
 const COUNT = Number(env.FUZZ_N ?? 100);
-const FOUND_A_DEFECT_BEFORE = [2190, 2291];
+const FOUND_A_DEFECT_BEFORE = [2190, 2291, 11133, 11137, 11729, 12203, 12831, 13293, 52383];
 const SEEDS = [...Array.from({ length: COUNT }, (_, i) => START + i), ...FOUND_A_DEFECT_BEFORE];
 
 describe("the save path under random interleavings", () => {
@@ -364,6 +404,9 @@ describe("the save path under random interleavings", () => {
     ["with no lost answers or failed reads", { pLose: 0, pFail: 0 }],
     ["with cards only", { boards: false }],
     ["with the connection dropping and returning, and board changes made elsewhere meanwhile", { pGap: 0.12, pLose: 0.05 }],
+    ["with realtime alone dropping and returning", { pGap: 0.12, pLose: 0.05, realtimeOnly: true }],
+    ["with realtime joining late, and boards saved elsewhere before that", { joinAt: 10, bBoardWhen: "before" }],
+    ["with realtime joining late, and boards saved elsewhere after that", { joinAt: 10, bBoardWhen: "after" }],
   ];
   it.each(modes)("client and server end up the same: %s", async (_name, over) => {
     const opts: Opts = { steps: 30, pLose: 0.15, pB: 0.3, pDeliver: 0.5, boards: true, pFail: 0.05, undo: true, pGap: 0, ...over };
@@ -377,5 +420,5 @@ describe("the save path under random interleavings", () => {
       ? `${failures.length} of ${SEEDS.length} seeds failed (${failures.map((f) => f.seed).slice(0, 20).join(", ")}).\nSeed ${shortest.seed}:\n${shortest.problems.join("\n")}\n---\n${shortest.log.join("\n")}`
       : "";
     expect(report).toBe("");
-  }, 120_000);
+  }, Math.max(120_000, COUNT * 60));
 });

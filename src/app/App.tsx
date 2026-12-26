@@ -412,8 +412,10 @@ function AppContent() {
     ) {
       return;
     }
-    await signOut();
-  }, [signOut]);
+    if (!(await signOut())) {
+      showToast({ type: "warning", message: "Could not reach the server, so you are still signed in. Try again when you are online." });
+    }
+  }, [signOut, showToast]);
 
   const isOpenCardCompleted = React.useMemo(() => {
     const card = openCard ? state.cards.find((c) => c.id === openCard.id) : null;

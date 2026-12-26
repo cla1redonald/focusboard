@@ -508,9 +508,11 @@ describe("storage", () => {
       expect(localStorage.getItem("focusboard:metrics")).toBeNull();
       localStorage.setItem("focusboard:metrics", metricsOf(1));
 
-      // And the first account gets its own back.
+      // And the first account gets its own back, moved and not copied: a copy
+      // left behind would come back later as an older version of them.
       setStorageUserId("user-a");
       expect(localStorage.getItem("focusboard:metrics")).toBe(metricsOf(7));
+      expect(localStorage.getItem("focusboard:metrics:user-a")).toBeNull();
       setStorageUserId("user-b");
       expect(localStorage.getItem("focusboard:metrics")).toBe(metricsOf(1));
     });

@@ -264,7 +264,8 @@ function migrateV3ToV4(v3State: V3State): AppState {
   };
 }
 
-function getDefaultState(): AppState {
+/** The board a new account starts from. */
+export function getDefaultState(): AppState {
   return {
     cards: [],
     columns: DEFAULT_COLUMNS,

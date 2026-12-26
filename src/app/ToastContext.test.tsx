@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { act, render, screen } from "@testing-library/react";
 import { ToastProvider, useToast, useToastData } from "./ToastContext";
 import { useAppState } from "./state";
-import { resetUndoSteps } from "./undoStep";
+import { getUndoableStep, resetUndoSteps } from "./undoStep";
 
 vi.mock("nanoid", () => ({
   nanoid: vi.fn(() => "id-" + Math.random().toString(36).slice(2)),
@@ -111,6 +111,15 @@ describe("a toast's Undo undoes the step it names", () => {
     expect(screen.queryByRole("button", { name: "Undo First" })).not.toBeInTheDocument();
   });
 
+  it("undoing from the board takes the button off the toast of the step undone", () => {
+    addCard("First");
+    addCard("Second");
+    act(() => board.dispatch({ type: "UNDO" }));
+    expect(titles()).toEqual(["First"]);
+    // Pressing it now would undo "First".
+    expect(screen.queryByRole("button", { name: "Undo Second" })).not.toBeInTheDocument();
+  });
+
   it("a change arriving from the server is not a step: the button stays and still undoes its own step", () => {
     addCard("Mine");
     act(() =>
@@ -134,6 +143,21 @@ describe("a toast's Undo undoes the step it names", () => {
       toasts.showToast({ type: "info", message: "Nothing", duration: 0, undoAction: () => board.dispatch({ type: "UNDO" }) });
     });
     expect(screen.queryByRole("button", { name: "Undo Nothing" })).not.toBeInTheDocument();
+  });
+});
+
+describe("a board that goes away", () => {
+  it("leaves nothing for a toast to undo", () => {
+    resetUndoSteps();
+    const { unmount } = render(
+      <ToastProvider>
+        <Harness />
+      </ToastProvider>
+    );
+    addCard("First");
+    expect(getUndoableStep()).not.toBeNull();
+    unmount();
+    expect(getUndoableStep()).toBeNull();
   });
 });
 

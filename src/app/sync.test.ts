@@ -115,6 +115,7 @@ function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbRow[]; b
     const filters: Record<string, unknown> = {};
     let op: "select" | "update" | "delete" = "select";
     let updatePayload: Record<string, unknown> = {};
+    let page: { after?: string; limit: number } | null = null;
 
     const allRows = () =>
       [...rows.values()].map((r) => ({ id: r.id, card_json: r.card_json, version: r.version }));
@@ -153,6 +154,18 @@ function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbRow[]; b
       },
       eq(col: string, val: unknown) {
         filters[col] = val;
+        return b;
+      },
+      // Reads made in pages, by id: what a load does past the server's row limit.
+      gt(_col: string, val: string) {
+        page = { limit: Infinity, after: val };
+        return b;
+      },
+      order() {
+        return b;
+      },
+      limit(count: number) {
+        page = { ...page, limit: count };
         return b;
       },
       maybeSingle: async () => {
@@ -211,7 +224,14 @@ function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbRow[]; b
       // Awaiting the bare select().eq() chain resolves every row (the load path).
       then(resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) {
         // The rows are read now; the hook runs before the answer is delivered.
-        const data = allRows();
+        let data = allRows();
+        if (page) {
+          const { after, limit } = page;
+          data = data
+            .sort((x, y) => (x.id < y.id ? -1 : 1))
+            .filter((r) => after === undefined || r.id > after)
+            .slice(0, limit);
+        }
         calls.cardReads++;
         hooks.cardsRead?.();
         return Promise.resolve({ data, error: null }).then(resolve, reject);

@@ -127,6 +127,30 @@ describe("urgency", () => {
       expect(getUrgencyLevel(card)).toBe("none");
     });
 
+    it("a completion exactly between two moves belongs to the later one: the card is done", () => {
+      const card = createCard({
+        dueDate: daysAgo(3),
+        completedAt: "2026-11-02T10:00:05.000Z",
+        columnHistory: [
+          { from: "todo", to: "doing", at: "2026-11-02T10:00:00.000Z" },
+          { from: "doing", to: "done", at: "2026-11-02T10:00:10.000Z" },
+        ],
+      });
+      expect(getUrgencyLevel(card)).toBe("none");
+    });
+
+    it("an unreadable completion date leaves the card completed, whatever its history", () => {
+      const card = createCard({
+        dueDate: daysAgo(3),
+        completedAt: "not a date",
+        columnHistory: [
+          { from: "todo", to: "done", at: "2026-11-02T10:00:00.000Z" },
+          { from: "done", to: "doing", at: "2026-11-02T10:05:00.000Z" },
+        ],
+      });
+      expect(isCompleted(card)).toBe(true);
+    });
+
     it("a history with unreadable dates leaves the card completed", () => {
       const card = createCard({
         dueDate: daysAgo(3),

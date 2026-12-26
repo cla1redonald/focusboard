@@ -488,6 +488,94 @@ describe("CardModal", () => {
       expect(defaultProps.onClose).toHaveBeenCalledTimes(1);
     });
 
+    it("the notice offers to discard the changes, and goes once there is nothing to lose", async () => {
+      const user = userEvent.setup();
+      render(<CardModal {...defaultProps} />);
+      const title = screen.getByDisplayValue("Test Card Title");
+      await user.type(title, "!");
+      await user.click(screen.getByLabelText(/close/i));
+      expect(screen.getByTestId("card-modal-notice")).toHaveFocus();
+      await user.type(title, "{Backspace}");
+      expect(screen.queryByTestId("card-modal-notice")).not.toBeInTheDocument();
+      await user.type(title, "?");
+      await user.click(screen.getByRole("button", { name: "Discard changes" }));
+      expect(defaultProps.onClose).toHaveBeenCalledTimes(1);
+      expect(defaultProps.onSave).not.toHaveBeenCalled();
+    });
+
+    it("the notice raised for one card is not shown for the next", async () => {
+      const user = userEvent.setup();
+      const { rerender } = render(<CardModal {...defaultProps} />);
+      await user.type(screen.getByDisplayValue("Test Card Title"), "!");
+      await user.click(screen.getByLabelText(/close/i));
+      rerender(<CardModal {...defaultProps} card={createCard({ id: "other", title: "Other card" })} />);
+      await user.type(screen.getByDisplayValue("Other card"), "!");
+      expect(screen.queryByTestId("card-modal-notice")).not.toBeInTheDocument();
+    });
+
+    it("the list of fields changed elsewhere is not carried to the next card", async () => {
+      const user = userEvent.setup();
+      const original = createCard();
+      const { rerender } = render(<CardModal {...defaultProps} card={original} />);
+      await user.type(screen.getByDisplayValue("Test Card Title"), "!");
+      rerender(<CardModal {...defaultProps} card={{ ...original, title: "Renamed elsewhere" }} />);
+      expect(screen.getByTestId("card-modal-notice")).toBeInTheDocument();
+      rerender(<CardModal {...defaultProps} card={createCard({ id: "other", title: "Other card" })} />);
+      expect(screen.queryByTestId("card-modal-notice")).not.toBeInTheDocument();
+    });
+
+    describe("Escape", () => {
+      it("closes the card when nothing was changed", async () => {
+        const user = userEvent.setup();
+        render(<CardModal {...defaultProps} />);
+        await user.keyboard("{Escape}");
+        expect(defaultProps.onClose).toHaveBeenCalledTimes(1);
+      });
+
+      it("with unsaved changes keeps it open and says so", async () => {
+        const user = userEvent.setup();
+        render(<CardModal {...defaultProps} />);
+        await user.type(screen.getByDisplayValue("Test Card Title"), "!");
+        await user.keyboard("{Escape}");
+        expect(defaultProps.onClose).not.toHaveBeenCalled();
+        expect(screen.getByTestId("card-modal-notice")).toHaveTextContent(/unsaved changes/i);
+      });
+
+      it("is left alone when something inside used it, or another layer is on top", async () => {
+        const user = userEvent.setup();
+        render(<CardModal {...defaultProps} />);
+        const used = (e: KeyboardEvent) => e.preventDefault();
+        document.addEventListener("keydown", used);
+        await user.keyboard("{Escape}");
+        document.removeEventListener("keydown", used);
+        const above = document.createElement("div");
+        above.className = "fixed inset-0";
+        document.body.appendChild(above);
+        await user.keyboard("{Escape}");
+        above.remove();
+        expect(defaultProps.onClose).not.toHaveBeenCalled();
+      });
+
+      it("does nothing once the dialog is closed", async () => {
+        const user = userEvent.setup();
+        const { rerender } = render(<CardModal {...defaultProps} />);
+        rerender(<CardModal {...defaultProps} open={false} />);
+        await user.keyboard("{Escape}");
+        expect(defaultProps.onClose).not.toHaveBeenCalled();
+      });
+    });
+
+    it("takes the focus when it opens and gives it back when it closes", () => {
+      const opener = document.createElement("button");
+      document.body.appendChild(opener);
+      opener.focus();
+      const { rerender } = render(<CardModal {...defaultProps} />);
+      expect(screen.getByRole("dialog", { name: "Edit card" })).toHaveFocus();
+      rerender(<CardModal {...defaultProps} open={false} card={null} />);
+      expect(opener).toHaveFocus();
+      opener.remove();
+    });
+
     it("Archive and Complete wait for a Save or a Cancel when there are unsaved changes", async () => {
       const user = userEvent.setup();
       const onArchive = vi.fn();
