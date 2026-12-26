@@ -32,7 +32,7 @@ Most kanban tools assume you have a team and a backlog. Focusboard assumes you h
 ### Capture & AI
 - **Capture Hub**: Slack, forwarded emails, browser extension, iOS/Mac Shortcuts, or in-app `Cmd+Shift+C`. Everything waits in the Capture Inbox for review: each suggestion is added or dismissed by itself and shows where it came from. Per source you choose Off, Review, Digest or Add when clear. See [docs/CAPTURE.md](docs/CAPTURE.md).
 - **Natural-language cards** — type "urgent bug fix login page by friday" and the card is created with structure.
-- **Daily Focus** — AI surfaces your top 3-5 tasks for the day.
+- **Daily Focus** — AI surfaces your top 3-5 tasks for the day. A suggested card that is already in Doing is shown as in progress.
 - **Weekly Plan** — 7-day calendar view with AI scheduling suggestions.
 - **Task breakdown** — AI generates subtasks for complex cards.
 
