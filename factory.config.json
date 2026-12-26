@@ -16,5 +16,14 @@
     "test-cli": "npm test --prefix cli",
     "build-cli": "npm run build --prefix cli"
   },
+  "run": {
+    "build": "npm run build",
+    "start": "npx vite preview --host 127.0.0.1 --port 4391 --strictPort",
+    "url": "http://127.0.0.1:4391",
+    "open": "/?demo=1",
+    "expect": "Pricing page A/B variants",
+    "not_covered": "sign-in, cloud sync and everything under /api",
+    "notes": "A welcome tour covers the board on every first visit and blocks every click. Press Escape once to close it. The demo board is kept in the browser only, so each new page starts from the same cards."
+  },
   "protected": ["^src/test/", "^supabase/migrations/", "^scripts/", "^\\.cursor/", "^memory/"]
 }
