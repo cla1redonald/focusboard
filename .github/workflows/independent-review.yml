@@ -86,7 +86,7 @@ jobs:
           # Paths this repo keeps out of the review: one git glob a line in .github/review-skip. It is read from
           # the BASE branch, so a pull request cannot excuse itself. What was left out is named in the log and the comment.
           SKIP=(); LEFT=(); SKIPPED=""
-          while IFS= read -r glob; do
+          while IFS= read -r glob || [ -n "$glob" ]; do   # the second half keeps a last line with no line break
             # A comment, and spaces at either end, are dropped. A line that is still not a plain path, or that git
             # cannot use, is refused aloud. Passed on, it would break the file list below and nothing would be reviewed.
             glob="$(printf '%s' "${glob%%#*}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
