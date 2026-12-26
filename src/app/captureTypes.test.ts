@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { SOURCE_CONFIG } from "./captureTypes";
+import { CAPTURE_SOURCES, SOURCE_CONFIG, TRIAGE_STATUSES } from "./captureTypes";
 import type { CaptureSource, CaptureQueueItem, ParsedCaptureCard, CaptureStatus } from "./captureTypes";
 
 describe("captureTypes", () => {
@@ -10,6 +10,14 @@ describe("captureTypes", () => {
       for (const source of ALL_SOURCES) {
         expect(SOURCE_CONFIG[source]).toBeDefined();
       }
+    });
+
+    it("matches the CAPTURE_SOURCES list the settings and the API validate against", () => {
+      expect([...CAPTURE_SOURCES].sort()).toEqual(Object.keys(SOURCE_CONFIG).sort());
+    });
+
+    it("does not count an expired or auto-added capture as awaiting triage", () => {
+      expect([...TRIAGE_STATUSES]).toEqual(["pending", "processing", "ready"]);
     });
 
     it("has exactly the same number of entries as CaptureSource values", () => {

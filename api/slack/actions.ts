@@ -1,6 +1,9 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { createClient } from "@supabase/supabase-js";
 import { createHmac, timingSafeEqual, createHash } from "crypto";
+import { waitUntil } from "@vercel/functions";
+import { loadCaptureSettings, prepareCapture } from "../_lib/capture-intake.js";
+import { captureProcessUrl } from "../_lib/own-address.js";
 
 /**
  * Slack message-action endpoint — "right-click a message → Add to FocusBoard".
@@ -15,6 +18,8 @@ import { createHmac, timingSafeEqual, createHash } from "crypto";
  * `payload` field (URL-encoded JSON, type `message_action`). We verify the
  * Slack signature + timestamp freshness, extract the message text, and insert
  * a capture for FOCUSBOARD_USER_ID (source: slack), idempotent on the message.
+ * What the capture becomes follows her setting for Slack, through the same
+ * intake rules as every other route. This function never creates a card.
  *
  * Setup: create a Slack app with a Message Shortcut whose Request URL is this
  * endpoint; put its Signing Secret in SLACK_SIGNING_SECRET (Vercel env).
@@ -115,30 +120,76 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const idempotencyKey = createHash("sha256").update(idemSource).digest("hex");
 
   const supabase = createClient(supabaseUrl, serviceKey);
-  const content = text.substring(0, 10000);
   const metadata: Record<string, unknown> = {};
   if (payload.channel?.name) metadata.channel = payload.channel.name;
   if (payload.user?.username) metadata.from = payload.user.username;
   if (payload.message?.permalink) metadata.permalink = payload.message.permalink;
 
+  const settings = await loadCaptureSettings(supabase, userId);
+  const prepared = prepareCapture({
+    settings,
+    source: "slack",
+    content: text,
+    metadata,
+    now: new Date().toISOString(),
+  });
+  const content = prepared.row.raw_content;
+
   try {
-    const { error } = await supabase.from("capture_queue").insert({
-      user_id: userId,
-      status: "pending",
-      source: "slack",
-      raw_content: content,
-      raw_metadata: metadata,
-      idempotency_key: idempotencyKey,
-    });
+    const { data, error } = await supabase
+      .from("capture_queue")
+      // A message stored out of sight (Slack off, or the channel ignored) does
+      // not hold the key: sent again after she changes the setting, it has to
+      // be taken, not dropped as a repeat of something she never saw.
+      .insert({ user_id: userId, ...prepared.row, ...(prepared.skipped ? {} : { idempotency_key: idempotencyKey }) })
+      .select("id")
+      .single();
     if (error && error.code !== "23505") {
       // 23505 = the idempotency unique index: already captured. Treat as success.
       console.error("Slack capture insert error:", error.message);
       res.status(500).json({ error: "Failed to capture" });
       return;
     }
+
+    // Slack captures used to sit unparsed until a browser tab rewrote them.
+    // Hand a new one to the same processing function every other route uses.
+    // Not on a repeat (error 23505): that message is already in the pipeline.
+    const captureId = (data as { id: string } | null)?.id;
+    if (!error && captureId && prepared.needsProcessing) {
+      const host = req.headers.host;
+      const processUrl = captureProcessUrl(Array.isArray(host) ? host[0] : host);
+      if (processUrl) {
+        waitUntil(
+          fetch(processUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              capture_id: captureId,
+              user_id: userId,
+              internal_secret: process.env.CAPTURE_INTERNAL_SECRET,
+              // A signed request from her own Slack: the source's mode decides.
+              allow_auto_add: true,
+            }),
+          }).catch((err) => console.error("Slack capture process trigger failed:", err))
+        );
+      } else {
+        console.error("Slack capture saved but not processed, not a FocusBoard address:", captureId);
+      }
+    }
   } catch (err) {
     console.error("Slack capture unexpected error:", err);
     res.status(500).json({ error: "Internal error" });
+    return;
+  }
+
+  if (prepared.skipped) {
+    res.status(200).json({
+      response_type: "ephemeral",
+      text:
+        prepared.skipped === "source_off"
+          ? "Not added to the inbox: Slack capture is switched off in FocusBoard settings."
+          : "Not added to the inbox: this channel is on your FocusBoard ignore list.",
+    });
     return;
   }
 

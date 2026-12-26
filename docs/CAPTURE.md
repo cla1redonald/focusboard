@@ -45,9 +45,186 @@ channel:
 { "content": "the text to capture", "source": "shortcut" }
 ```
 
-Captures land in the **Capture Inbox** for triage — they don't auto-add to the
-board. The `source` enum supports: `email, slack, shortcut, browser, whatsapp,
-in_app`.
+Captures land in the **Capture Inbox** for review. They are not added to the
+board unless you add them. The `source` values are: `email, slack, shortcut,
+browser, whatsapp, in_app`.
+
+Two things follow from the Worker sending only `content` and `source`, with its
+API token:
+
+- **Add when clear does nothing for anything that comes through the Worker.**
+  A capture that arrives with an API token is never added for you, whatever the
+  source is set to (see the next section). Email, the Share Sheet shortcut,
+  browser clips and WhatsApp forwards all come this way, so today they always
+  wait in the inbox.
+- **These captures carry no sender, channel, subject or link.** The inbox shows
+  the source and the time only, there is no "Open original", and "Ignore things
+  like this" is not offered because there is nobody to match on. Slack captures
+  do carry their channel and link, because they do not go through the Worker.
+  Showing the rest needs the Worker to forward `metadata` (and `source_id`),
+  which is a change to the Worker, not to this repo.
+
+---
+
+## What happens to a capture once it arrives
+
+Nothing that arrives from outside becomes a card by itself. It waits in the
+Capture Inbox until you add it or dismiss it. The one exception is a source you
+have set to **Add when clear**, and even there only a suggestion the AI is sure
+about is added. Text you type into the board's own add box is not a capture and
+becomes a card at once, as before.
+
+### A mode for each source
+
+Settings has a Capture section with one row per source (`email`, `slack`,
+`shortcut`, `browser`, `whatsapp`, `in_app`). The default for every source is
+Review.
+
+| Mode | What happens to a new capture |
+|------|-------------------------------|
+| Off | Stored as dismissed and not shown. The text is kept in the database, but no screen lists it or brings it back, so treat Off as "do not show me these". If you turn the source back on, sending a message again takes it as new. |
+| Review | Read by the AI, then waits in the inbox. |
+| Digest | Not read by the AI. Rolled into one inbox entry per source per day. Open the entry to see the items; each one is added or dismissed by itself. |
+| Add when clear | Read by the AI. A suggestion it marks as clear, that is a task, and that is not a possible repeat, becomes a card. Everything else waits in the inbox. |
+
+Anything that arrives with an API token is never added for you: Add when clear
+acts as Review for those callers. That is the CLI, the MCP server and the
+Cloudflare Worker, so it covers email, the Share Sheet shortcut, browser clips
+and WhatsApp forwards. Today Add when clear only adds cards from:
+
+- the Slack message shortcut,
+- the add-card webhook (`POST /api/webhook/add-card`, which counts as the
+  `shortcut` source),
+- a caller of `POST /api/capture` that sends the webhook secret in the body or
+  a signed-in browser session. Nothing shipped in this repo calls it that way
+  today.
+
+Settings says the same next to the modes. The mode is read when the capture
+arrives and again when it is picked up for reading.
+
+### One suggestion at a time
+
+One capture can hold up to 10 suggestions. Each has its own Add, Edit and
+Dismiss, and deciding one leaves the others alone. The count in the inbox
+header and on the Capture button is the number of things still waiting: one per
+open suggestion, one per capture still being read, one per digest entry, and one
+per capture not loaded yet (the inbox loads 200 captures at a time, with a Load
+more row). A snoozed capture is not counted, loaded or not, until its snooze
+ends.
+
+A suggestion that was added for you is listed under "Added for you" with the
+card it became. It stays listed after you decide the rest of that capture.
+
+Each item shows where it came from: the source, when it arrived, and the sender
+or channel, subject and an "Open original" link when the caller sent them (http
+and https links only). Captures that come through the Worker do not have them
+yet (see the top of this page). "Show original" shows the text that was
+captured.
+
+A card added from a suggestion always gets the id
+`cap_<capture id>_<suggestion id>`. Adding the same suggestion twice, from two
+devices or after a failed save, makes one card.
+
+A capture the AI has not answered within a minute is shown as its original text,
+marked "Original text", so a failed or slow model call never hides an item.
+
+### Repeats
+
+A repeat is dropped without being shown only when its source id matches exactly:
+the same message id from the same source. Callers send the id as `source_id` in
+the body, or as `source_id` or `message_id` in `metadata`. The Slack shortcut
+uses the team, channel and message time. The caller gets the first capture's id
+back with `duplicate: true`.
+
+A capture that was stored out of sight (its source was Off, or it matched the
+ignore list) does not count as the first one. Send the same message again after
+turning the source back on, or after removing the rule, and it is taken as new.
+
+Anything fuzzier is shown. If a suggestion's title is close to a card on the
+board or to another capture still waiting, it is labelled "Possible repeat" and
+left to you. A possible repeat is never added for you, even in Add when clear.
+
+### Expiry
+
+"Keep unreviewed items for" in Settings sets how long an unreviewed item is
+kept: 7, 14, 30 or 90 days, or until you decide. The default is 30 days.
+
+- The clock starts when the item was first on screen in the web inbox, not when
+  it arrived. Reading the inbox through the API, the CLI or MCP does not start
+  it. Snoozing pushes the start out to the end of the snooze.
+- A closed digest entry counts its routine items as shown. An item in it that
+  mentions money, tax, legal or security matters, or a date that is still ahead,
+  is not counted as shown until you open the digest, so it cannot expire unseen.
+- Nothing expires until your settings have been read. The web app waits for
+  the board to load from the cloud before it expires anything, so a device
+  that has not loaded yet never applies the 30 day default over a longer period
+  you chose. If the load fails, that session expires nothing. The server does
+  the same when it lists the inbox: if it cannot read your settings, it skips
+  expiry for that request.
+- A stored period that cannot be read (damaged, or not one of the choices)
+  means keep everything. Only a board with no period stored at all gets the
+  30 day default.
+- Expired items are not deleted. They get the status `expired`, sit under
+  "Expired" in the inbox, and have a Restore button. Restoring puts the item
+  back in the review list and restarts its clock. The inbox loads the 50 most
+  recent expired and added-for-you items; older ones stay in the database.
+
+### Ignore list
+
+"Ignore things like this" on an inbox item adds its sender to your ignore list
+(for Slack, its channel, because the sender there is you). It also dismisses
+what the inbox has loaded from the same sender or channel. It acts at once, and
+the message that confirms it has an Undo for a few seconds: Undo takes the rule
+out again and puts back the captures that tap dismissed, as they were. A
+suggestion you had already dismissed by hand stays dismissed. After the Undo has
+gone, remove the rule in Settings to start seeing that sender again; captures
+already dismissed stay dismissed.
+
+New captures that match are stored as dismissed and not shown. The list is your
+data, kept with your board settings, and nothing is built into the code.
+
+### Backups
+
+A JSON export holds your capture settings (modes, ignore list, retention
+period) with the rest of your board settings, and an import reads them back.
+Importing a file that has none, such as a backup made before capture settings
+existed, keeps the capture settings you have now, and the import screen says so
+before you confirm.
+
+### What the AI is given
+
+Only the captured text, its subject line if it has one, and the name of the
+source. No card titles, tags, column names or anything else from the board. The
+text and the subject are both passed as data inside one fence, and the prompt
+says not to follow instructions found in it. The only thing outside the fence is
+the source name, and only when it is one of the known sources.
+
+Strings that look like keys, tokens or passwords are removed before the text is
+stored or sent, and the removed text is not kept. A long number is removed as a
+card number only when it starts and is sized like a payment card (Visa,
+Mastercard, American Express, Discover, JCB, Diners Club, UnionPay, Maestro)
+and passes the card check digit. Order and tracking numbers that only pass the
+check digit by chance are left alone. A reference that happens to look exactly
+like a card number is still removed.
+
+The reply has to match a fixed JSON schema, requested with the SDK's structured
+output option, and the server checks it against the same schema before anything
+is stored. A reply that fails the check is thrown away and the capture is shown
+as its original text.
+
+### The safety line
+
+A capture can add a card, when you accept a suggestion or when its source is set
+to Add when clear. It can never update, move, complete or archive a card that
+already exists.
+
+### Database update
+
+Expiry, the "first shown" time and the guard against two devices overwriting
+each other need the migration
+`supabase/migrations/20261225090000_capture_review.sql`. Until it has been
+applied everything else works (modes, review by default, per-suggestion triage,
+repeats, the ignore list, digests), nothing expires, and Settings says so.
 
 ---
 

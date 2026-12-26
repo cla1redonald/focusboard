@@ -124,6 +124,76 @@ describe("useAppState ↔ Supabase sync", () => {
     });
   });
 
+  // The capture inbox waits for this flag before it expires anything, so that
+  // a period she chose is never overridden by the defaults a device starts from.
+  describe("cloudLoaded: whether settings are the stored ones yet", () => {
+    function mockCloud(load: () => Promise<AppState | null>, hasCloud = true) {
+      vi.doMock("./supabase", () => ({
+        supabase: hasCloud ? { auth: { getUser: vi.fn() }, from: vi.fn() } : null,
+        isSupabaseConfigured: () => hasCloud,
+      }));
+      vi.doMock("./sync", () => ({
+        loadStateFromSupabase: vi.fn(load),
+        saveStateToSupabase: vi.fn(async () => true),
+        debouncedSaveToSupabase: vi.fn(),
+        flushSaveToSupabase: vi.fn(),
+        cancelPendingSaveToSupabase: vi.fn(),
+        subscribeToBoardChanges: vi.fn(() => null),
+        debouncedSaveMetricsToSupabase: vi.fn(),
+      }));
+    }
+
+    it("is false until the board has loaded, and turns true together with her settings", async () => {
+      let resolveLoad: (state: AppState | null) => void = () => {};
+      mockCloud(() => new Promise<AppState | null>((res) => (resolveLoad = res)));
+      const { useAppState } = await import("./state");
+      const seen: { loaded: boolean; retention: number | undefined }[] = [];
+      const hook = renderHook(() => {
+        const app = useAppState("user-s");
+        seen.push({ loaded: app.cloudLoaded, retention: app.state.settings.capture?.retentionDays });
+        return app;
+      });
+      expect(hook.result.current.cloudLoaded).toBe(false);
+      expect(hook.result.current.state.settings.capture).toBeUndefined();
+
+      const stored = { ...DEFAULT_SETTINGS, capture: { modes: {}, ignore: [], retentionDays: 0 } };
+      await act(async () => {
+        resolveLoad({ ...cloudCardsState, settings: stored });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(hook.result.current.cloudLoaded).toBe(true);
+      expect(hook.result.current.state.settings.capture?.retentionDays).toBe(0);
+      // No render may say "loaded" while still holding the settings from before the load.
+      expect(seen.filter((s) => s.loaded && s.retention !== 0)).toEqual([]);
+    });
+
+    it("stays false when the load fails or finds no board", async () => {
+      const cancel = vi.fn();
+      mockCloud(async () => null);
+      vi.doMock("./sync", () => ({
+        loadStateFromSupabase: vi.fn(async () => null),
+        saveStateToSupabase: vi.fn(async () => true),
+        debouncedSaveToSupabase: vi.fn(),
+        flushSaveToSupabase: vi.fn(),
+        cancelPendingSaveToSupabase: cancel,
+        subscribeToBoardChanges: vi.fn(() => null),
+        debouncedSaveMetricsToSupabase: vi.fn(),
+      }));
+      const { useAppState } = await import("./state");
+      const hook = renderHook(() => useAppState("user-s"));
+      await waitFor(() => expect(cancel).toHaveBeenCalled());
+      expect(hook.result.current.cloudLoaded).toBe(false);
+    });
+
+    it("is true from the start when there is no cloud, because this device's copy is the only one", async () => {
+      mockCloud(async () => null, false);
+      const { useAppState } = await import("./state");
+      const hook = renderHook(() => useAppState());
+      expect(hook.result.current.cloudLoaded).toBe(true);
+    });
+  });
+
   // Saving is a diff against the server, so any undo that restores a state
   // from before a cloud load or a remote change deletes or reverts server data.
   describe("undo never reaches behind what the server sent", () => {

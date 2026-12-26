@@ -112,7 +112,7 @@ CREATE TABLE capture_queue (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id         UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
   status          TEXT NOT NULL DEFAULT 'pending'
-                  CHECK (status IN ('pending', 'processing', 'ready', 'auto_added', 'dismissed')),
+                  CHECK (status IN ('pending', 'processing', 'ready', 'auto_added', 'dismissed', 'expired')),
   confidence      FLOAT,
   source          TEXT NOT NULL
                   CHECK (source IN ('email', 'slack', 'shortcut', 'browser', 'whatsapp', 'in_app')),
@@ -122,7 +122,10 @@ CREATE TABLE capture_queue (
   snoozed_until   TIMESTAMPTZ,
   idempotency_key TEXT,
   created_at      TIMESTAMPTZ DEFAULT now(),
-  processed_at    TIMESTAMPTZ
+  processed_at    TIMESTAMPTZ,
+  first_shown_at  TIMESTAMPTZ,
+  expired_at      TIMESTAMPTZ,
+  rev             INTEGER NOT NULL DEFAULT 0
 );
 ```
 
@@ -130,16 +133,20 @@ CREATE TABLE capture_queue (
 |--------|------|-------------|
 | `id` | UUID | Primary key, auto-generated |
 | `user_id` | UUID | References auth.users |
-| `status` | TEXT | Lifecycle state: `pending` > `processing` > `ready` or `auto_added` or `dismissed` |
-| `confidence` | FLOAT | AI confidence score (0.0--1.0), set after processing |
+| `status` | TEXT | Lifecycle state: `pending` > `processing` > `ready`, then `auto_added`, `dismissed` or `expired` |
+| `confidence` | FLOAT | Lowest suggestion confidence (0.0--1.0), set after processing. Kept for older clients; nothing is decided on it |
 | `source` | TEXT | Intake channel identifier |
 | `raw_content` | TEXT | Original captured text (max 10,000 chars) |
 | `raw_metadata` | JSONB | Source-specific context (channel name, URL, sender, etc.) |
-| `parsed_cards` | JSONB | Array of structured card objects produced by the AI pipeline |
+| `raw_metadata` (server keys) | JSONB | Keys starting `fb_` are set by the server only and stripped from caller metadata: `fb_mode: "digest"`, `fb_skip: "source_off" \| "ignored"`, `fb_rule` (the ignore rule that matched), `fb_redacted` (how many secret-looking strings were removed) |
+| `parsed_cards` | JSONB | Array of suggestions. Each has an `id` (`s1`, `s2`, ...), a `title`, and optionally `notes`, `dueDate`, `swimlane`, `parsed`, `notTask`, `possibleRepeat`, and once decided `decision` (`accepted` or `dismissed`), `decidedAt`, `cardId`, `auto` |
 | `snoozed_until` | TIMESTAMPTZ | Optional user snooze expiry; hidden from Capture Inbox until this time |
 | `idempotency_key` | TEXT | Optional dedup key; a CLI/MCP retry with the same key must not double-insert |
 | `created_at` | TIMESTAMPTZ | Row creation timestamp |
 | `processed_at` | TIMESTAMPTZ | When AI processing completed |
+| `first_shown_at` | TIMESTAMPTZ | When the item was first on screen in the web inbox. The expiry clock starts here. `NULL` means not shown yet |
+| `expired_at` | TIMESTAMPTZ | When the item was moved to `expired`. Cleared when it is restored |
+| `rev` | INTEGER | Goes up by one on every update (trigger `capture_queue_bump_rev`). The web inbox writes with `rev = <the value it read>` so two devices cannot overwrite each other's decisions |
 
 **Status lifecycle:**
 
@@ -147,9 +154,10 @@ CREATE TABLE capture_queue (
 |--------|---------|
 | `pending` | Just captured, waiting for AI processing |
 | `processing` | AI pipeline is currently running |
-| `ready` | Processed, confidence < 0.8 -- waiting for user review in Capture Inbox |
-| `auto_added` | Processed, confidence >= 0.8 -- cards added directly to the board |
-| `dismissed` | User dismissed the item from the Capture Inbox |
+| `ready` | In the Capture Inbox, waiting for a decision on each suggestion |
+| `auto_added` | Closed, with at least one suggestion added for the owner (the source is set to Add when clear and that suggestion was clear). Either every suggestion was added, or she decided the rest herself. The web inbox lists these under "Added for you" |
+| `dismissed` | Closed: every suggestion has been accepted or dismissed, or the capture was dismissed whole, or it arrived from a source that is Off or on the ignore list (`raw_metadata.fb_skip` says which) |
+| `expired` | Shown to the owner and left unreviewed past the retention period. Kept, and can be restored to `ready` from the inbox |
 
 Snoozing keeps the item in its current lifecycle state and sets `snoozed_until`; the client hides the item until the timestamp has passed.
 
@@ -168,9 +176,20 @@ CREATE INDEX idx_capture_queue_user_snoozed_until
 CREATE UNIQUE INDEX capture_queue_idem_idx
   ON capture_queue(user_id, idempotency_key)
   WHERE idempotency_key IS NOT NULL;
+
+-- Expiry sweep: only rows that have been shown can expire
+CREATE INDEX idx_capture_queue_user_first_shown
+  ON capture_queue(user_id, first_shown_at)
+  WHERE first_shown_at IS NOT NULL;
 ```
 
-**Migration files:** `20260207170000_capture_queue.sql`, `20260207180000_drop_service_role_policy.sql`, `20260608121500_capture_queue_snoozed_until.sql`, and `20260609090000_api_tokens.sql` (which adds the `idempotency_key` column + `capture_queue_idem_idx`).
+**Trigger:** `capture_queue_bump_rev` (`BEFORE UPDATE`, function `public.capture_queue_bump_rev()`) sets `rev` to the old value plus one on every update, whoever makes it. A client cannot set `rev` itself.
+
+**Exact repeats** use the existing `capture_queue_idem_idx`: a capture that carries a source id is stored with `idempotency_key = 'src:' || sha256(source || ':' || source id)`, so a second insert of the same message fails on the unique index and is reported back as a duplicate.
+
+**Migration files:** `20260207170000_capture_queue.sql`, `20260207180000_drop_service_role_policy.sql`, `20260608121500_capture_queue_snoozed_until.sql`, `20260609090000_api_tokens.sql` (which adds the `idempotency_key` column + `capture_queue_idem_idx`), and `20261225090000_capture_review.sql` (which adds `first_shown_at`, `expired_at`, `rev`, the `expired` status, the `capture_queue_bump_rev` trigger and `idx_capture_queue_user_first_shown`).
+
+**Before `20261225090000_capture_review.sql` is applied** the server and the web app still work: they notice the missing columns and skip expiry, the first-shown time and the `rev` guard. Nothing expires until it is applied.
 
 #### `focus_sessions`
 

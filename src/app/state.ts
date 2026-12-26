@@ -28,7 +28,7 @@ function getReciprocalType(type: RelationType): RelationType {
 
 type Action =
   | { type: "ADD_CARD"; column: ColumnId; title: string; swimlane?: SwimlaneId }
-  | { type: "ADD_CARD_WITH_DATA"; column: ColumnId; title: string; swimlane: SwimlaneId; data: { tags?: string[]; dueDate?: string; notes?: string } }
+  | { type: "ADD_CARD_WITH_DATA"; column: ColumnId; title: string; swimlane: SwimlaneId; data: { tags?: string[]; dueDate?: string; notes?: string; id?: string } }
   | { type: "ADD_CARD_FROM_TEMPLATE"; templateId: string; swimlane?: SwimlaneId }
   | { type: "UPDATE_CARD"; card: Card }
   | { type: "DELETE_CARD"; id: string }
@@ -111,6 +111,8 @@ function appReducer(state: AppState, action: Action): AppState {
     case "ADD_CARD_WITH_DATA": {
       const now = nowIso();
       const { column, title, swimlane, data } = action;
+      // A capture passes the id its card must have, so accepting the same suggestion twice adds one card.
+      if (data.id && state.cards.some((c) => c.id === data.id)) return state;
       const initialTransition: ColumnTransition = {
         from: null,
         to: column,
@@ -132,7 +134,7 @@ function appReducer(state: AppState, action: Action): AppState {
         : suggestTagsForTitle(title, availableTagIds);
 
       const newCard: Card = {
-        id: nanoid(),
+        id: data.id ?? nanoid(),
         column,
         swimlane,
         title: title.trim(),
@@ -923,6 +925,9 @@ export function useAppState(userId?: string | null) {
   const hasLoadedFromCloud = React.useRef(false);
   // Cloud saves are gated on this — see the comment in the save effect.
   const cloudLoadAttempted = React.useRef(false);
+  // True once `state` is the board as stored (read from the cloud, or there is
+  // no cloud). Until then settings may be this device's older copy or defaults.
+  const [cloudLoaded, setCloudLoaded] = React.useState(() => !supabase);
 
   // Load from Supabase on startup (if logged in)
   React.useEffect(() => {
@@ -941,6 +946,7 @@ export function useAppState(userId?: string | null) {
       if (cloudState && !hasLoadedFromCloud.current) {
         hasLoadedFromCloud.current = true;
         dispatch({ type: "LOAD_CLOUD_STATE", state: cloudState });
+        setCloudLoaded(true);
       }
       // Mark the load attempted regardless of outcome. From this point on
       // the save effect is free to queue cloud writes. Anything that was
@@ -1056,5 +1062,6 @@ export function useAppState(userId?: string | null) {
     dispatch,
     canUndo: past.length > 0,
     canRedo: future.length > 0,
+    cloudLoaded,
   };
 }

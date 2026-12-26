@@ -12,8 +12,10 @@ import { isDemoMode } from "./demoMode";
 import { DemoBanner } from "../components/DemoBanner";
 import { cleanupCardAttachments } from "./attachmentCleanup";
 import { debouncedSaveMetricsToSupabase, appendFocusSessionToSupabase } from "./sync";
-import { useCaptureQueue } from "./useCaptureQueue";
-import type { ParsedCaptureCard } from "./captureTypes";
+import { useCaptureQueue, type CaptureClient, type DecideExtra } from "./useCaptureQueue";
+import type { CaptureQueueItem, ParsedCaptureCard, PossibleRepeat } from "./captureTypes";
+import { cardFromSuggestion, suggestionsOf } from "./captureRules";
+import { ignoreThingsLikeThis } from "./captureIgnore";
 import { dateKey } from "./today";
 import { Board } from "../components/Board";
 import { KeyboardShortcutsModal } from "../components/KeyboardShortcutsModal";
@@ -56,7 +58,7 @@ function PanelLoadingFallback() {
 function AppContent() {
   const { user, signOut } = useAuth();
   // Pass userId to useAppState to fix race condition - ensures storage is user-scoped
-  const { state, dispatch, canUndo, canRedo } = useAppState(user?.id);
+  const { state, dispatch, canUndo, canRedo, cloudLoaded } = useAppState(user?.id);
   const { showToast } = useToast();
   const [openCard, setOpenCard] = React.useState<Card | null>(null);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
@@ -75,7 +77,40 @@ function AppContent() {
   const [focusSessionCard, setFocusSessionCard] = React.useState<Card | null>(null);
   const [onboardingOpen, setOnboardingOpen] = React.useState(() => !hasSeenOnboarding());
   const [metrics, setMetrics] = React.useState<MetricsState>(() => loadMetrics());
-  const { reviewItems, processingItems, autoAddedItems, pendingCount, dismissItem, snoozeItem, deleteItem } = useCaptureQueue(user?.id ?? null);
+  // Demo mode never touches the cloud, so its inbox runs on sample captures held
+  // in memory. They are loaded on demand to keep them out of the main bundle.
+  const demoMode = isDemoMode();
+  const [demoCaptureClient, setDemoCaptureClient] = React.useState<CaptureClient | null>(null);
+  React.useEffect(() => {
+    if (!demoMode) return;
+    let cancelled = false;
+    void import("./demoCaptures").then((m) => {
+      if (!cancelled) setDemoCaptureClient(m.getDemoCaptureClient());
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [demoMode]);
+  const capture = useCaptureQueue(demoMode ? "demo-user" : user?.id ?? null, {
+    client: demoMode ? demoCaptureClient : undefined,
+    settings: state.settings.capture,
+    // Demo mode keeps its settings on this device only, so they are final at once.
+    settingsReady: demoMode || cloudLoaded,
+  });
+  const {
+    decide: decideCapture,
+    dismissCapture,
+    dismissMatching,
+    undoDismiss,
+    snoozeItem,
+    restoreItem,
+    markShown: markCapturesShown,
+    loadMore: loadMoreCaptures,
+  } = capture;
+  const captureItemsRef = React.useRef(capture.items);
+  React.useEffect(() => {
+    captureItemsRef.current = capture.items;
+  }, [capture.items]);
   const hasBgImage = !!state.settings.backgroundImage;
 
   // Ref for accessing current state in stable callbacks without creating deps
@@ -219,23 +254,108 @@ function AppContent() {
     [dispatch, showToast]
   );
 
-  const handleAddCaptureCard = React.useCallback(
-    (parsedCard: ParsedCaptureCard, captureId: string) => {
-      dispatch({
-        type: "ADD_CARD_WITH_DATA",
-        column: parsedCard.suggestedColumn ?? "backlog",
-        title: parsedCard.title,
-        swimlane: parsedCard.swimlane ?? "work",
-        data: {
-          tags: parsedCard.tags,
-          dueDate: parsedCard.dueDate,
-          notes: parsedCard.notes,
-        },
+  // Accepting a suggestion is the only way a capture reaches the board from
+  // here, and it can only add a card. The card is added first, under an id
+  // made from the capture and the suggestion, then the suggestion is marked.
+  // If the mark fails she can accept again: the same id means no second card.
+  const handleAcceptSuggestion = React.useCallback(
+    (item: CaptureQueueItem, suggestion: ParsedCaptureCard, edits?: DecideExtra["edits"]) => {
+      const card = cardFromSuggestion(item.id, suggestion, edits, stateRef.current.columns);
+      if (!card) return;
+      const { id: cardId, column, title, swimlane, ...data } = card;
+      const suggestionId = suggestion.id ?? "s1";
+      dispatch({ type: "ADD_CARD_WITH_DATA", column, title, swimlane, data: { id: cardId, ...data } });
+      showToast({ type: "success", message: `Added "${title}" from capture` });
+      void decideCapture(item.id, suggestionId, "accepted", { cardId, edits }).then((result) => {
+        if (!result.ok && result.reason === "error") {
+          showToast({ type: "warning", message: "The card was added, but the inbox could not be updated. It may show this item again." });
+        }
       });
-      showToast({ type: "success", message: `Added "${parsedCard.title}" from capture` });
-      void dismissItem(captureId);
     },
-    [dispatch, showToast, dismissItem]
+    [dispatch, showToast, decideCapture]
+  );
+
+  const reportCaptureWrite = React.useCallback(
+    (result: { ok: boolean; reason?: string }) => {
+      if (!result.ok && result.reason === "error") {
+        showToast({ type: "warning", message: "That change to the inbox could not be saved. Try again." });
+      }
+    },
+    [showToast]
+  );
+
+  const handleDismissSuggestion = React.useCallback(
+    (item: CaptureQueueItem, suggestionId: string) => {
+      void decideCapture(item.id, suggestionId, "dismissed").then(reportCaptureWrite);
+    },
+    [decideCapture, reportCaptureWrite]
+  );
+
+  const handleDismissCapture = React.useCallback(
+    (item: CaptureQueueItem) => {
+      void dismissCapture(item.id).then(reportCaptureWrite);
+    },
+    [dismissCapture, reportCaptureWrite]
+  );
+
+  const handleSnoozeCapture = React.useCallback(
+    (captureId: string, minutes: number) => {
+      void snoozeItem(captureId, minutes).then(reportCaptureWrite);
+    },
+    [snoozeItem, reportCaptureWrite]
+  );
+
+  const handleRestoreCapture = React.useCallback(
+    (captureId: string) => {
+      void restoreItem(captureId).then(reportCaptureWrite);
+    },
+    [restoreItem, reportCaptureWrite]
+  );
+
+  const handleCapturesShown = React.useCallback(
+    (captureIds: string[]) => {
+      void markCapturesShown(captureIds);
+    },
+    [markCapturesShown]
+  );
+
+  // "Ignore things like this" acts at once, with an Undo on the toast.
+  const handleIgnoreCapture = React.useCallback(
+    (item: CaptureQueueItem) => {
+      ignoreThingsLikeThis(item, {
+        getCapture: () => stateRef.current.settings.capture,
+        setCapture: (capture) =>
+          dispatch({ type: "SET_SETTINGS", settings: { ...stateRef.current.settings, capture } }),
+        dismissMatching,
+        undoDismiss,
+        showToast,
+        onWriteFailed: () => reportCaptureWrite({ ok: false, reason: "error" }),
+        now: () => new Date().toISOString(),
+      });
+    },
+    [dispatch, showToast, dismissMatching, undoDismiss, reportCaptureWrite]
+  );
+
+  const captureRepeatTitle = React.useCallback(
+    (repeat: PossibleRepeat): string | undefined => {
+      if (repeat.kind === "card") return stateRef.current.cards.find((c) => c.id === repeat.id)?.title;
+      const other = captureItemsRef.current.find((c) => c.id === repeat.id);
+      return other ? suggestionsOf(other, Number.MAX_SAFE_INTEGER)[0]?.title : undefined;
+    },
+    []
+  );
+
+  const handleOpenCaptureCard = React.useCallback(
+    (cardId: string) => {
+      const card = stateRef.current.cards.find((c) => c.id === cardId);
+      if (!card) {
+        showToast({ type: "info", message: "That card is no longer on the board." });
+        return;
+      }
+      setCaptureInboxOpen(false);
+      setOpenCard(card);
+    },
+    [showToast]
   );
 
   const handleMove = React.useCallback(
@@ -578,7 +698,7 @@ function AppContent() {
             archivedCount={archivedCards.length}
             onOpenArchive={handleOpenArchive}
             onOpenCapture={handleOpenCapture}
-            captureCount={pendingCount}
+            captureCount={capture.waitingCount}
             onAdd={handleAdd}
             onAddWithData={handleAddWithData}
             onMove={handleMove}
@@ -673,6 +793,7 @@ function AppContent() {
               onReorderColumns={(columns: Column[]) => dispatch({ type: "REORDER_COLUMNS", columns })}
               onImport={(newState: AppState) => dispatch({ type: "IMPORT_STATE", state: newState })}
               onSignOut={signOut}
+              captureExpiryAvailable={capture.expiryAvailable}
               onAddTag={(tag) => dispatch({ type: "ADD_TAG", tag })}
               onUpdateTag={(tag) => dispatch({ type: "UPDATE_TAG", tag })}
               onDeleteTag={(id) => dispatch({ type: "DELETE_TAG", id })}
@@ -730,7 +851,7 @@ function AppContent() {
               columns={state.columns}
               settings={state.settings}
               dailyPlan={state.dailyPlan}
-              captureCount={pendingCount}
+              captureCount={capture.waitingCount}
               onClose={() => setTodayOpen(false)}
               onOpenCard={(card) => {
                 setTodayOpen(false);
@@ -882,16 +1003,31 @@ function AppContent() {
           <ErrorBoundary>
             <CaptureInbox
               open={captureInboxOpen}
-              reviewItems={reviewItems}
-              processingItems={processingItems}
-              autoAddedItems={autoAddedItems}
+              entries={capture.entries}
+              addedForYou={capture.addedForYou}
+              expiredItems={capture.expiredItems}
+              waitingCount={capture.waitingCount}
+              notLoaded={capture.notLoaded}
+              nowMs={capture.nowMs}
+              loadError={capture.loadError}
               columns={state.columns}
               tags={state.tags}
+              settings={capture.settings}
+              repeatTitle={captureRepeatTitle}
               onClose={() => setCaptureInboxOpen(false)}
-              onAddCard={handleAddCaptureCard}
-              onSnooze={snoozeItem}
-              onDismiss={dismissItem}
-              onDelete={deleteItem}
+              onAccept={handleAcceptSuggestion}
+              onDismissSuggestion={handleDismissSuggestion}
+              onDismissCapture={handleDismissCapture}
+              onSnooze={handleSnoozeCapture}
+              onShown={handleCapturesShown}
+              onRestore={handleRestoreCapture}
+              onIgnore={handleIgnoreCapture}
+              onLoadMore={loadMoreCaptures}
+              onOpenCard={handleOpenCaptureCard}
+              onOpenSettings={() => {
+                setCaptureInboxOpen(false);
+                setSettingsOpen(true);
+              }}
             />
           </ErrorBoundary>
         </Suspense>

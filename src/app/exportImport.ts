@@ -1,5 +1,6 @@
 import type { AppState, Card, Column, CardTemplate, Settings, Tag, TagCategory } from "./types";
 import { DEFAULT_SETTINGS, DEFAULT_COLUMNS, DEFAULT_TAG_CATEGORIES, DEFAULT_TAGS } from "./constants";
+import { normalizeCaptureSettings } from "./captureRules";
 
 export type ExportFormat = "json" | "csv";
 
@@ -187,10 +188,15 @@ function validateAppState(obj: Record<string, unknown>): ImportValidationResult 
     if (typeof obj.settings !== "object" || obj.settings === null) {
       errors.push("'settings' must be an object.");
     } else {
-      settings = validateSettings(obj.settings as Record<string, unknown>);
+      settings = validateSettings(obj.settings as Record<string, unknown>, warnings);
     }
   } else {
     warnings.push("No settings found in import. Using default settings.");
+  }
+  // True in both modes: a merge keeps all her settings, and a replace keeps
+  // her capture settings when the file has none (see replaceImportData).
+  if (settings.capture === undefined && !warnings.some((w) => w.startsWith("Capture settings"))) {
+    warnings.push("No capture settings in this file. Your current capture settings are kept.");
   }
 
   if (errors.length > 0) {
@@ -469,8 +475,8 @@ function validateTemplates(arr: unknown[]): { templates: CardTemplate[]; errors:
   return { templates, errors, warnings };
 }
 
-function validateSettings(obj: Record<string, unknown>): Settings {
-  return {
+function validateSettings(obj: Record<string, unknown>, warnings: string[]): Settings {
+  const settings: Settings = {
     celebrations: typeof obj.celebrations === "boolean" ? obj.celebrations : DEFAULT_SETTINGS.celebrations,
     reducedMotionOverride:
       typeof obj.reducedMotionOverride === "boolean"
@@ -504,6 +510,17 @@ function validateSettings(obj: Record<string, unknown>): Settings {
     autoArchive:
       typeof obj.autoArchive === "boolean" ? obj.autoArchive : DEFAULT_SETTINGS.autoArchive,
   };
+  // Capture settings (mode per source, ignore list, retention). Read as
+  // untrusted, like the rest of the file. Left unset when the file has none or
+  // they are not an object: unset is not the same as "the defaults", and the
+  // key is only added when there is something to carry.
+  const capture = obj.capture;
+  if (typeof capture === "object" && capture !== null && !Array.isArray(capture)) {
+    settings.capture = normalizeCaptureSettings(capture);
+  } else if (capture !== undefined && capture !== null) {
+    warnings.push("Capture settings in this file could not be read and were left out. Your current capture settings are kept.");
+  }
+  return settings;
 }
 
 function validateTagCategories(arr: unknown[]): TagCategory[] {
@@ -547,6 +564,19 @@ function validateTags(arr: unknown[]): Tag[] {
   }
 
   return tags.length > 0 ? tags : DEFAULT_TAGS;
+}
+
+/**
+ * A replace-mode import: the file's board takes the place of hers. The one
+ * thing carried over is her capture settings when the file has none, which is
+ * every backup made before they existed. Dropping them would turn sources she
+ * switched off back on, empty her ignore list and put retention back to the
+ * default, all without a word.
+ */
+export function replaceImportData(existing: AppState, imported: AppState): AppState {
+  const current = existing.settings.capture;
+  if (imported.settings.capture !== undefined || current === undefined) return imported;
+  return { ...imported, settings: { ...imported.settings, capture: current } };
 }
 
 // Merge import with existing state

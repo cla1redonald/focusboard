@@ -2,7 +2,12 @@
 
 export type CaptureSource = 'email' | 'slack' | 'shortcut' | 'browser' | 'whatsapp' | 'in_app';
 
-export type CaptureStatus = 'pending' | 'processing' | 'ready' | 'auto_added' | 'dismissed';
+export const CAPTURE_SOURCES = ['email', 'slack', 'shortcut', 'browser', 'whatsapp', 'in_app'] as const satisfies readonly CaptureSource[];
+
+// 'expired' needs the 20261225 capture migration: before it is applied the status
+// check rejects the value, and nothing sets it because expiry also needs the
+// first_shown_at column from the same migration.
+export type CaptureStatus = 'pending' | 'processing' | 'ready' | 'auto_added' | 'dismissed' | 'expired';
 
 // The triage set — statuses that mean "awaiting triage" on EVERY inbox surface
 // (web Capture Inbox and the API/CLI inbox). One definition so the surfaces cannot
@@ -11,7 +16,16 @@ export type CaptureStatus = 'pending' | 'processing' | 'ready' | 'auto_added' | 
 // here — those are already on the board.
 export const TRIAGE_STATUSES = ['pending', 'processing', 'ready'] as const satisfies readonly CaptureStatus[];
 
+export type SuggestionDecision = 'accepted' | 'dismissed';
+
+// A fuzzy match found by code (never by the model). It is only ever shown: a
+// suggestion marked this way is never dropped or added without her.
+export type PossibleRepeat = { kind: 'card' | 'capture'; id: string };
+
+// One suggestion inside capture_queue.parsed_cards. One capture can hold several,
+// and each is accepted or dismissed by itself.
 export type ParsedCaptureCard = {
+  id?: string;             // Stable within the capture ("s1", "s2"). Rows written before ids existed get one by position.
   title: string;
   notes?: string;
   tags?: string[];        // Tag IDs from existing board tags
@@ -19,8 +33,15 @@ export type ParsedCaptureCard = {
   suggestedColumn?: string; // Column ID
   dueDate?: string;        // ISO date
   confidence: number;      // 0.0 - 1.0
-  duplicateOf?: string;    // Card ID if duplicate detected
-  relatedTo?: string[];    // Card IDs for relationship suggestions
+  duplicateOf?: string;    // Legacy: written by the old extractor, no longer set
+  relatedTo?: string[];    // Legacy: written by the old extractor, no longer set
+  parsed?: boolean;        // false = built from the raw text, the model did not write it
+  notTask?: boolean;       // The model judged the text is not a task. Shown, never dropped.
+  possibleRepeat?: PossibleRepeat;
+  decision?: SuggestionDecision;
+  decidedAt?: string;
+  cardId?: string;         // The card an accepted suggestion became
+  auto?: boolean;          // Accepted by the source's "Add when clear" mode, not by hand
 };
 
 export type CaptureQueueItem = {
@@ -35,6 +56,11 @@ export type CaptureQueueItem = {
   created_at: string;
   processed_at: string | null;
   snoozed_until: string | null;
+  // The three below come from the 20261225 capture migration. They are undefined
+  // on a database that has not had it applied, and the code checks for that.
+  first_shown_at?: string | null;
+  expired_at?: string | null;
+  rev?: number | null;
 };
 
 // Source display config for the UI
