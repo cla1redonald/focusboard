@@ -3,6 +3,7 @@ import { X, Sun, Moon, Monitor, Copy, Check, type LucideIcon } from "lucide-reac
 import type { AppState, Column, Settings, Tag, TagCategory, ThemeMode } from "../app/types";
 import { COLUMN_COLORS, DEFAULT_COLUMN_ICONS, ICON_MAP, TAG_COLOR_PALETTE } from "../app/constants";
 import { ExportImportPanel } from "./ExportImportPanel";
+import { CaptureSettingsSection } from "./CaptureSettingsSection";
 import type { ImportMode } from "../app/exportImport";
 import { supabase, isSupabaseConfigured } from "../app/supabase";
 
@@ -69,9 +70,12 @@ export function SettingsPanel({
   onAddTagCategory,
   onUpdateTagCategory,
   onDeleteTagCategory,
+  captureExpiryAvailable,
 }: {
   open: boolean;
   settings: Settings;
+  /** False when the database has not had the capture migration yet. */
+  captureExpiryAvailable?: boolean | null;
   columns: Column[];
   state: AppState;
   onClose: () => void;
@@ -650,6 +654,9 @@ export function SettingsPanel({
               </div>
             </div>
           </div>
+
+          {/* Capture: mode per source, ignore list, retention */}
+          <CaptureSettingsSection settings={settings} onChange={onChange} expiryAvailable={captureExpiryAvailable} />
 
           {/* Export/Import Section */}
           <div className="rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-700/50 p-4">

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { AuthProvider, useAuth, useRequireAuth } from "./AuthContext";
 
@@ -252,6 +252,29 @@ describe("AuthContext", () => {
         expect(screen.getByTestId("authenticated")).toHaveTextContent("yes");
       });
     });
+  });
+});
+
+describe("signOut says whether the session has ended", () => {
+  it.each([
+    ["yes when the server answered", { error: null }, true],
+    ["no when the request failed: the session is still there", { error: new Error("offline") }, false],
+  ])("%s", async (_name, answer, expected) => {
+    vi.resetModules();
+    vi.doMock("./supabase", () => ({
+      supabase: {
+        auth: {
+          getSession: async () => ({ data: { session: null } }),
+          onAuthStateChange: () => ({ data: { subscription: { unsubscribe: () => {} } } }),
+          signOut: async () => answer,
+        },
+      },
+      isSupabaseConfigured: () => true,
+    }));
+    const { AuthProvider: Provider, useAuth: useFreshAuth } = await import("./AuthContext");
+    const hook = renderHook(() => useFreshAuth(), { wrapper: Provider });
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    expect(await hook.result.current.signOut()).toBe(expected);
   });
 });
 

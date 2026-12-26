@@ -16,7 +16,7 @@ A kanban board built for actually getting things done — not just tracking them
 Most kanban tools assume you have a team and a backlog. Focusboard assumes you have a working memory limit and twenty browser tabs of things you meant to do. It's built around three ideas:
 
 1. **WIP limits aren't optional.** Each column caps active work — when you exceed it, the board warns you.
-2. **Capture beats organisation.** Send tasks in from anywhere; let an LLM parse them; review what's uncertain in the inbox.
+2. **Capture beats organisation.** Send tasks in from anywhere; let an LLM parse them; review them in the inbox before they reach the board.
 3. **The work itself is the source of truth.** Cycle time, lead time, and stale-backlog warnings come from card movement, not self-reported status.
 
 ## Highlights
@@ -30,11 +30,12 @@ Most kanban tools assume you have a team and a backlog. Focusboard assumes you h
 - Card archive + "Won't Do" terminal column for declined work
 
 ### Capture & AI
-- **Capture Hub** — Slack reactions, forwarded emails, browser extension, iOS/Mac Shortcuts, or in-app `Cmd+Shift+C`. AI parses raw text into title, tags, and due date.
+- **Capture Hub**: Slack, forwarded emails, browser extension, iOS/Mac Shortcuts, or in-app `Cmd+Shift+C`. Everything waits in the Capture Inbox for review: each suggestion is added or dismissed by itself and shows where it came from. Per source you choose Off, Review, Digest or Add when clear. See [docs/CAPTURE.md](docs/CAPTURE.md).
 - **Natural-language cards** — type "urgent bug fix login page by friday" and the card is created with structure.
 - **Daily Focus** — AI surfaces your top 3-5 tasks for the day. A suggested card that is already in Doing is shown as in progress.
 - **Weekly Plan** — 7-day calendar view with AI scheduling suggestions.
 - **Task breakdown** — AI generates subtasks for complex cards.
+- **Command bar**: type what you want done ("move my design cards to To Do") and it happens at once. The result lists each card that changed (press one to open it), with one Undo for the whole run.
 
 ### Views
 - Work/Personal swimlanes (collapsible, separately filtered)
@@ -46,6 +47,7 @@ Most kanban tools assume you have a team and a backlog. Focusboard assumes you h
 
 ### Quality of life
 - Full undo/redo with keyboard shortcuts
+- Sync status in the corner: saved, saving, offline, or could not save (with a retry). Failed saves are retried by themselves, and the browser asks before closing a tab with unsaved changes
 - Drag-and-drop between columns and swimlanes
 - Card relationships ("blocks", "blocked by", "related to")
 - Light/dark/system theme
@@ -60,7 +62,7 @@ Most kanban tools assume you have a team and a backlog. Focusboard assumes you h
 
 - **Frontend**: React 19, TypeScript, Vite, Tailwind CSS, [@dnd-kit](https://dndkit.com/)
 - **Backend**: Vercel serverless functions, Supabase (Postgres + Auth + Storage)
-- **AI**: Anthropic Claude (Haiku for parsing, Sonnet for planning)
+- **AI**: Anthropic Claude on the Messages API (Haiku 5.5 for parsing and planning helpers, Sonnet 5.6 for the command bar, Haiku 4.5 for capture)
 - **Testing**: Vitest + React Testing Library (585 tests, 100% of touched modules)
 - **Hosting**: Vercel
 
@@ -86,7 +88,11 @@ Each user gets their own private board with isolated data and RLS.
 
 ### Optional: AI features
 
-Set `ANTHROPIC_API_KEY` in Vercel environment variables. The AI features degrade gracefully if the key isn't present.
+Set `ANTHROPIC_API_KEY` in Vercel environment variables. Without it the AI features answer with a clear "not set up" message and the rest of the board works as normal.
+
+Each user can make 100 AI requests a day by default, counted across the command bar and the five `api/ai/*` helpers (card parsing, tag suggestions, daily focus, weekly plan, task breakdown). Change that with `AI_DAILY_CALL_LIMIT`; `0` switches those features off. The limit does not cover capture: turning captured text into card drafts also calls the model, is not counted, and is not stopped by `0`. Capture has its own limit of 30 captures per user per minute. To cap total spend, set a spend limit on the Anthropic workspace as well.
+
+For the daily limit to hold across server instances, and for command bar retries and Undo to be durable, apply `supabase/migrations/20261225120000_ai_usage_and_agent_runs.sql` before or with the deploy. See [docs/API.md](docs/API.md) and [docs/SUPABASE.md](docs/SUPABASE.md).
 
 ## Webhook API
 
@@ -133,13 +139,23 @@ fb edit c-3 --due none --clear-tags                      # remove the due date a
 
 Flags: `--json` (full IDs, machine-readable), `--quiet`, `--no-color` (NO_COLOR respected).
 
-**MCP for agents** — Tier 1 capture-safe (`focusboard_capture`, `focusboard_inbox`,
-`focusboard_snooze_capture`) + Tier 2 read-board (`focusboard_today`, `focusboard_cards`,
-`focusboard_wip`) + Tier 3 focus sessions (`focusboard_start_focus_session`,
-`focusboard_stop_focus_session`, `focusboard_focus_status`) + gated card mutation
-(`focusboard_add_card`, `focusboard_move_card`, `focusboard_complete_card`,
-`focusboard_update_card` — each returns a `confirm_token` that must be echoed to
-`focusboard_confirm`, so an agent can never mutate the board silently):
+**MCP for agents.** There are two MCP servers with the same `focusboard_*` tool names.
+
+The hosted server at `POST /api/mcp` is the one a claude.ai connector or any remote
+client uses. It has 25 tools: reads that return compact rows with totals and paging
+(`focusboard_today`, `focusboard_cards`, `focusboard_search`, `focusboard_get_card`,
+`focusboard_inbox` and the reviews), capture, focus sessions, and card writes (add,
+move, complete, update, bulk move, checklist, archive, restore). Card writes apply
+when the tool is called and return an `undo_token`; `focusboard_undo` puts the card
+back unless something else has changed it since. No tool deletes a card, and the most
+one can do is archive it. `focusboard_confirm` is kept so older callers that add and
+then confirm still end with one card. Full guide, including why the confirm step
+changed: [docs/MCP.md](docs/MCP.md).
+
+The stdio server in `cli/` runs on your machine and calls the API. It has the 19
+older tools, and its card writes (`focusboard_add_card`, `focusboard_move_card`,
+`focusboard_complete_card`, `focusboard_update_card`) still return a `confirm_token`
+that must be passed to `focusboard_confirm` before anything changes:
 
 ```bash
 claude mcp add focusboard -- fb mcp   # or any MCP client; auth via `fb auth login` or FOCUSBOARD_TOKEN
@@ -150,7 +166,7 @@ claude mcp add focusboard -- fb mcp   # or any MCP client; auth via `fb auth log
 | Shortcut | Action |
 |----------|--------|
 | `Cmd/Ctrl + K` | Open command palette |
-| `Cmd/Ctrl + Z` / `Shift + Z` | Undo / Redo |
+| `Cmd/Ctrl + Z` / `Cmd/Ctrl + Shift + Z` (or `Ctrl + Y`) | Undo / Redo |
 | `Cmd/Ctrl + Shift + C` | Quick capture |
 | `Arrow keys` | Navigate between cards |
 | `Enter` | Open selected card |

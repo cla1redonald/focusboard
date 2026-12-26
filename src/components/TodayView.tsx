@@ -69,10 +69,13 @@ export function TodayView({
   const dialogRef = React.useRef<HTMLDivElement>(null);
   const closeButtonRef = React.useRef<HTMLButtonElement>(null);
   const previousActiveElementRef = React.useRef<HTMLElement | null>(null);
-  const { getDailyFocus, isLoading: aiLoading } = useAI();
-  const [aiRecommendations, setAiRecommendations] = React.useState<TodayRecommendation[] | null>(null);
+  const { getDailyFocus, isLoading: aiLoading, error: aiError } = useAI();
+  // True when the AI ranking was asked for and failed, so the rules order below is a fallback.
+  const [aiFailed, setAiFailed] = React.useState(false);
+  const [aiSuggestions, setAiSuggestions] = React.useState<{ cardId: string; reason: string; priority: number }[]>([]);
   const [aiInsight, setAiInsight] = React.useState<string | undefined>();
   const aiAttemptedRef = React.useRef(false);
+  const openingRef = React.useRef(0);
   const plan = React.useMemo(
     () => buildTodayPlan(cards, columns, { staleBacklogThreshold: settings.staleBacklogThreshold }),
     [cards, columns, settings.staleBacklogThreshold],
@@ -85,16 +88,30 @@ export function TodayView({
     const terminalColumnIds = new Set(columns.filter((column) => column.isTerminal).map((column) => column.id));
     return cards.filter((card) => !card.archivedAt && !terminalColumnIds.has(card.column));
   }, [cards, columns]);
+  // The AI's order over the cards as they are now, not as they were when it was asked: a card
+  // finished or archived since is left out. Null when nothing it picked is still active.
+  const aiRecommendations = React.useMemo(() => {
+    const cardById = new Map(aiCandidateCards.map((card) => [card.id, card]));
+    const recommendations: TodayRecommendation[] = aiSuggestions.flatMap(({ cardId, reason, priority }) => {
+      const card = cardById.get(cardId);
+      const weight = 120 - priority;
+      return card ? [{ card, score: weight, reasons: [{ kind: "ai" as const, label: reason, weight }] }] : [];
+    });
+    return recommendations.length > 0 ? recommendations : null;
+  }, [aiCandidateCards, aiSuggestions]);
   const doingColumn = columns.find((column) => column.id === "doing");
   const wipLimit = doingColumn?.wipLimit ?? 3;
 
   React.useEffect(() => {
     if (!open || aiAttemptedRef.current || aiCandidateCards.length === 0) return;
-    let cancelled = false;
     aiAttemptedRef.current = true;
+    // The answer belongs to this opening of the view. It is not tied to this run of the
+    // effect: the request is sent once per opening, so an answer thrown away because the
+    // effect ran again (the cards changed, or React's development double run) would never
+    // be asked for again, and the view would show neither the ranking nor why it is missing.
+    const opening = openingRef.current;
 
     const loadAiRecommendations = async () => {
-      const cardById = new Map(aiCandidateCards.map((card) => [card.id, card]));
       const result = await getDailyFocus(
         aiCandidateCards.map((card) => ({
           id: card.id,
@@ -109,40 +126,24 @@ export function TodayView({
         { wipLimit },
       );
 
-      if (cancelled) return;
+      if (openingRef.current !== opening) return;
+      // null is a failed request. An empty list is an answer.
+      if (result === null) setAiFailed(true);
       if (!result?.suggestions.length) return;
 
-      const recommendations: TodayRecommendation[] = result.suggestions
-        .flatMap((suggestion) => {
-          const card = cardById.get(suggestion.cardId);
-          if (!card) return [];
-          return [{
-            card,
-            score: 120 - suggestion.priority,
-            reasons: [{
-              kind: "ai" as const,
-              label: suggestion.reason,
-              weight: 120 - suggestion.priority,
-            }],
-          }];
-        });
-
-      if (recommendations.length > 0) {
-        setAiRecommendations(recommendations);
-        setAiInsight(result.insight);
-      }
+      setAiSuggestions(result.suggestions);
+      setAiInsight(result.insight);
     };
 
     void loadAiRecommendations();
-    return () => {
-      cancelled = true;
-    };
   }, [open, aiCandidateCards, getDailyFocus, wipLimit]);
 
   React.useEffect(() => {
     if (open) return;
     aiAttemptedRef.current = false;
-    setAiRecommendations(null);
+    openingRef.current += 1;
+    setAiFailed(false);
+    setAiSuggestions([]);
     setAiInsight(undefined);
   }, [open]);
 
@@ -306,8 +307,13 @@ export function TodayView({
               <div>
                 <h3 className="text-sm font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Recommended focus</h3>
                 <p className="mt-1 text-sm text-gray-600 dark:text-gray-300">
-                  {aiInsight ?? "Start with the work that has the clearest reason to matter today."}
+                  {(aiRecommendations && aiInsight) ?? "Start with the work that has the clearest reason to matter today."}
                 </p>
+                {aiFailed && !aiRecommendations && (
+                  <p role="status" className="mt-1 text-xs text-amber-700 dark:text-amber-400">
+                    AI ranking was not used, so this is the standard order. {aiError ?? "The assistant could not be reached."}
+                  </p>
+                )}
               </div>
               <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:border-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-200">
                 <Sparkles size={13} />

@@ -65,7 +65,14 @@ vi.mock("@supabase/supabase-js", () => ({
     from: vi.fn(() => {
       const filter: Record<string, unknown> = {};
       filter.eq = vi.fn(() => filter);
-      filter.gte = vi.fn(async () => ({ count: 0, error: null }));
+      filter.in = vi.fn(() => filter);
+      // Awaited directly by the rate-limit count. The MCP capture tool's look-up
+      // for an earlier copy of the same text goes on to .limit(), and finds none.
+      filter.gte = vi.fn(() =>
+        Object.assign(Promise.resolve({ count: 0, error: null }), {
+          limit: vi.fn(async () => ({ data: [], error: null })),
+        })
+      );
       filter.maybeSingle = vi.fn(async () => ({ data: null, error: null }));
       return {
         select: vi.fn(() => filter),
@@ -225,7 +232,7 @@ describe("POST /api/capture — processing on FocusBoard's own addresses", () =>
   it("AC3: a capture on another address is still saved and gets the usual success response", async () => {
     const res = await capture("evil.example");
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, data: { captureId: CAPTURE_ID, source: "shortcut" } });
+    expect(await res.json()).toEqual({ ok: true, data: { captureId: CAPTURE_ID, source: "shortcut", status: "queued" } });
     expect(mockCaptureInserts).toHaveLength(1);
     expect(mockCaptureInserts[0]).toMatchObject({
       user_id: "user-abc",
@@ -260,11 +267,11 @@ describe("POST /api/capture — processing on FocusBoard's own addresses", () =>
       capture_id: CAPTURE_ID,
       user_id: "user-abc",
       internal_secret: INTERNAL_SECRET,
-      auto_add: false,
+      allow_auto_add: false,
     });
   });
 
-  it("pin: the processing call for a webhook capture has auto_add on", async () => {
+  it("pin: the processing call for a webhook capture leaves adding to the source's mode", async () => {
     const res = await app.fetch(new Request("http://request.invalid/api/capture", {
       method: "POST",
       headers: { "Content-Type": "application/json", host: "focusboardapp.vercel.app" },
@@ -276,7 +283,7 @@ describe("POST /api/capture — processing on FocusBoard's own addresses", () =>
       capture_id: CAPTURE_ID,
       user_id: "webhook-user-id",
       internal_secret: INTERNAL_SECRET,
-      auto_add: true,
+      allow_auto_add: true,
     });
   });
 
@@ -286,7 +293,7 @@ describe("POST /api/capture — processing on FocusBoard's own addresses", () =>
     });
     const res = await capture("focusboard.roami.help");
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, data: { captureId: CAPTURE_ID, source: "shortcut" } });
+    expect(await res.json()).toEqual({ ok: true, data: { captureId: CAPTURE_ID, source: "shortcut", status: "queued" } });
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });

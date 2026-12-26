@@ -23,7 +23,7 @@ src/
 │   ├── exportImport.ts    # JSON/CSV export and import
 │   ├── supabase.ts        # Supabase client initialization
 │   ├── useKeyboardNav.ts  # Keyboard navigation hook
-│   └── useAI.ts           # AI feature API calls
+│   └── useAI.ts           # AI feature API calls, command bar submit, retry key and undo
 ├── components/            # React components
 │   ├── Board.tsx          # Main board with swimlanes and drag-drop
 │   ├── Swimlane.tsx       # Work/Personal swimlane row
@@ -51,10 +51,19 @@ api/                        # Vercel serverless functions
 │   └── add-card.ts        # POST /api/webhook/add-card
 ├── ai/                     # AI-powered features (requires ANTHROPIC_API_KEY)
 │   ├── parse-card.ts      # Natural language card parsing
-│   ├── suggest.ts         # Tag/emoji suggestions
+│   ├── suggest.ts         # Tag suggestions
 │   ├── breakdown.ts       # Task breakdown into subtasks
 │   ├── daily-focus.ts     # AI daily focus recommendations
 │   └── weekly-plan.ts     # AI weekly scheduling suggestions
+├── _lib/                   # Shared server code (not functions). The AI parts:
+│   ├── models.ts          # Model ids, per-model fallback, reading the answer block
+│   ├── ai-endpoint.ts     # Shell shared by the five api/ai functions
+│   ├── ai-structured.ts   # One structured-output call, checked
+│   ├── ai-quota.ts        # Daily AI request limit per user
+│   ├── ai-errors.ts       # Fixed error messages and request ids
+│   ├── agent.ts           # Command bar tool-use loop
+│   ├── agent-route.ts     # POST /api/ai/agent and /api/ai/agent/undo
+│   └── agent-runs.ts      # Run records: claim, journal, replay, undo
 
 docs/                       # Documentation
 ├── API.md                 # Webhook API reference
@@ -214,6 +223,12 @@ Data is persisted to localStorage with versioned, user-scoped keys:
 When a user is logged in, storage keys include their user ID to ensure data isolation.
 Local-only mode (no auth) uses global keys without userId suffix.
 
+The debounced write remembers the account that queued it and writes under that
+account's key, so a change of account in the same tab cannot put one board
+under another's key. Metrics are stored under one unscoped key; `storage.ts`
+records whose they are and swaps them when a different account signs in. See
+"Local storage writes" and "Metrics" in `docs/SUPABASE.md`.
+
 ### Migration System
 
 ```typescript
@@ -256,6 +271,23 @@ When Supabase is configured:
 │ (scoped) │     │          │     │  (RLS)   │
 └──────────┘     └──────────┘     └──────────┘
 ```
+
+5. **Not losing work** - A save names the account its state belongs to and is
+   refused for any other. A save that fails is sent again by itself with a
+   growing wait, and at once when the browser is back online. One small status
+   (`SyncStatus.tsx`, bottom left) says saved, saving, offline, or could not
+   save with a Retry button, and shows a standing notice while no load has
+   answered. The browser asks before a tab with unsaved changes closes, and
+   signing out sends what is waiting first (board and metrics) and asks if it
+   could not be sent.
+   When realtime reconnects, the tab comes back after a while, or the command
+   bar finishes a run, the client reads the server again and merges what it
+   missed (`catchUpWithCloud`). A save that follows a failed save or a dropped
+   channel makes that read before it writes, so it does not write over a
+   board saved on another device in the meantime. Metrics are merged with the server's copy and
+   never written over it. The board is keyed by user id, so another account
+   signing in gets a board of its own. Details and known limits: "Undo and
+   server state" in `docs/SUPABASE.md`.
 
 **Multi-User Architecture:**
 - Each user has isolated localStorage (`focusboard:v4:{userId}`)
@@ -347,6 +379,53 @@ filterCards(cards, filter) {
 - Implemented in `useKeyboardNav` hook
 - Tracks focused column and card index
 - Arrow keys navigate, Enter opens, Delete removes
+- The keys act only on the card that is highlighted. The highlight is drawn
+  in the Work lane, so the hook walks that lane's cards only (`highlightedSwimlane`);
+  it used to walk Work then Personal and could delete a Personal card with
+  nothing highlighted.
+- While a dialog or a full-screen panel is open (`role="dialog"`,
+  `aria-modal`, or a `fixed inset-0` layer that takes clicks) the keys do
+  nothing: the highlighted card is underneath and out of sight.
+- Known limit: the hook cannot see that the Work lane is collapsed. That is
+  the Board's knowledge and is left for the redesign.
+
+### Card editor
+
+- `CardModal` keeps a draft of the card. If the card changes underneath it
+  (a save elsewhere, an agent's edit), the draft is merged with the change
+  the way the reducer merges (`mergeRemoteChange`): what was typed here wins,
+  every other field takes the new value, and a notice names the fields where
+  saving will replace the other change.
+- Clicking the backdrop or the X, or pressing Escape, with unsaved changes does
+  not close the editor: a notice asks to save, or to discard with its own
+  button (Cancel in the footer discards too). Archive and Complete do the same
+  check. Escape is left to whatever is inside or on top first (a drag, the
+  command palette).
+- The dialog takes the focus when it opens and gives it back when it closes.
+- If the card is deleted or archived elsewhere while it is open, the editor
+  says so and keeps the draft.
+- Attachments are added with a functional update, so two files uploaded at
+  once are both kept, and typing during an upload is kept too. Removing an
+  attachment deletes the stored file only when the card is saved; Cancel
+  leaves it in place.
+
+### Toast undo
+
+- Every action dispatched through `useAppState` gets a number
+  (`src/app/undoStep.ts`). A toast remembers the number of the step it was
+  shown for, and its Undo button is there only while that step is the one a
+  press of undo would take back. After any other step (or an undo or redo)
+  the button goes, and a stale reference to its action does nothing. Remote
+  changes are not steps and do not take the button away.
+
+### Backup and restore
+
+- A JSON export restores exactly what was exported: every card field
+  (swimlane, links, attachments, background image, checklist, relations and
+  the rest) and every board field (the daily plan included).
+  `exportImport.test.ts` holds one fixture with every field set, typed so
+  that adding a field to `Card` or `AppState` fails the build until the
+  round trip covers it.
 
 ### Timeline View
 
@@ -359,6 +438,10 @@ filterCards(cards, filter) {
 ### Smart Urgency
 
 - Calculated in `urgency.ts` based on due date proximity
+- A completed card is never late. A card that was completed and then moved
+  back out is treated as open again: moving it clears `completedAt`, and for
+  cards moved by an older build or through the API, `wasReopened` reads the
+  column history (any move recorded after the one that completed the card)
 - Levels: `critical` (overdue), `high` (≤3 days), `medium` (≤7 days), `low` (≤14 days)
 - Visual indicators shown on cards via `CardItem.tsx`
 - Optional auto-priority: automatically tags cards based on urgency
@@ -395,21 +478,45 @@ filterCards(cards, filter) {
 
 ### AI Features
 
-Requires `ANTHROPIC_API_KEY` environment variable. Uses Claude Haiku for fast, low-cost processing.
+Requires `ANTHROPIC_API_KEY`. Everything goes through the Anthropic Messages API with `@anthropic-ai/sdk` 1.x. Model ids live in one place, `api/_lib/models.ts`.
 
-| Feature | API Route | Description |
-|---------|-----------|-------------|
-| Natural Language Cards | `/api/ai/parse-card` | Parses "urgent bug fix by friday" → title, tags, due date |
-| Daily Focus | `/api/ai/daily-focus` | Recommends top 3-5 tasks based on due dates and priorities |
-| Weekly Planning | `/api/ai/weekly-plan` | Suggests optimal task scheduling across 7 days |
-| Task Breakdown | `/api/ai/breakdown` | Generates 3-8 subtasks for complex cards |
+| Feature | API Route | Model | Description |
+|---------|-----------|-------|-------------|
+| Natural Language Cards | `/api/ai/parse-card` | Haiku 5.5 | Parses "urgent bug fix by friday" into title, tags, due date |
+| Tag Suggestions | `/api/ai/suggest` | Haiku 5.5 | Suggests up to 3 existing tags for a title |
+| Daily Focus | `/api/ai/daily-focus` | Haiku 5.5 | Recommends up to 5 tasks based on due dates and priorities |
+| Weekly Planning | `/api/ai/weekly-plan` | Haiku 5.5 | Suggests due dates across 7 days |
+| Task Breakdown | `/api/ai/breakdown` | Haiku 5.5 | Generates subtasks for complex cards |
+| Command bar | `/api/ai/agent`, `/api/ai/agent/undo` | Sonnet 5.6 | Carries out a typed instruction on the board, with one Undo |
+| Capture extraction | `/api/capture/process` | Haiku 4.5 | Turns captured text into card drafts |
 
 ```
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│  Frontend   │────▶│  Vercel API │────▶│  Claude AI  │
-│  useAI.ts   │     │  /api/ai/*  │     │  (Haiku)    │
-└─────────────┘     └─────────────┘     └─────────────┘
+┌─────────────┐     ┌──────────────────────┐     ┌──────────────┐
+│  Frontend   │────▶│  Vercel API          │────▶│  Claude      │
+│  useAI.ts   │     │  /api/ai/*           │     │  Messages API│
+└─────────────┘     │  daily limit, checks │     └──────────────┘
+                    └──────────────────────┘
 ```
+
+**Single-shot endpoints.** The five `api/ai/*` functions share one shell (`api/_lib/ai-endpoint.ts`): session check, body size limit, daily limit, one model call, fixed error messages. The call asks for structured output against a JSON schema (`output_config.format`), reads the answer from the last text block of a reply that finished normally, and then checks it against the request, so an id, tag, column or date the request did not contain is dropped. A refusal, a cut-off reply or an empty one becomes a clear error (422 or 502), never a 500 and never a made-up answer. Each screen that calls one of them shows the server's sentence when it fails (`useAI` returns `error`, `errorStatus` and `lastError()`), and the two panels send one request at a time.
+
+**Command bar.** `api/_lib/agent.ts` runs a tool-use loop on Sonnet 5.6. Its changes go through the same card routes as every other writer, with the caller's own credentials, and happen at once: there is no confirmation step. Three things make that safe to leave on:
+
+- *Retries.* The browser sends an `Idempotency-Key` with each submission and reuses it only when it never got an answer. The server claims the key before doing anything, so a second request with the same key gets the first run's stored reply, or a 409 while it is still running. It never starts a second run.
+- *Write-ahead journal.* The run records each change, with the fields it is about to replace, before making it. The record is only accepted while the run still holds its claim, so a run that was taken for dead cannot start another change. A change it had already started could still land; it is recorded as not confirmed, and Undo reports it instead of claiming to have put it back. If the server fails part way, the reply is built from this journal, so changes already made are still listed with the run id. A claim the run store answers in a shape the server does not recognise is refused, not run from memory.
+- *Undo.* `POST /api/ai/agent/undo` takes only the run id and works from the journal. Each card is written back at the version the run left, so a card changed since is skipped and reported. Added cards are archived, not deleted. If a write fails, the result says so (`retryable`), nothing is stored as final, and Undo can be pressed again: a card that is already as it was before the run counts as put back, so only the rest is written. Each undo holds a token for its claim, and only the holder can store the result or let go. An undo that went quiet and was taken over cannot close the one that replaced it.
+
+The fixed part of the agent's request (tool definitions and system prompt) is marked for prompt caching. The date is in a second, unmarked system block so it does not break the cache.
+
+**Daily limit.** Each request to the five `api/ai/*` endpoints and each command bar run counts once against `AI_DAILY_CALL_LIMIT` (default 100 per user per UTC day; `0` switches those features off). Over the limit, those routes answer 429 with a plain sentence the UI shows. A command bar submission that was refused is not stored against its `Idempotency-Key`, so the same submission runs once the limit allows. The count is kept in Postgres (`fb_ai_consume`), and in memory per instance if that function is not there or the database cannot be reached. An instance that has heard from the database carries on from its last count, and once the database answers again it goes on counting the calls it let through in between.
+
+**Not covered by the daily limit.** Capture extraction (`POST /api/capture/process`, which also calls the model) is not counted and `0` does not stop it. Its only limit is the capture rate limit of 30 captures per user per 60 seconds. The daily limit is therefore a guard on interactive use, not a cap on total model spend. Counting capture belongs in `api/_lib/capture-extract.ts` and is listed as a follow-up.
+
+**Errors.** A failed AI call returns a fixed sentence and a request id. The real error goes to the server log under that id.
+
+**Model resilience.** If Anthropic answers 404 `not_found_error` for a model id, `createMessageHealing` retries the call once on that model's fallback (`MODEL_FALLBACK` in `models.ts`) and logs `[model-heal]`. `scripts/check-models.mts` pings every id in `MODELS` and fails when one has been retired; `.github/workflows/model-liveness.yml` runs it on a schedule.
+
+**Untrusted text.** Card text can come from a captured email. The agent labels tool results as untrusted data and withholds notes unless asked for them; the single-shot prompts wrap user text in tags and tell the model to treat it as data. See `docs/API.md` for the detail and its limits.
 
 ### Pomodoro Timer
 
@@ -419,6 +526,52 @@ Requires `ANTHROPIC_API_KEY` environment variable. Uses Claude Haiku for fast, l
 - Sound notification when timer completes
 - Compact view in TopStrip, expands on click
 - Stats persisted to localStorage
+
+### Capture
+
+Text arriving from outside the app (email, the Slack shortcut, Shortcuts, the
+browser, WhatsApp, the CLI and MCP) goes into the `capture_queue` table and is
+reviewed in the Capture Inbox. Nothing becomes a card unless she adds it, or
+she has set that source to Add when clear.
+
+```
+ POST /api/capture ─┐
+ Slack shortcut ────┼─▶ intake ──▶ capture_queue ──▶ process ──▶ Capture Inbox ──▶ card
+ add-card webhook ──┘   (mode,       (one row per     (model,      (one decision     (only when
+ batch (CLI / MCP)       ignore       capture)         schema       per suggestion)    accepted)
+                         list,                         check,
+                         exact                         repeat
+                         repeat)                       labels)
+```
+
+| File | Role |
+|------|------|
+| `src/app/captureRules.ts` | Pure rules shared by the API and the web app: modes, the ignore list, suggestion ids and decisions, possible repeats, what is protected, expiry, digest grouping, the inbox count |
+| `src/app/captureTypes.ts` | Types and the list of sources and statuses |
+| `api/_lib/capture-intake.ts` | The one place that decides what a new capture becomes (`prepareCapture`), plus settings load, exact-repeat keys, the metadata size limit (checked on what was sent, before secrets are removed, and again after), repeat labels and the expiry sweep |
+| `api/_lib/capture-extract.ts` | The model request (no board content, captured text and subject fenced as data, structured output), the calendar of dated weekdays in the prompt, the server-side schema check and the weekday check on due dates |
+| `api/_lib/capture-trigger.ts` | The hand-off of a stored capture to `api/capture/process`: one retry when the call fails or answers with an error, and the test for a capture left unread long enough that a repeat should hand it over again |
+| `api/capture/process.ts` | Claims a capture, asks the model, labels repeats, and adds clear suggestions when both the caller and her setting allow it |
+| `src/app/useCaptureQueue.ts` | Loads the inbox, keeps the true count, writes each decision with a revision guard, marks items shown, expires and restores |
+| `src/components/CaptureInbox.tsx` | The inbox: per-suggestion Add, Edit and Dismiss, origin, possible-repeat labels, digest entries, Added for you, Expired |
+| `src/components/CaptureSettingsSection.tsx` | Settings: mode per source, the ignore list, the retention period |
+| `src/app/captureIgnore.ts` | "Ignore things like this": adds the rule, dismisses what is waiting from that sender or channel, and offers an Undo that reverses both |
+| `src/app/memoryDb.ts`, `src/app/demoCaptures.ts` | An in-memory stand-in for the database, used by the tests and by demo mode, and the sample captures demo mode shows. Tests can hold or interleave one operation (`hold`, `beforeNext`) to reproduce races |
+
+**Design points:**
+
+1. **Review by default.** Her settings (`settings.capture` in the board settings) hold a mode per source: Off, Review, Digest or Add when clear. A missing or unreadable setting means Review. The server reads the setting itself; a caller cannot ask for a mode.
+2. **Two keys for adding.** A card is added without her only when her mode for the source is Add when clear and the caller is allowed to (`allow_auto_add`, never true for PAT or OAuth callers, and true for the Slack shortcut only when the request carries the owner's Slack member and workspace IDs). Each suggestion is judged by itself.
+3. **One decision per suggestion.** `parsed_cards` holds the suggestions; each gets a `decision` when she accepts or dismisses it. The capture closes when all are decided.
+4. **Accepting cannot double-add.** The card id is `cap_<capture id>_<suggestion id>`, in the processor and in the web app, and the reducer ignores an `ADD_CARD_WITH_DATA` whose id already exists.
+5. **Two devices.** Every inbox write carries the row's `rev`; a write against a stale `rev` matches nothing, and the hook re-reads and tries again. An accept wins over a dismiss made at the same time on another device, because the card already exists.
+6. **Expiry is recoverable and starts when she saw it.** `first_shown_at` is set by the web inbox when an item is on screen. Expired rows stay in the table with the status `expired`.
+7. **Nothing expires on a guess.** The web app expires nothing until a cloud load has been taken (`cloudLoaded` from `useAppState`, passed to `useCaptureQueue` as `settingsReady`). That is a full board, cards with no board row, or an empty account: in the last two the server holds no settings, so this device's are the ones that get saved. A load that fails does not count, and the flag stays false until a retry is answered. The server sweep is skipped when her settings could not be read (`readCaptureSettings` returns `null`). A stored retention value that cannot be read means keep. Intake still falls back to Review when settings cannot be read, which is the safe side there.
+8. **Skipped captures do not block a re-send.** A capture stored out of sight (source Off, or ignored) does not hold the source's message id, so the same message sent after the setting changes is taken.
+9. **Capture only ever adds.** No capture path updates, moves, completes or archives an existing card.
+10. **Works before its migration.** Missing `first_shown_at`, `expired_at` or `rev` columns switch off expiry and the revision guard and nothing else.
+
+See [docs/CAPTURE.md](docs/CAPTURE.md) for how it behaves and [docs/API.md](docs/API.md) for the routes.
 
 ## Performance
 
@@ -546,7 +699,7 @@ For boards with hundreds of cards, this eliminates a meaningful amount of per-re
 
 ## Webhook API
 
-The `/api/webhook/add-card` endpoint allows external tools to add cards.
+The `/api/webhook/add-card` endpoint lets external tools send a line of text to FocusBoard. It follows her capture mode for the Shortcut source: by default the text goes to the Capture Inbox for review, and it is added to the board directly only when that source is set to Add when clear (the flow drawn below).
 
 ```
 ┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐

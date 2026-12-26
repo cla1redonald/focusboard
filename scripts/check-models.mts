@@ -1,8 +1,10 @@
 /**
- * Model liveness check — pings every model id the app uses with a 1-token call
- * and fails if any is dead/removed (Anthropic 404 not_found) or reports a
- * deprecation warning. Run this in CI (nightly) or before a deploy so a model
- * reaching end-of-life is caught here, not by users hitting a 500.
+ * Model liveness check: sends one tiny request to every model id the app uses and
+ * fails if any is gone (Anthropic 404 not_found) or cannot be reached. Run this in
+ * CI (nightly) or before a deploy so a retired model is caught here, not by users.
+ *
+ * It does not report deprecation. A model that is deprecated but still served passes,
+ * so read Anthropic's deprecations page for dates.
  *
  * Usage:
  *   ANTHROPIC_API_KEY=sk-... npx tsx scripts/check-models.mts
@@ -11,8 +13,8 @@
  * The ids are read from api/_lib/models.ts as text, never imported, so CI can check a
  * pull request's copy (MODELS_FILE) without running the pull request's code.
  *
- * Cost: ~1 token per model — effectively free.
- * Exit code: 0 = all live, 1 = one or more dead (CI-failing).
+ * Cost: at most 16 output tokens per model, which is a fraction of a cent in total.
+ * Exit code: 0 = all live, 1 = one or more gone or not checked (CI-failing).
  */
 
 import { readFileSync, existsSync } from "node:fs";
@@ -36,27 +38,40 @@ const modelsFile =
   process.env.MODELS_FILE || fileURLToPath(new URL("../api/_lib/models.ts", import.meta.url));
 const ids = parseModelIds(readFileSync(modelsFile, "utf8"));
 
-let allLive = true;
+let gone = 0;
+let unchecked = 0;
 for (const model of ids) {
   try {
+    // The smallest request every model in the list accepts: no sampling settings (the
+    // current API version rejects them) and no thinking or effort settings (the older
+    // ids reject those). The newer models think by default and thinking counts toward
+    // max_tokens, so the reply is often cut off. That is fine: any 200 means the id is
+    // served, whatever the stop reason.
     const res = await client.messages.create({
       model,
-      max_tokens: 1,
+      max_tokens: 16,
       messages: [{ role: "user", content: "ping" }],
     });
-    // The SDK surfaces deprecation as a warning header; the resolved model id
-    // tells us we reached a real model.
-    console.log(`✅ ${model} — live (resolved: ${res.model})`);
+    console.log(`✅ ${model}: live (resolved: ${res.model})`);
   } catch (err) {
-    allLive = false;
-    const e = err as { status?: number; error?: { error?: { message?: string } } };
-    console.error(`❌ ${model} — ${e.status ?? "?"} ${e.error?.error?.message ?? (err as Error).message}`);
+    const e = err as { status?: number; error?: { error?: { type?: string; message?: string } } };
+    const detail = `${e.status ?? "?"} ${e.error?.error?.message ?? (err as Error).message}`;
+    // Only a 404 not_found says the id itself is gone. Anything else (overload, rate
+    // limit, a bad key) means this run could not tell.
+    if (e.status === 404 && e.error?.error?.type === "not_found_error") {
+      gone++;
+      console.error(`❌ ${model}: gone (${detail})`);
+    } else {
+      unchecked++;
+      console.error(`⚠️ ${model}: could not be checked (${detail})`);
+    }
   }
 }
 
-if (allLive) {
+if (gone === 0 && unchecked === 0) {
   console.log(`\n✅ All ${ids.length} model id(s) live.`);
   process.exit(0);
 }
-console.error("\n❌ One or more models are unavailable — update api/_lib/models.ts.");
+if (gone > 0) console.error(`\n❌ ${gone} model id(s) are gone: update api/_lib/models.ts.`);
+if (unchecked > 0) console.error(`\n⚠️ ${unchecked} model id(s) could not be checked: run this again.`);
 process.exit(1);

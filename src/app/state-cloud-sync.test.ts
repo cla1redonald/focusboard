@@ -80,6 +80,7 @@ describe("useAppState ↔ Supabase sync", () => {
       }),
       flushSaveToSupabase: vi.fn(),
       cancelPendingSaveToSupabase: vi.fn(),
+      endCloudSession: vi.fn(),
       subscribeToBoardChanges: vi.fn(() => null),
       debouncedSaveMetricsToSupabase: vi.fn(),
     }));
@@ -123,6 +124,7 @@ describe("useAppState ↔ Supabase sync", () => {
       debouncedSaveToSupabase: vi.fn(),
       flushSaveToSupabase: vi.fn(),
       cancelPendingSaveToSupabase: cancelMock,
+      endCloudSession: vi.fn(),
       subscribeToBoardChanges: vi.fn(() => null),
       debouncedSaveMetricsToSupabase: vi.fn(),
     }));
@@ -133,6 +135,135 @@ describe("useAppState ↔ Supabase sync", () => {
 
     await waitFor(() => {
       expect(cancelMock).toHaveBeenCalled();
+    });
+  });
+
+  // The capture inbox waits for this flag before it expires anything, so that
+  // a period she chose is never overridden by the defaults a device starts from.
+  describe("cloudLoaded: whether settings are the stored ones yet", () => {
+    type Load =
+      | { kind: "loaded"; state: AppState }
+      | { kind: "cards-only"; cards: AppState["cards"] }
+      | { kind: "empty" }
+      | { kind: "unavailable" };
+
+    function mockCloud(load: () => Load | Promise<Load>, hasCloud = true) {
+      const loads = { count: 0 };
+      vi.doMock("./supabase", () => ({
+        supabase: hasCloud ? { auth: { getUser: vi.fn() }, from: vi.fn() } : null,
+        isSupabaseConfigured: () => hasCloud,
+      }));
+      vi.doMock("./sync", () => ({
+        getSyncSeq: () => 7,
+        loadCloudState: vi.fn(async () => {
+          loads.count++;
+          return load();
+        }),
+        saveStateToSupabase: vi.fn(async () => true),
+        debouncedSaveToSupabase: vi.fn(),
+        flushSaveToSupabase: vi.fn(),
+        cancelPendingSaveToSupabase: vi.fn(),
+        subscribeToBoardChanges: vi.fn(() => null),
+        endCloudSession: vi.fn(),
+        debouncedSaveMetricsToSupabase: vi.fn(),
+      }));
+      return loads;
+    }
+
+    const stored = { ...DEFAULT_SETTINGS, capture: { modes: {}, ignore: [], retentionDays: 0 } };
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("is false until the board has loaded, and turns true together with her settings", async () => {
+      let resolveLoad: (load: Load) => void = () => {};
+      mockCloud(() => new Promise<Load>((res) => (resolveLoad = res)));
+      const { useAppState } = await import("./state");
+      const seen: { loaded: boolean; retention: number | undefined }[] = [];
+      const hook = renderHook(() => {
+        const app = useAppState("user-s");
+        seen.push({ loaded: app.cloudLoaded, retention: app.state.settings.capture?.retentionDays });
+        return app;
+      });
+      expect(hook.result.current.cloudLoaded).toBe(false);
+      expect(hook.result.current.state.settings.capture).toBeUndefined();
+
+      await act(async () => {
+        resolveLoad({ kind: "loaded", state: { ...cloudCardsState, settings: stored } });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(hook.result.current.cloudLoaded).toBe(true);
+      expect(hook.result.current.state.settings.capture?.retentionDays).toBe(0);
+      // No render may say "loaded" while still holding the settings from before the load.
+      expect(seen.filter((s) => s.loaded && s.retention !== 0)).toEqual([]);
+    });
+
+    // In both cases the server holds no board row, so it holds no settings
+    // that could differ from this device's: they are the ones that get saved.
+    it.each<[string, Load]>([
+      ["finds an empty account", { kind: "empty" }],
+      ["finds cards but no board row", { kind: "cards-only", cards: cloudCardsState.cards }],
+    ])("turns true when the load %s", async (_name, answer) => {
+      let resolveLoad: (load: Load) => void = () => {};
+      mockCloud(() => new Promise<Load>((res) => (resolveLoad = res)));
+      const { useAppState } = await import("./state");
+      const hook = renderHook(() => useAppState("user-s"));
+      expect(hook.result.current.cloudLoaded).toBe(false);
+
+      await act(async () => {
+        resolveLoad(answer);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(hook.result.current.cloudLoaded).toBe(true);
+    });
+
+    it("stays false while the load fails, and turns true when a later attempt is answered", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      const answers: Load[] = [
+        { kind: "unavailable" },
+        { kind: "unavailable" },
+        { kind: "loaded", state: { ...cloudCardsState, settings: stored } },
+      ];
+      const loads = mockCloud(() => answers.shift() ?? { kind: "unavailable" });
+      const { useAppState } = await import("./state");
+      const hook = renderHook(() => useAppState("user-s"));
+
+      await tick(0);
+      expect(loads.count).toBe(1);
+      expect(hook.result.current.cloudLoaded).toBe(false);
+
+      // The second attempt fails as well: an attempt is not an answer.
+      await tick(2_000);
+      expect(loads.count).toBe(2);
+      expect(hook.result.current.cloudLoaded).toBe(false);
+      expect(hook.result.current.state.settings.capture).toBeUndefined();
+
+      await tick(5_000);
+      expect(loads.count).toBe(3);
+      expect(hook.result.current.cloudLoaded).toBe(true);
+      expect(hook.result.current.state.settings.capture?.retentionDays).toBe(0);
+    });
+
+    it("stays false when nobody is signed in, so no load is ever answered", async () => {
+      mockCloud(() => ({ kind: "unavailable" }));
+      const { useAppState } = await import("./state");
+      const hook = renderHook(() => useAppState(null));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(hook.result.current.cloudLoaded).toBe(false);
+    });
+
+    it("is true from the start when there is no cloud, because this device's copy is the only one", async () => {
+      mockCloud(() => ({ kind: "unavailable" }), false);
+      const { useAppState } = await import("./state");
+      const hook = renderHook(() => useAppState());
+      expect(hook.result.current.cloudLoaded).toBe(true);
     });
   });
 
@@ -188,6 +319,7 @@ describe("useAppState ↔ Supabase sync", () => {
         debouncedSaveToSupabase: debouncedSave,
         flushSaveToSupabase: vi.fn(),
         cancelPendingSaveToSupabase: vi.fn(),
+        endCloudSession: vi.fn(),
         subscribeToBoardChanges: vi.fn((_userId: string, h: Handlers) => {
           handlers = h;
           return () => {};
@@ -838,6 +970,7 @@ describe("useAppState ↔ Supabase sync", () => {
           debouncedSaveToSupabase: vi.fn(),
           flushSaveToSupabase: vi.fn(),
           cancelPendingSaveToSupabase: vi.fn(),
+          endCloudSession: vi.fn(),
           subscribeToBoardChanges: vi.fn(() => null),
           debouncedSaveMetricsToSupabase: vi.fn(),
         }));

@@ -3,7 +3,7 @@
  *
  * Covers (all responses in the { ok, data } / { ok, error: { code, … } } envelope):
  *   - POST /api/capture: PAT accept/reject, scope enforcement, idempotency,
- *     rate limiting, auto_add=false for PAT, legacy action field rejected
+ *     rate limiting, allow_auto_add=false for PAT, legacy action field rejected
  *   - POST /api/capture/:id/snooze: auth, scope, sets snoozed_until,
  *     404 on missing row, clamp bounds
  *   - POST /api/capture/:id/dismiss: auth, scope, sets status=dismissed,
@@ -93,11 +93,14 @@ vi.mock("@supabase/supabase-js", () => ({
     const updateChain = {
       eq: vi.fn(),
       is: vi.fn(),
+      in: vi.fn(),
       select: vi.fn(),
       maybeSingle: vi.fn(async () => ({ data: mockUpdateData, error: null })),
     };
     updateChain.eq.mockReturnValue(updateChain);
     updateChain.is.mockReturnValue(updateChain);
+    // Snooze and dismiss now also filter on status.
+    updateChain.in.mockReturnValue(updateChain);
     updateChain.select.mockReturnValue(updateChain);
 
     const insertChain = {
@@ -126,7 +129,9 @@ vi.mock("@supabase/supabase-js", () => ({
         return merged;
       }),
       order: vi.fn().mockReturnThis(),
+      not: vi.fn().mockReturnThis(),
       limit: vi.fn(async () => mockQueryResult),
+      range: vi.fn(async () => mockQueryResult),
       maybeSingle: vi.fn(async () => {
         idempKeyCallCount++;
         if (idempKeyCallCount <= 1) {
@@ -353,7 +358,7 @@ describe("Hono /api/capture — POST capture (PAT auth path)", () => {
     expect(body.data.duplicate).toBe(true);
   });
 
-  it("passes auto_add: false to process endpoint for PAT captures", async () => {
+  it("tells the process endpoint a PAT capture may never add a card by itself", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ success: true }), { status: 200 })
     );
@@ -371,7 +376,7 @@ describe("Hono /api/capture — POST capture (PAT auth path)", () => {
     expect(fetchSpy).toHaveBeenCalledWith(
       expect.stringContaining("/api/capture/process"),
       expect.objectContaining({
-        body: expect.stringContaining('"auto_add":false'),
+        body: expect.stringContaining('"allow_auto_add":false'),
       })
     );
 
@@ -501,7 +506,7 @@ describe("Hono /api/capture — POST capture (OAuth auth path)", () => {
     expect(lastInsertPayload).toBeNull();
   });
 
-  it("passes auto_add: false to the process endpoint, so an OAuth capture lands in the inbox", async () => {
+  it("tells the process endpoint an OAuth capture may never add a card by itself", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ success: true }), { status: 200 })
     );
@@ -518,7 +523,7 @@ describe("Hono /api/capture — POST capture (OAuth auth path)", () => {
     expect(fetchSpy).toHaveBeenCalledWith(
       expect.stringContaining("/api/capture/process"),
       expect.objectContaining({
-        body: expect.stringContaining('"auto_add":false'),
+        body: expect.stringContaining('"allow_auto_add":false'),
       })
     );
     const processBody = JSON.parse(
@@ -557,7 +562,7 @@ describe("Hono /api/capture — POST capture (webhook and session paths)", () =>
     );
   });
 
-  async function autoAddSentToProcess(): Promise<{ auto_add: boolean; user_id: string }> {
+  async function autoAddSentToProcess(): Promise<{ allow_auto_add: boolean; user_id: string }> {
     const { waitUntil } = await import("@vercel/functions");
     const calls = (vi.mocked(waitUntil) as MockInstance).mock.calls;
     expect(calls.length).toBeGreaterThan(0);
@@ -565,7 +570,7 @@ describe("Hono /api/capture — POST capture (webhook and session paths)", () =>
     return JSON.parse((fetchSpy.mock.calls[0][1] as { body: string }).body);
   }
 
-  it("a valid webhook secret with no Authorization header still captures, with auto_add on", async () => {
+  it("a valid webhook secret with no Authorization header still captures, and leaves adding to the source's mode", async () => {
     const res = await app.request("/api/capture", {
       method: "POST",
       headers: { "Content-Type": "application/json", Host: "focusboard.roami.help" },
@@ -574,7 +579,7 @@ describe("Hono /api/capture — POST capture (webhook and session paths)", () =>
     expect(res.status).toBe(200);
     expect(lastInsertPayload).toMatchObject({ user_id: "webhook-user-id", raw_content: "From the shortcut" });
     const sent = await autoAddSentToProcess();
-    expect(sent).toMatchObject({ auto_add: true, user_id: "webhook-user-id" });
+    expect(sent).toMatchObject({ allow_auto_add: true, user_id: "webhook-user-id" });
     fetchSpy.mockRestore();
   });
 
@@ -589,7 +594,7 @@ describe("Hono /api/capture — POST capture (webhook and session paths)", () =>
     fetchSpy.mockRestore();
   });
 
-  it("a Supabase session JWT still captures as that user, with auto_add on", async () => {
+  it("a Supabase session JWT still captures as that user, and leaves adding to the source's mode", async () => {
     mockSessionUser = { id: "user-session" };
     const res = await postCapture(
       { content: "From the web app" },
@@ -598,7 +603,7 @@ describe("Hono /api/capture — POST capture (webhook and session paths)", () =>
     expect(res.status).toBe(200);
     expect(lastInsertPayload).toMatchObject({ user_id: "user-session", raw_content: "From the web app" });
     const sent = await autoAddSentToProcess();
-    expect(sent).toMatchObject({ auto_add: true, user_id: "user-session" });
+    expect(sent).toMatchObject({ allow_auto_add: true, user_id: "user-session" });
     fetchSpy.mockRestore();
   });
 });
@@ -754,7 +759,7 @@ describe("Hono /api/capture — GET inbox", () => {
     expect(res.status).toBe(200);
     const body = await res.json() as OkBody<{ items: unknown[]; total: number }>;
     expect(body.ok).toBe(true);
-    expect(body.data).toEqual({ items: [], total: 0 });
+    expect(body.data).toEqual({ items: [], total: 0, limit: 50, offset: 0, has_more: false });
   });
 
   it("returns pending captures and a correct total", async () => {

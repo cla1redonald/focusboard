@@ -12,7 +12,8 @@ type AuthState = {
   signInWithPassword: (email: string, password: string) => Promise<{ error: Error | null }>;
   signUp: (email: string, password: string) => Promise<{ error: Error | null }>;
   resetPassword: (email: string) => Promise<{ error: Error | null }>;
-  signOut: () => Promise<void>;
+  /** False when the server could not be reached and the session is still there. */
+  signOut: () => Promise<boolean>;
 };
 
 const AuthContext = React.createContext<AuthState | null>(null);
@@ -105,8 +106,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const signOut = async () => {
-    if (!supabase) return;
-    await supabase.auth.signOut();
+    if (!supabase) return true;
+    const result = await supabase.auth.signOut();
+    return !result?.error;
   };
 
   const value: AuthState = {

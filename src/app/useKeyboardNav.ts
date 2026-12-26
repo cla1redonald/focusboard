@@ -6,14 +6,27 @@ export type FocusPosition = {
   cardIndex: number | null; // null means column header is focused
 };
 
+// A dialog, panel or other full-screen layer is open over the board. The
+// board's keys must not act underneath it: the highlight is hidden there, so
+// Delete would remove a card nobody can see is selected. Dialogs mark
+// themselves with role="dialog"; the older panels are recognised by the
+// full-screen backdrop they all use. Layers that let clicks through (the
+// confetti) are not in the way.
+const OVERLAY_SELECTOR = '[role="dialog"], [aria-modal="true"], .fixed.inset-0:not(.pointer-events-none)';
+
+export function isOverlayOpen(): boolean {
+  return typeof document !== "undefined" && document.querySelector(OVERLAY_SELECTOR) !== null;
+}
+
 export function useKeyboardNav({
   columns,
-  cardsByColumn,
+  cardsByColumn: allCardsByColumn,
   onOpenCard,
   onDeleteCard,
   onAddCard,
   onMoveToColumn,
   enabled = true,
+  highlightedSwimlane = "work",
 }: {
   columns: Column[];
   cardsByColumn: Record<string, Card[]>;
@@ -22,9 +35,23 @@ export function useKeyboardNav({
   onAddCard: (columnId: string) => void;
   onMoveToColumn?: (cardId: string, columnId: string) => void;
   enabled?: boolean;
+  /** The lane the board draws the highlight in. Keys reach only its cards. */
+  highlightedSwimlane?: string;
 }) {
   const [focusPosition, setFocusPosition] = React.useState<FocusPosition | null>(null);
   const [isNavigating, setIsNavigating] = React.useState(false);
+
+  // The board shows the highlight in one lane only, at the card's position
+  // within that lane. The list walked here has to be that same list: with the
+  // other lane's cards appended, moving down past the last highlighted card
+  // selected one with no highlight, and Delete removed it.
+  const cardsByColumn = React.useMemo(() => {
+    const out: Record<string, Card[]> = {};
+    for (const [columnId, cards] of Object.entries(allCardsByColumn)) {
+      out[columnId] = cards.filter((c) => (c.swimlane ?? "work") === highlightedSwimlane);
+    }
+    return out;
+  }, [allCardsByColumn, highlightedSwimlane]);
 
   const sortedColumns = React.useMemo(
     () => [...columns].sort((a, b) => a.order - b.order),
@@ -65,6 +92,8 @@ export function useKeyboardNav({
       ) {
         return;
       }
+
+      if (isOverlayOpen()) return;
 
       // ? shows help
       if (e.key === "?" && !e.metaKey && !e.ctrlKey) {

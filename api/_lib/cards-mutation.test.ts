@@ -83,6 +83,10 @@ vi.mock("@supabase/supabase-js", () => ({
     rpc: vi.fn(async (fn: string, args: Record<string, unknown>) => {
       lastRpc = { fn, args };
       if (mockRpcError) return { data: null, error: { message: mockRpcError } };
+      // This stub models the card functions only. For the command bar's run store it
+      // answers as a database without that migration does, so runs are kept in memory.
+      // (A made-up answer to a claim is now refused, as it could mean the id is held.)
+      if (fn.startsWith("fb_agent_run_")) return { data: null, error: { code: "PGRST202", message: `Could not find the function public.${fn}` } };
       return { data: mockRpcData ?? args.p_card ?? {}, error: null };
     }),
     auth: {

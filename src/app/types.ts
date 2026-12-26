@@ -183,6 +183,7 @@ export type Settings = {
   collapsedSwimlanes: SwimlaneId[]; // Which swimlanes are collapsed
   theme: ThemeMode; // Dark/light/system theme preference
   autoArchive: boolean; // Whether auto-archive runs on month boundary
+  capture?: import("./captureRules.js").CaptureSettings; // Capture inbox: mode per source, ignore list, retention
 };
 
 // Analytics types

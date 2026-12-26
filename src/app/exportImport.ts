@@ -1,5 +1,6 @@
-import type { AppState, Card, Column, CardTemplate, Settings, Tag, TagCategory } from "./types";
+import type { AppState, Card, Column, CardTemplate, DailyPlan, Settings, Tag, TagCategory } from "./types";
 import { DEFAULT_SETTINGS, DEFAULT_COLUMNS, DEFAULT_TAG_CATEGORIES, DEFAULT_TAGS } from "./constants";
+import { normalizeCaptureSettings } from "./captureRules";
 
 export type ExportFormat = "json" | "csv";
 
@@ -132,6 +133,25 @@ export function validateImportData(jsonString: string): ImportValidationResult {
     return validateAppState(obj.data as Record<string, unknown>);
   }
 
+  // A backup from a version of the app this one does not know. Read as a bare
+  // board it would look like an empty one, and replacing the board with it
+  // would delete every card.
+  if (obj.data !== undefined && obj.version !== undefined) {
+    return {
+      valid: false,
+      errors: ["This backup was made by a different version of the app and cannot be read here."],
+      warnings: [],
+    };
+  }
+  // The same for a file that is not a backup of a board at all.
+  if (obj.cards === undefined && obj.columns === undefined && obj.settings === undefined) {
+    return {
+      valid: false,
+      errors: ["This file does not hold a board: it has no cards, columns or settings."],
+      warnings: [],
+    };
+  }
+
   // Try to parse as raw AppState
   return validateAppState(obj);
 }
@@ -187,10 +207,15 @@ function validateAppState(obj: Record<string, unknown>): ImportValidationResult 
     if (typeof obj.settings !== "object" || obj.settings === null) {
       errors.push("'settings' must be an object.");
     } else {
-      settings = validateSettings(obj.settings as Record<string, unknown>);
+      settings = validateSettings(obj.settings as Record<string, unknown>, warnings);
     }
   } else {
     warnings.push("No settings found in import. Using default settings.");
+  }
+  // True in both modes: a merge keeps all her settings, and a replace keeps
+  // her capture settings when the file has none (see replaceImportData).
+  if (settings.capture === undefined && !warnings.some((w) => w.startsWith("Capture settings"))) {
+    warnings.push("No capture settings in this file. Your current capture settings are kept.");
   }
 
   if (errors.length > 0) {
@@ -230,17 +255,42 @@ function validateAppState(obj: Record<string, unknown>): ImportValidationResult 
     }
   }
 
+  const data: AppState = { cards, columns, templates, settings, tagCategories, tags };
+  const dailyPlan = validateDailyPlan(obj.dailyPlan);
+  if (dailyPlan) data.dailyPlan = dailyPlan;
+
   return {
     valid: true,
     errors: [],
     warnings,
-    data: { cards, columns, templates, settings, tagCategories, tags },
+    data,
     stats: {
       cardCount: cards.length,
       columnCount: columns.length,
       templateCount: templates.length,
     },
   };
+}
+
+function validateDailyPlan(value: unknown): DailyPlan | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const plan = value as Record<string, unknown>;
+  if (
+    typeof plan.date !== "string" ||
+    !Array.isArray(plan.supportCardIds) ||
+    typeof plan.createdAt !== "string" ||
+    typeof plan.updatedAt !== "string"
+  ) {
+    return undefined;
+  }
+  const out: DailyPlan = {
+    date: plan.date,
+    supportCardIds: plan.supportCardIds.filter((id): id is string => typeof id === "string"),
+    createdAt: plan.createdAt,
+    updatedAt: plan.updatedAt,
+  };
+  if (typeof plan.mainCardId === "string") out.mainCardId = plan.mainCardId;
+  return out;
 }
 
 function validateCards(arr: unknown[]): { cards: Card[]; errors: string[]; warnings: string[] } {
@@ -301,6 +351,8 @@ function validateCards(arr: unknown[]): { cards: Card[]; errors: string[]; warni
     };
 
     // Optional fields
+    if (card.swimlane === "work" || card.swimlane === "personal") validCard.swimlane = card.swimlane;
+    if (typeof card.backgroundImage === "string") validCard.backgroundImage = card.backgroundImage;
     if (typeof card.icon === "string") validCard.icon = card.icon;
     if (typeof card.notes === "string") validCard.notes = card.notes;
     if (typeof card.link === "string") validCard.link = card.link;
@@ -326,6 +378,45 @@ function validateCards(arr: unknown[]): { cards: Card[]; errors: string[]; warni
             typeof (item as Record<string, unknown>).done === "boolean"
         )
         .map((item) => ({ id: item.id, text: item.text, done: item.done }));
+    }
+
+    if (Array.isArray(card.links)) {
+      validCard.links = card.links
+        .filter(
+          (item): item is { id: string; url: string; label?: unknown } =>
+            typeof item === "object" &&
+            item !== null &&
+            typeof (item as Record<string, unknown>).id === "string" &&
+            typeof (item as Record<string, unknown>).url === "string"
+        )
+        .map((item) =>
+          typeof item.label === "string" ? { id: item.id, url: item.url, label: item.label } : { id: item.id, url: item.url }
+        );
+    }
+
+    // An attachment here is the record of a stored file, not the file: the
+    // backup holds no file contents. Restored into the account that made the
+    // backup, the records point at its files again.
+    if (Array.isArray(card.attachments)) {
+      validCard.attachments = card.attachments
+        .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+        .filter(
+          (item) =>
+            typeof item.id === "string" &&
+            typeof item.name === "string" &&
+            typeof item.size === "number" &&
+            typeof item.type === "string" &&
+            typeof item.storagePath === "string" &&
+            typeof item.createdAt === "string"
+        )
+        .map((item) => ({
+          id: item.id as string,
+          name: item.name as string,
+          size: item.size as number,
+          type: item.type as string,
+          storagePath: item.storagePath as string,
+          createdAt: item.createdAt as string,
+        }));
     }
 
     if (Array.isArray(card.columnHistory)) {
@@ -469,8 +560,8 @@ function validateTemplates(arr: unknown[]): { templates: CardTemplate[]; errors:
   return { templates, errors, warnings };
 }
 
-function validateSettings(obj: Record<string, unknown>): Settings {
-  return {
+function validateSettings(obj: Record<string, unknown>, warnings: string[]): Settings {
+  const settings: Settings = {
     celebrations: typeof obj.celebrations === "boolean" ? obj.celebrations : DEFAULT_SETTINGS.celebrations,
     reducedMotionOverride:
       typeof obj.reducedMotionOverride === "boolean"
@@ -504,6 +595,17 @@ function validateSettings(obj: Record<string, unknown>): Settings {
     autoArchive:
       typeof obj.autoArchive === "boolean" ? obj.autoArchive : DEFAULT_SETTINGS.autoArchive,
   };
+  // Capture settings (mode per source, ignore list, retention). Read as
+  // untrusted, like the rest of the file. Left unset when the file has none or
+  // they are not an object: unset is not the same as "the defaults", and the
+  // key is only added when there is something to carry.
+  const capture = obj.capture;
+  if (typeof capture === "object" && capture !== null && !Array.isArray(capture)) {
+    settings.capture = normalizeCaptureSettings(capture);
+  } else if (capture !== undefined && capture !== null) {
+    warnings.push("Capture settings in this file could not be read and were left out. Your current capture settings are kept.");
+  }
+  return settings;
 }
 
 function validateTagCategories(arr: unknown[]): TagCategory[] {
@@ -549,6 +651,19 @@ function validateTags(arr: unknown[]): Tag[] {
   return tags.length > 0 ? tags : DEFAULT_TAGS;
 }
 
+/**
+ * A replace-mode import: the file's board takes the place of hers. The one
+ * thing carried over is her capture settings when the file has none, which is
+ * every backup made before they existed. Dropping them would turn sources she
+ * switched off back on, empty her ignore list and put retention back to the
+ * default, all without a word.
+ */
+export function replaceImportData(existing: AppState, imported: AppState): AppState {
+  const current = existing.settings.capture;
+  if (imported.settings.capture !== undefined || current === undefined) return imported;
+  return { ...imported, settings: { ...imported.settings, capture: current } };
+}
+
 // Merge import with existing state
 export function mergeImportData(existing: AppState, imported: AppState): AppState {
   const existingCardIds = new Set(existing.cards.map((c) => c.id));
@@ -576,7 +691,7 @@ export function mergeImportData(existing: AppState, imported: AppState): AppStat
   // Add new tags (skip duplicates)
   const newTags = imported.tags.filter((t) => !existingTagIds.has(t.id));
 
-  return {
+  const merged: AppState = {
     cards: [...existing.cards, ...newCards],
     columns: [...existing.columns, ...reorderedNewColumns],
     templates: [...existing.templates, ...newTemplates],
@@ -584,4 +699,9 @@ export function mergeImportData(existing: AppState, imported: AppState): AppStat
     tagCategories: [...existing.tagCategories, ...reorderedNewCategories],
     tags: [...existing.tags, ...newTags],
   };
+  // Today's plan is kept like the settings are: the board's own wins, and the
+  // backup's is used only when the board has none.
+  const dailyPlan = existing.dailyPlan ?? imported.dailyPlan;
+  if (dailyPlan) merged.dailyPlan = dailyPlan;
+  return merged;
 }

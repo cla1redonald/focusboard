@@ -1,6 +1,11 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { createClient } from "@supabase/supabase-js";
 import { createHmac, timingSafeEqual, createHash } from "crypto";
+import { waitUntil } from "@vercel/functions";
+import { loadCaptureSettings, prepareCapture } from "../_lib/capture-intake.js";
+import { cutText, storableText } from "../../src/app/captureRules.js";
+import { captureProcessUrl } from "../_lib/own-address.js";
+import { stuckCapture, triggerProcessing } from "../_lib/capture-trigger.js";
 
 /**
  * Slack message-action endpoint — "right-click a message → Add to FocusBoard".
@@ -15,6 +20,16 @@ import { createHmac, timingSafeEqual, createHash } from "crypto";
  * `payload` field (URL-encoded JSON, type `message_action`). We verify the
  * Slack signature + timestamp freshness, extract the message text, and insert
  * a capture for FOCUSBOARD_USER_ID (source: slack), idempotent on the message.
+ * What the capture becomes follows her setting for Slack, through the same
+ * intake rules as every other route. This function never creates a card.
+ *
+ * The signature proves the request came from Slack. It does not say who
+ * clicked: anyone in a workspace that has the app can use the shortcut. So a
+ * card may be added without review only when the request names the owner's
+ * own Slack user and workspace (SLACK_OWNER_USER_ID, SLACK_OWNER_TEAM_ID).
+ * A message from anyone else is still captured, for review only, and the
+ * reply Slack shows them says nothing about her settings. With either
+ * variable unset, every message is treated that way.
  *
  * Setup: create a Slack app with a Message Shortcut whose Request URL is this
  * endpoint; put its Signing Secret in SLACK_SIGNING_SECRET (Vercel env).
@@ -47,6 +62,24 @@ export function verifySlack(rawBody: string, signature: string | undefined, time
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether a signed message action was clicked by the owner, in her workspace.
+ * Both ids must be configured and both must match exactly. Exported for tests.
+ */
+export function isSlackOwner(
+  payload: { user?: { id?: unknown }; team?: { id?: unknown } },
+  ownerUserId: string | undefined,
+  ownerTeamId: string | undefined
+): boolean {
+  const owner = ownerUserId?.trim();
+  const team = ownerTeamId?.trim();
+  if (!owner || !team) return false;
+  const userId = payload.user?.id;
+  const teamId = payload.team?.id;
+  if (typeof userId !== "string" || typeof teamId !== "string") return false;
+  return userId === owner && teamId === team;
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -87,8 +120,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     type?: string;
     message?: { text?: string; ts?: string; permalink?: string };
     channel?: { id?: string; name?: string };
-    user?: { username?: string };
-    team?: { domain?: string };
+    user?: { id?: unknown; username?: string };
+    team?: { id?: unknown; domain?: string };
   };
   try {
     payload = JSON.parse(payloadRaw);
@@ -103,9 +136,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
-  const text = (payload.message?.text ?? "").trim();
+  // Decided from the signed payload and the server's own configuration only.
+  const fromOwner = isSlackOwner(payload, process.env.SLACK_OWNER_USER_ID, process.env.SLACK_OWNER_TEAM_ID);
+
+  const text = storableText(payload.message?.text ?? "").trim();
   if (!text) {
-    res.status(200).json({ response_type: "ephemeral", text: "Nothing to capture — the message had no text." });
+    res.status(200).json({ response_type: "ephemeral", text: "Nothing to capture: the message had no text." });
     return;
   }
 
@@ -115,26 +151,75 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const idempotencyKey = createHash("sha256").update(idemSource).digest("hex");
 
   const supabase = createClient(supabaseUrl, serviceKey);
-  const content = text.substring(0, 10000);
   const metadata: Record<string, unknown> = {};
   if (payload.channel?.name) metadata.channel = payload.channel.name;
   if (payload.user?.username) metadata.from = payload.user.username;
   if (payload.message?.permalink) metadata.permalink = payload.message.permalink;
 
+  const settings = await loadCaptureSettings(supabase, userId);
+  const prepared = prepareCapture({
+    settings,
+    source: "slack",
+    content: text,
+    metadata,
+    mayAdd: fromOwner,
+    now: new Date().toISOString(),
+  });
+  const content = prepared.row.raw_content;
+
   try {
-    const { error } = await supabase.from("capture_queue").insert({
-      user_id: userId,
-      status: "pending",
-      source: "slack",
-      raw_content: content,
-      raw_metadata: metadata,
-      idempotency_key: idempotencyKey,
-    });
+    const { data, error } = await supabase
+      .from("capture_queue")
+      // A message stored out of sight (Slack off, or the channel ignored) does
+      // not hold the key: sent again after she changes the setting, it has to
+      // be taken, not dropped as a repeat of something she never saw.
+      .insert({ user_id: userId, ...prepared.row, ...(prepared.skipped ? {} : { idempotency_key: idempotencyKey }) })
+      .select("id")
+      .single();
     if (error && error.code !== "23505") {
       // 23505 = the idempotency unique index: already captured. Treat as success.
       console.error("Slack capture insert error:", error.message);
       res.status(500).json({ error: "Failed to capture" });
       return;
+    }
+
+    // Slack captures used to sit unparsed until a browser tab rewrote them.
+    // Hand a new one to the same processing function every other route uses.
+    let captureId = (data as { id: string } | null)?.id;
+    // Her own Slack user in her own workspace: the source's mode decides.
+    // Anyone else: review only, whatever the mode.
+    let mayAdd = fromOwner;
+    let handOver = !error && Boolean(captureId) && prepared.needsProcessing;
+    if (error) {
+      // A repeat. If the first copy is still unread long after it was stored,
+      // its hand-off was lost, and her sending it again is the time to retry.
+      const { data: first } = await supabase
+        .from("capture_queue")
+        .select("id")
+        .eq("user_id", userId)
+        .eq("idempotency_key", idempotencyKey)
+        .maybeSingle();
+      captureId = (first as { id: string } | null)?.id;
+      // Whoever sent it first must have been allowed to add as well.
+      const stuck = captureId ? await stuckCapture(supabase, userId, captureId) : null;
+      handOver = stuck !== null;
+      mayAdd = fromOwner && stuck?.mayAdd === true;
+    }
+    if (handOver && captureId) {
+      const host = req.headers.host;
+      const processUrl = captureProcessUrl(Array.isArray(host) ? host[0] : host);
+      if (processUrl) {
+        waitUntil(
+          triggerProcessing(processUrl, {
+            capture_id: captureId,
+            user_id: userId,
+            internal_secret: process.env.CAPTURE_INTERNAL_SECRET,
+            allow_auto_add: mayAdd,
+          })
+        );
+      } else {
+        console.error("Slack capture saved but not processed, not a FocusBoard address:", captureId);
+      }
     }
   } catch (err) {
     console.error("Slack capture unexpected error:", err);
@@ -142,8 +227,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return;
   }
 
+  // Slack shows the reply to whoever used the shortcut. The replies below say
+  // what her settings are (Slack off, a channel ignored) and repeat the text
+  // as stored, so they are for her only. Anyone else gets one fixed line,
+  // the same whatever happened to the message.
+  if (!fromOwner) {
+    res.status(200).json({ response_type: "ephemeral", text: "Sent to FocusBoard." });
+    return;
+  }
+
+  if (prepared.skipped) {
+    res.status(200).json({
+      response_type: "ephemeral",
+      text:
+        prepared.skipped === "source_off"
+          ? "Not added to the inbox: Slack capture is switched off in FocusBoard settings."
+          : "Not added to the inbox: this channel is on your FocusBoard ignore list.",
+    });
+    return;
+  }
+
   // Slack shows this confirmation to the user who triggered the action.
-  const preview = content.length > 80 ? content.slice(0, 77) + "…" : content;
+  const preview = content.length > 80 ? cutText(content, 77) + "…" : content;
   res.status(200).json({
     response_type: "ephemeral",
     text: `✓ Captured to FocusBoard: "${preview}"`,
