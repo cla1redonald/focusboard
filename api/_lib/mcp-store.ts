@@ -303,6 +303,21 @@ export type InboxRow = {
   processed_at: string | null;
 };
 
+/** One capture by id, whatever its status. Only the owner's row matches. */
+export async function loadCapture(userId: string, captureId: string): Promise<InboxRow | null> {
+  const { data, error } = await client()
+    .from("capture_queue")
+    .select("id, raw_content, source, status, created_at, snoozed_until, confidence, parsed_cards, processed_at")
+    .eq("user_id", userId)
+    .eq("id", captureId)
+    .maybeSingle();
+  if (error) {
+    console.error("Capture read error:", error.message);
+    throw new Error("Failed to read the capture");
+  }
+  return (data as InboxRow | null) ?? null;
+}
+
 export type InboxCursor = { createdAt: string; id: string };
 
 /** Ids scanned per call when finding a page. An inbox is far smaller than this. */

@@ -32,7 +32,8 @@ export function asJsonb(value: unknown): unknown {
   if (value !== null && typeof value === "object") {
     const entries = Object.entries(value as Row)
       .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
+      // Postgres compares key length in bytes, then the bytes themselves.
+      .sort(([a], [b]) => Buffer.byteLength(a, "utf8") - Buffer.byteLength(b, "utf8") || Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
     return Object.fromEntries(entries.map(([k, v]) => [k, asJsonb(v)]));
   }
   return value;
@@ -93,8 +94,15 @@ export class FakeDb {
   beforeUpdate: ((table: string) => void) | null = null;
   /** Called just before a select runs, to change a row between two reads. */
   beforeSelect: ((table: string) => void) | null = null;
+  /**
+   * The most rows one select returns, as the database API's row limit does
+   * (1,000 on a default project). The reply is cut without any error and the
+   * exact count still reports every match. null means no limit.
+   */
+  maxRows: number | null = null;
 
   reset(): void {
+    this.maxRows = null;
     this.tables = {};
     this.log = [];
     this.failNext = new Set();
@@ -149,8 +157,8 @@ export class FakeDb {
 
   // ── Constraints ────────────────────────────────────────────────────────────
 
-  private conflict(tableName: string, row: Row): boolean {
-    const rows = this.table(tableName);
+  private conflict(tableName: string, row: Row, among?: Row[]): boolean {
+    const rows = among ?? this.table(tableName);
     if (tableName === "cards") return rows.some((r) => r.user_id === row.user_id && r.id === row.id);
     if (tableName === "mcp_confirmations") return rows.some((r) => r.token_hash === row.token_hash);
     if (tableName === "capture_queue" && row.idempotency_key != null) {
@@ -175,14 +183,29 @@ export class FakeDb {
           if (row[col] === undefined) row[col] = null;
         }
       }
-      if (this.conflict(tableName, row)) {
+      // One statement is all or nothing: a clash on any row, with the table or
+      // with an earlier row of the same insert, leaves the table as it was.
+      if (this.conflict(tableName, row) || this.conflict(tableName, row, added)) {
         return { rows: [], error: { code: "23505", message: "duplicate key value violates unique constraint" } };
       }
-      const kept = stored(row);
-      this.table(tableName).push(kept);
-      added.push(kept);
+      added.push(stored(row));
     }
+    this.table(tableName).push(...added);
     return { rows: added, error: null };
+  }
+
+  /** Apply an update to the matched rows, or refuse the whole statement if a unique constraint would break. */
+  update(tableName: string, hit: Row[], payload: Row): Result["error"] {
+    const change = stored(payload);
+    const others = this.table(tableName).filter((row) => !hit.includes(row));
+    const next = hit.map((row) => ({ ...row, ...change }));
+    for (let i = 0; i < next.length; i += 1) {
+      if (this.conflict(tableName, next[i]!, others) || this.conflict(tableName, next[i]!, next.slice(0, i))) {
+        return { code: "23505", message: "duplicate key value violates unique constraint" };
+      }
+    }
+    for (const row of hit) Object.assign(row, change);
+    return null;
   }
 
   // ── The two card functions ─────────────────────────────────────────────────
@@ -391,7 +414,8 @@ class Query implements PromiseLike<Result> {
 
     if (this.op === "update") {
       const hit = db.table(tableName).filter(matches);
-      for (const row of hit) Object.assign(row, stored(this.payload as Row));
+      const error = db.update(tableName, hit, this.payload as Row);
+      if (error) return { data: null, error };
       return { data: this.returning ? hit.map((r) => this.project(r)) : null, error: null };
     }
 
@@ -410,6 +434,7 @@ class Query implements PromiseLike<Result> {
     const count = rows.length;
     if (this.window) rows = rows.slice(this.window[0], this.window[1] + 1);
     if (this.cap !== null) rows = rows.slice(0, this.cap);
+    if (db.maxRows !== null) rows = rows.slice(0, db.maxRows);
     return {
       data: this.head ? null : rows.map((r) => this.project(r)),
       error: null,

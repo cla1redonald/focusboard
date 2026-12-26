@@ -238,12 +238,22 @@ describe("MCP reply sizes on a board with 221 cards in play", () => {
     const first = await tool("focusboard_cards", { limit: 20 });
     const firstIds = (first.body.data.items as Item[]).map((row) => row.id);
     // The board changes under the reader: one row on the first page goes, a new card arrives.
-    await tool("focusboard_archive_cards", { card_ids: [firstIds[3]] });
-    await tool("focusboard_add_card", { title: "Arrived while paging", position: "top" });
+    const archived = await tool("focusboard_archive_cards", { card_ids: [firstIds[3]] });
+    expect(archived.isError).toBe(false);
+    expect(archived.body.archived).toBe(1);
+    const added = await tool("focusboard_add_card", { title: "Arrived while paging", position: "top" });
+    expect(added.isError).toBe(false);
+    expect(added.body.changed).toBe(true);
+    // The cards on the board from the first call to the last, the archived one included
+    // (it was listed before it went). The new card sits before the cursor and is not due.
+    const throughout = new Set(
+      fakeDb.cardsOf(USER_A).filter((c) => c.id !== added.body.card.id && c.column !== "done" && (!c.archivedAt || c.id === firstIds[3])).map((c) => c.id as string)
+    );
 
     const rest: string[] = [];
     let cursor: string | undefined = first.body.data.next_cursor;
-    while (cursor) {
+    for (let calls = 0; cursor; calls += 1) {
+      if (calls > 50) throw new Error("paging did not end");
       const page: ToolReply = await tool("focusboard_cards", { limit: 20, cursor });
       rest.push(...(page.body.data.items as Item[]).map((row) => row.id));
       cursor = page.body.data.next_cursor ?? undefined;
@@ -252,6 +262,7 @@ describe("MCP reply sizes on a board with 221 cards in play", () => {
     expect(new Set(all).size).toBe(all.length);
     // Every card that was on the board throughout is seen exactly once.
     expect(all).toHaveLength(221);
+    expect(new Set(all)).toEqual(throughout);
   });
 
   it("one whole card, however long its notes, still fits in a page", async () => {

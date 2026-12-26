@@ -8,6 +8,7 @@ import { describe, it, expect } from "vitest";
 import type { Card, Column, MetricsState } from "../../src/app/types.js";
 import {
   COMPACT_TITLE_MAX,
+  cardPosition,
   clampTitle,
   compactCard,
   fullCard,
@@ -278,6 +279,59 @@ describe("pageOf", () => {
     expect(next.items.map((r) => r.id)).not.toContain("r08");
   });
 
+  describe("with the sort position in the cursor", () => {
+    const cards = Array.from({ length: 30 }, (_, i) =>
+      card(`c${String(i).padStart(2, "0")}`, { column: i < 20 ? "backlog" : "doing", order: i })
+    );
+    const walkFrom = (list: Card[], cursor?: string, limit = 10) => {
+      const b = board(list);
+      const sorted = queryCards(b, {}, NOW);
+      const result = pageOf(sorted, {
+        limit, cursor, key: "k", budgetBytes: 100_000,
+        render: (i) => sorted[i]!.id,
+        position: cardPosition(b, "board"),
+      });
+      if ("error" in result) throw new Error(result.error);
+      return result;
+    };
+
+    it("starts the next page after the last row's place when that row has left the list", () => {
+      const first = walkFrom(cards);
+      expect(first.items.at(-1)).toBe("c09");
+      const next = walkFrom(cards.filter((c) => c.id !== "c09"), first.nextCursor!);
+      expect(next.items[0]).toBe("c10");
+    });
+
+    it("skips nothing when every row of the page has left the list", () => {
+      const first = walkFrom(cards);
+      const next = walkFrom(cards.slice(10), first.nextCursor!);
+      expect(next.items).toEqual(cards.slice(10, 20).map((c) => c.id));
+    });
+
+    it("carries on from the old place when the last row has moved later in the list", () => {
+      const first = walkFrom(cards);
+      const moved = cards.map((c) => (c.id === "c09" ? { ...c, column: "blocked" } : c));
+      const next = walkFrom(moved, first.nextCursor!);
+      expect(next.items[0]).toBe("c10");
+    });
+
+    it("repeats nothing when the last row has moved earlier in the list", () => {
+      const first = walkFrom(cards);
+      const second = walkFrom(cards, first.nextCursor!);
+      expect(second.items.at(-1)).toBe("c19");
+      const moved = cards.map((c) => (c.id === "c19" ? { ...c, order: -5 } : c));
+      const third = walkFrom(moved, second.nextCursor!);
+      expect(third.items).toEqual(cards.slice(20).map((c) => c.id));
+    });
+
+    it("a cursor whose position has been altered falls back to the row id", () => {
+      const first = walkFrom(cards);
+      const payload = JSON.parse(Buffer.from(first.nextCursor!, "base64url").toString("utf8"));
+      const broken = Buffer.from(JSON.stringify({ ...payload, p: { id: 4, c: null } })).toString("base64url");
+      expect(walkFrom(cards, broken).items[0]).toBe("c10");
+    });
+  });
+
   it("refuses a cursor from another query and a cursor that is not one", () => {
     const first = ok(page(rows, undefined, 10));
     expect(page(rows, first.nextCursor!, 10, 100_000, "other-key")).toHaveProperty("error");
@@ -393,6 +447,25 @@ describe("withCardCompletions", () => {
     const metrics = { ...empty, completedCards: [recorded("a", ago(6))] } as MetricsState;
     const out = withCardCompletions(metrics, [again], COLUMNS);
     expect(out.completedCards.map((c) => c.completedAt)).toEqual([ago(0.5), ago(6)]);
+  });
+
+  it("counts a second completion made within a minute of a recorded first one", () => {
+    // Completed in the browser (recorded), reopened ten seconds later, and
+    // completed again through MCP thirty seconds after the first.
+    const base = new Date(NOW.getTime() - DAY).getTime();
+    const at = (seconds: number) => new Date(base + seconds * 1000).toISOString();
+    const again = finished("a", {
+      completedAt: at(30),
+      columnHistory: [
+        { from: null, to: "backlog", at: ago(10) },
+        { from: "backlog", to: "done", at: at(0) },
+        { from: "done", to: "doing", at: at(10) },
+        { from: "doing", to: "done", at: at(30) },
+      ],
+    } as Partial<Card>);
+    const metrics = { ...empty, completedCards: [recorded("a", at(0))] } as MetricsState;
+    const out = withCardCompletions(metrics, [again], COLUMNS);
+    expect(out.completedCards.map((c) => c.completedAt)).toEqual([at(30), at(0)]);
   });
 
   it("ignores cards that are not finished, and cards with no usable completion date", () => {

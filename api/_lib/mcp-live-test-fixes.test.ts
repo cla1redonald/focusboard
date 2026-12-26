@@ -1,0 +1,535 @@
+/**
+ * Regression tests for faults found when the hosted MCP server was run against
+ * a real database and a real MCP client, and by the reviews of that change.
+ * Each test states the call that went wrong and what it must do now.
+ *
+ * All card and capture text here is invented.
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { app } from "./hono-app.js";
+import { fakeDb } from "./testing/fake-supabase.js";
+import {
+  USER_A,
+  bigBoardCards,
+  boardState,
+  callTool,
+  makeCard,
+  resetHarness,
+  rpc,
+  signIn,
+  type ToolReply,
+} from "./testing/mcp-harness.js";
+import { RETRY_WINDOW_MS, addCard } from "./mcp-writes.js";
+
+vi.mock("./token.js", async (importOriginal) => {
+  const { authState } = await import("./testing/mcp-harness.js");
+  return {
+    ...(await importOriginal<Record<string, unknown>>()),
+    resolveApiToken: vi.fn(async () => authState.pat),
+    resolveOAuthToken: vi.fn(async () => authState.oauth),
+  };
+});
+vi.mock("@vercel/functions", () => ({ waitUntil: vi.fn() }));
+vi.mock("@supabase/supabase-js", async () => {
+  const { fakeCreateClient } = await import("./testing/fake-supabase.js");
+  return { createClient: vi.fn(fakeCreateClient) };
+});
+
+type Row = Record<string, unknown>;
+type Item = { id: string; column: string };
+let auth = "";
+const tool = (name: string, args: unknown = {}) => callTool(app, auth, name, args);
+const stored = (id: string) => fakeDb.cardRow(USER_A, id)!;
+
+beforeEach(() => {
+  resetHarness();
+  auth = signIn(USER_A);
+});
+
+afterEach(() => {
+  expect(fakeDb.log.filter((entry) => entry.table === "cards" && entry.op === "delete")).toEqual([]);
+});
+
+/** Cards in play right now, straight from the table. */
+function inPlay(): string[] {
+  return fakeDb
+    .cardsOf(USER_A)
+    .filter((c) => !c.archivedAt && c.column !== "done")
+    .map((c) => c.id as string);
+}
+
+// ── Paging while the board changes ─────────────────────────────────────────────
+
+describe("paging through a list while changing the cards just listed", () => {
+  beforeEach(() => {
+    fakeDb.seedBoard(USER_A, boardState(), bigBoardCards());
+  });
+
+  /** Read every page, calling `between` with each page's rows before asking for the next. */
+  async function walk(
+    name: string,
+    args: Row,
+    between: (rows: Item[], pageNumber: number) => Promise<void>
+  ): Promise<string[]> {
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    for (let pageNumber = 1; pageNumber <= 100; pageNumber += 1) {
+      const page: ToolReply = await tool(name, { ...args, ...(cursor ? { cursor } : {}) });
+      expect(page.isError).toBe(false);
+      const rows = page.body.data.items as Item[];
+      seen.push(...rows.map((r) => r.id));
+      cursor = page.body.data.next_cursor ?? undefined;
+      if (!cursor) return seen;
+      await between(rows, pageNumber);
+    }
+    throw new Error("paging did not end");
+  }
+
+  it("archiving each page as it is read still reaches every card", async () => {
+    const before = (await tool("focusboard_search", { column: "backlog", limit: 200 })).body.data.total as number;
+    expect(before).toBeGreaterThan(30);
+
+    const seen = await walk("focusboard_search", { column: "backlog", limit: 10 }, async (rows) => {
+      const archived = await tool("focusboard_archive_cards", { card_ids: rows.map((r) => r.id) });
+      expect(archived.isError).toBe(false);
+      expect(archived.body.archived).toBe(rows.length);
+    });
+
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen).toHaveLength(before);
+  });
+
+  it("moving the last card of a page to a later column does not end the list early", async () => {
+    const all = inPlay();
+    const seen = await walk("focusboard_cards", { limit: 20 }, async (rows, pageNumber) => {
+      if (pageNumber !== 1) return;
+      const moved = await tool("focusboard_move_card", { card_id: rows.at(-1)!.id, column: "blocked" });
+      expect(moved.body.changed).toBe(true);
+    });
+    // Every card is listed. The one that was moved is listed again where it now sits.
+    expect(new Set(seen)).toEqual(new Set(all));
+    expect(seen.length).toBeLessThanOrEqual(all.length + 1);
+  });
+
+  it("archiving only the last card of a page skips nothing", async () => {
+    const all = inPlay();
+    const seen = await walk("focusboard_cards", { limit: 20 }, async (rows, pageNumber) => {
+      if (pageNumber !== 1) return;
+      const archived = await tool("focusboard_archive_cards", { card_ids: [rows.at(-1)!.id] });
+      expect(archived.body.archived).toBe(1);
+    });
+    expect(seen).toHaveLength(all.length);
+    expect(new Set(seen)).toEqual(new Set(all));
+  });
+
+  it("moving the last card of a later page back to the first column repeats nothing", async () => {
+    const all = inPlay();
+    const seen = await walk("focusboard_cards", { limit: 20 }, async (rows, pageNumber) => {
+      if (pageNumber !== 7) return;
+      const moved = await tool("focusboard_move_card", { card_id: rows.at(-1)!.id, column: "backlog" });
+      expect(moved.body.changed).toBe(true);
+    });
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen).toHaveLength(all.length);
+  });
+
+  it("holds for every sort", async () => {
+    for (const sort of ["board", "due", "touched", "newest"]) {
+      resetHarness();
+      auth = signIn(USER_A);
+      fakeDb.seedBoard(USER_A, boardState(), bigBoardCards());
+      const all = inPlay();
+      const seen = await walk("focusboard_search", { sort, limit: 25 }, async (rows, pageNumber) => {
+        if (pageNumber > 2) return;
+        await tool("focusboard_archive_cards", { card_ids: [rows[0]!.id, rows.at(-1)!.id] });
+      });
+      expect(new Set(seen).size, sort).toBe(seen.length);
+      expect(seen, sort).toHaveLength(all.length);
+    }
+  });
+});
+
+// ── A board with more rows than the database returns in one reply ──────────────
+
+describe("a board with more card rows than one database reply holds", () => {
+  it("reads every row, so cards in play are counted, found and can be moved", async () => {
+    // The database API cuts a reply at its row limit and says nothing. Old
+    // archived rows come first here, as they do on a board that has been used for years.
+    fakeDb.maxRows = 100;
+    const archived = Array.from({ length: 250 }, (_, i) =>
+      makeCard(`old-${String(i).padStart(4, "0")}`, { archivedAt: new Date(Date.now() - 86_400_000).toISOString() })
+    );
+    const live = Array.from({ length: 30 }, (_, i) => makeCard(`live-${String(i).padStart(4, "0")}`, { order: i }));
+    fakeDb.seedBoard(USER_A, boardState(), [...archived, ...live]);
+
+    expect((await tool("focusboard_cards", { limit: 200 })).body.data.total).toBe(30);
+    expect((await tool("focusboard_search", { status: "all", limit: 1 })).body.data.total).toBe(280);
+    const one = await tool("focusboard_get_card", { card_id: "live-0029" });
+    expect(one.isError).toBe(false);
+    const moved = await tool("focusboard_move_card", { card_id: "live-0029", column: "doing" });
+    expect(moved.isError).toBe(false);
+    expect(stored("live-0029").card.column).toBe("doing");
+  });
+
+  it("asks once when the board fits in one reply", async () => {
+    fakeDb.maxRows = 100;
+    fakeDb.seedBoard(USER_A, boardState(), [makeCard("a"), makeCard("b")]);
+    fakeDb.log = [];
+    expect((await tool("focusboard_cards")).body.data.total).toBe(2);
+    expect(fakeDb.log.filter((e) => e.table === "cards" && e.op === "select")).toHaveLength(1);
+  });
+});
+
+// ── Two tags with one name ─────────────────────────────────────────────────────
+
+describe("tags that share a name", () => {
+  const TAGS = [
+    { id: "high", name: "High", color: "#1", categoryId: "priority" },
+    { id: "medium", name: "Medium", color: "#2", categoryId: "priority" },
+    { id: "medium-effort", name: "Medium", color: "#3", categoryId: "effort" },
+  ];
+  const CATEGORIES = [
+    { id: "priority", name: "Priority", order: 1 },
+    { id: "effort", name: "Effort", order: 2 },
+  ];
+  /** Start the test's board again with these tags and one card. */
+  const board = (tags: typeof TAGS, card: Record<string, unknown> = {}) => {
+    fakeDb.tables.app_state = [];
+    fakeDb.tables.cards = [];
+    fakeDb.seedBoard(USER_A, boardState({ tags, tagCategories: CATEGORIES }), [makeCard("a", card)]);
+  };
+  beforeEach(() => board(TAGS));
+
+  it("a name two tags share is refused, and the hint gives the id of each", async () => {
+    const reply = await tool("focusboard_add_card", { title: "Pick a priority", tags: ["Medium"] });
+    expect(reply.isError).toBe(true);
+    expect(reply.body.error.code).toBe("VALIDATION");
+    expect(reply.body.error.hint).toContain("medium (Priority)");
+    expect(reply.body.error.hint).toContain("medium-effort (Effort)");
+    expect(fakeDb.cardsOf(USER_A)).toHaveLength(1);
+  });
+
+  it("a tag id picks exactly that tag", async () => {
+    const priority = await tool("focusboard_add_card", { title: "Priority one", tags: ["id:medium"] });
+    expect(priority.isError).toBe(false);
+    expect(stored(priority.body.card.id).card.tags).toEqual(["medium"]);
+    const effort = await tool("focusboard_update_card", { card_id: "a", tags: ["medium-effort", "High"] });
+    expect(effort.isError).toBe(false);
+    expect(stored("a").card.tags).toEqual(["medium-effort", "high"]);
+  });
+
+  it("the REST route refuses the shared name too, and takes an id", async () => {
+    const post = (tags: string[]) =>
+      app.request("/api/cards", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: auth },
+        body: JSON.stringify({ title: "From the API", tags }),
+      });
+    const refused = await post(["Medium"]);
+    expect(refused.status).toBe(400);
+    expect(JSON.stringify(await refused.json())).toContain("medium-effort");
+    const taken = await post(["id:medium"]);
+    expect(taken.status).toBeLessThan(300);
+    expect(fakeDb.cardsOf(USER_A).find((c) => c.title === "From the API")!.tags).toEqual(["medium"]);
+  });
+
+  it.each(["medium", "Medium", "MEDIUM", " mEdIuM "])("letter case does not pick a tag: %j is refused", async (name) => {
+    const calls = [
+      await tool("focusboard_add_card", { title: "Pick one", tags: [name] }),
+      await tool("focusboard_update_card", { card_id: "a", tags: [name] }),
+      await tool("focusboard_update_card", { card_id: "a", add_tags: [name] }),
+      await tool("focusboard_search", { tag: name }),
+    ];
+    for (const reply of calls) {
+      expect(reply.isError).toBe(true);
+      expect(reply.body.error.hint).toContain("id:medium (Priority), id:medium-effort (Effort)");
+    }
+    expect(fakeDb.cardsOf(USER_A)).toHaveLength(1);
+    expect(stored("a").card.tags ?? []).toEqual([]);
+  });
+
+  it("the REST routes refuse the shared name in any letter case and name both options", async () => {
+    const send = (path: string, method: string, body: unknown) =>
+      app.request(path, {
+        method,
+        headers: { "content-type": "application/json", authorization: auth },
+        body: JSON.stringify(body),
+      });
+    for (const name of ["medium", "Medium", "MEDIUM"]) {
+      for (const res of [
+        await send("/api/cards", "POST", { title: "From the API", tags: [name] }),
+        await send("/api/cards/a", "PATCH", { version: 1, tags: [name] }),
+      ]) {
+        expect(res.status).toBe(400);
+        expect(JSON.stringify(await res.json())).toContain("id:medium (Priority), id:medium-effort (Effort)");
+      }
+    }
+    expect(fakeDb.cardsOf(USER_A)).toHaveLength(1);
+  });
+
+  it("each option in the hint works as written, for writes and for search", async () => {
+    for (const id of ["medium", "medium-effort"]) {
+      const added = await tool("focusboard_add_card", { title: `Tagged ${id}`, tags: [`id:${id}`] });
+      expect(stored(added.body.card.id).card.tags).toEqual([id]);
+      const found = await tool("focusboard_search", { tag: `id:${id}` });
+      expect(found.body.data.items.map((row: { id: string }) => row.id)).toEqual([added.body.card.id]);
+    }
+  });
+
+  it("an id that is another tag's name means the tag with that name, in any letter case", async () => {
+    const tags = [
+      { id: "low", name: "Someday", color: "#1", categoryId: "priority" },
+      { id: "t-9", name: "Low", color: "#2", categoryId: "priority" },
+    ];
+    board(tags);
+    for (const name of ["low", "Low"]) {
+      const reply = await tool("focusboard_add_card", { title: `Tagged ${name}`, tags: [name] });
+      expect(stored(reply.body.card.id).card.tags).toEqual(["t-9"]);
+    }
+  });
+
+  describe("remove_tags with the shared name", () => {
+    const remove = async (tags: string[], extra: Record<string, unknown> = {}) => {
+      board(TAGS, { tags });
+      return tool("focusboard_update_card", { card_id: "a", remove_tags: ["medium"], ...extra });
+    };
+
+    it.each(["medium", "medium-effort"])("removes the one the card holds (%s), and a repeat changes nothing", async (id) => {
+      const reply = await remove([id, "high"]);
+      expect(reply.isError).toBe(false);
+      expect(stored("a").card.tags).toEqual(["high"]);
+      const again = await tool("focusboard_update_card", { card_id: "a", remove_tags: ["Medium"] });
+      expect(again.isError).toBe(false);
+      expect(again.body.changed).toBe(false);
+      expect(stored("a").card.tags).toEqual(["high"]);
+    });
+
+    it("is refused when the card holds both", async () => {
+      const reply = await remove(["medium", "medium-effort"]);
+      expect(reply.isError).toBe(true);
+      expect(reply.body.error.hint).toContain("id:medium (Priority), id:medium-effort (Effort)");
+      expect(stored("a").card.tags).toEqual(["medium", "medium-effort"]);
+    });
+
+    it("can swap one for the other in one call", async () => {
+      const reply = await remove(["medium-effort"], { add_tags: ["id:medium"] });
+      expect(reply.isError).toBe(false);
+      expect(stored("a").card.tags).toEqual(["medium"]);
+    });
+  });
+});
+
+// ── Checklist reply sizes ──────────────────────────────────────────────────────
+
+describe("focusboard_checklist on a very long checklist", () => {
+  const LONG = Array.from({ length: 200 }, (_, i) => ({
+    id: `item-${String(i).padStart(3, "0")}`,
+    text: `${String(i).padStart(3, "0")} ${"long checklist text ".repeat(24)}`.slice(0, 500),
+    done: i % 2 === 0,
+  }));
+  beforeEach(() => {
+    fakeDb.seedBoard(USER_A, boardState(), [makeCard("a", { checklist: LONG })]);
+  });
+
+  it("a tick returns the item it changed and the totals, not all 200 items", async () => {
+    const reply = await tool("focusboard_checklist", { card_id: "a", action: "tick", item_id: "item-001" });
+    expect(reply.isError).toBe(false);
+    expect(reply.bytes).toBeLessThan(10_000);
+    expect(reply.body.checklist).toEqual([{ id: "item-001", text: LONG[1]!.text, done: true }]);
+    expect(reply.body.checklistTotal).toBe(200);
+    expect(reply.body.progress).toBe("101/200");
+    expect(reply.body.more).toContain("focusboard_get_card");
+    // The write itself is whole.
+    expect((stored("a").card.checklist as unknown[]).length).toBe(200);
+  });
+
+  it("an unknown item id gets a short hint that points at focusboard_get_card", async () => {
+    const reply = await tool("focusboard_checklist", { card_id: "a", action: "tick", item_id: "nope" });
+    expect(reply.isError).toBe(true);
+    expect(reply.bytes).toBeLessThan(3_000);
+    expect(reply.body.error.hint).toContain("focusboard_get_card");
+  });
+
+  it("the stored undo record no longer carries a second copy of the checklist", async () => {
+    await tool("focusboard_checklist", { card_id: "a", action: "untick", item_id: "item-000" });
+    const record = fakeDb.table("mcp_confirmations")[0]!.args as { reply: Row; cards: unknown[] };
+    expect(Buffer.byteLength(JSON.stringify(record.reply), "utf8")).toBeLessThan(10_000);
+    expect(record.cards).toHaveLength(1);
+  });
+
+  it("a short checklist still comes back whole", async () => {
+    fakeDb.reset();
+    fakeDb.seedBoard(USER_A, boardState(), [
+      makeCard("b", { checklist: [{ id: "i1", text: "One", done: false }, { id: "i2", text: "Two", done: false }] }),
+    ]);
+    const reply = await tool("focusboard_checklist", { card_id: "b", action: "tick", item_id: "i2" });
+    expect(reply.body.checklist).toEqual([{ id: "i1", text: "One", done: false }, { id: "i2", text: "Two", done: true }]);
+    expect(reply.body.checklistTotal).toBeUndefined();
+  });
+});
+
+// ── Retried checklist remove ───────────────────────────────────────────────────
+
+describe("focusboard_checklist remove sent twice", () => {
+  it("the second call finds the item gone and reports success with nothing changed", async () => {
+    fakeDb.seedBoard(USER_A, boardState(), [
+      makeCard("a", { checklist: [{ id: "i1", text: "One", done: false }, { id: "i2", text: "Two", done: false }] }),
+    ]);
+    const first = await tool("focusboard_checklist", { card_id: "a", action: "remove", item_id: "i1" });
+    expect(first.body.changed).toBe(true);
+    const version = stored("a").version;
+    const retry = await tool("focusboard_checklist", { card_id: "a", action: "remove", item_id: "i1" });
+    expect(retry.isError).toBe(false);
+    expect(retry.body).toMatchObject({ ok: true, changed: false, undo_token: null });
+    expect(retry.body.summary).toMatch(/already/i);
+    expect(stored("a").version).toBe(version);
+    expect(stored("a").card.checklist).toEqual([{ id: "i2", text: "Two", done: false }]);
+  });
+
+  it("tick with an unknown id is still an error", async () => {
+    fakeDb.seedBoard(USER_A, boardState(), [makeCard("a", { checklist: [{ id: "i1", text: "One", done: false }] })]);
+    const reply = await tool("focusboard_checklist", { card_id: "a", action: "tick", item_id: "gone" });
+    expect(reply.body.error.code).toBe("VALIDATION");
+  });
+});
+
+// ── The same card added very many times ────────────────────────────────────────
+
+describe("focusboard_add_card with the same details over and over", () => {
+  it("still adds a card after 1,000 earlier cards with those details", async () => {
+    fakeDb.seedBoard(USER_A, boardState(), []);
+    // Each add is long after the one before, so none is a retry of another.
+    let clock = Date.now() - 1100 * (RETRY_WINDOW_MS + 1000);
+    for (let i = 0; i < 1001; i += 1) {
+      clock += RETRY_WINDOW_MS + 1000;
+      const reply = await addCard(USER_A, { title: "Water the plants" }, new Date(clock));
+      expect(reply.changed, `add ${i}`).toBe(true);
+    }
+    expect(fakeDb.cardsOf(USER_A)).toHaveLength(1001);
+    expect(new Set(fakeDb.cardsOf(USER_A).map((c) => c.id)).size).toBe(1001);
+  }, 60_000);
+});
+
+// ── Undo that was refused ──────────────────────────────────────────────────────
+
+describe("focusboard_undo after a refusal", () => {
+  it("says refused again, not already undone, because nothing was undone", async () => {
+    fakeDb.seedBoard(USER_A, boardState(), [makeCard("a")]);
+    const moved = await tool("focusboard_move_card", { card_id: "a", column: "doing" });
+    fakeDb.touchCard(USER_A, "a", { title: "Edited after the move" });
+
+    const first = await tool("focusboard_undo", { undo_token: moved.body.undo_token });
+    expect(first.body).toMatchObject({ ok: false, status: "refused", restored: 0 });
+    const second = await tool("focusboard_undo", { undo_token: moved.body.undo_token });
+    expect(second.body).toMatchObject({ ok: false, status: "refused", restored: 0 });
+    expect(second.body.error.code).toBe("STALE_STATE");
+    expect(stored("a").card).toMatchObject({ column: "doing", title: "Edited after the move" });
+  });
+});
+
+// ── Several writes to one card at once ─────────────────────────────────────────
+
+describe("several different writes to one card sent at the same moment", () => {
+  it("all apply", async () => {
+    fakeDb.seedBoard(USER_A, boardState(), [makeCard("a")]);
+    const replies = await Promise.all([
+      tool("focusboard_move_card", { card_id: "a", column: "doing" }),
+      tool("focusboard_update_card", { card_id: "a", title: "Renamed" }),
+      tool("focusboard_update_card", { card_id: "a", due_date: "2031-01-02" }),
+      tool("focusboard_checklist", { card_id: "a", action: "add", text: "First step" }),
+    ]);
+    expect(replies.map((r) => r.body.error?.code ?? "ok")).toEqual(["ok", "ok", "ok", "ok"]);
+    expect(stored("a").card).toMatchObject({ column: "doing", title: "Renamed", dueDate: "2031-01-02" });
+    expect((stored("a").card.checklist as unknown[]).length).toBe(1);
+  });
+});
+
+// ── The inbox ──────────────────────────────────────────────────────────────────
+
+describe("focusboard_inbox with a capture longer than one reply", () => {
+  const LONG_ID = "33333333-3333-4333-8333-333333333333";
+  const text = Array.from({ length: 500 }, (_, i) => `Line ${String(i).padStart(3, "0")} of a long pasted note.`).join("\n");
+
+  beforeEach(() => {
+    fakeDb.seedBoard(USER_A, boardState(), []);
+    fakeDb.seed("capture_queue", [{
+      id: LONG_ID, user_id: USER_A, status: "pending", source: "email", raw_content: text.slice(0, 10_000),
+      raw_metadata: {}, created_at: new Date().toISOString(), snoozed_until: null, confidence: null,
+      parsed_cards: null, processed_at: null, idempotency_key: null,
+    }]);
+  });
+
+  it("the rest of the text can be read with capture_id and text_offset", async () => {
+    const whole = text.slice(0, 10_000);
+    const first = await tool("focusboard_inbox", { detail: "full" });
+    const item = first.body.data.items[0];
+    expect(item.raw_truncated).toBe(true);
+    expect(typeof item.raw_next_offset).toBe("number");
+
+    let read = item.raw_content as string;
+    let offset: number | undefined = item.raw_next_offset;
+    for (let i = 0; offset !== undefined && i < 10; i += 1) {
+      const more: ToolReply = await tool("focusboard_inbox", { capture_id: LONG_ID, text_offset: offset });
+      expect(more.isError).toBe(false);
+      expect(more.bytes).toBeLessThan(10_000);
+      const next = more.body.data.items[0];
+      expect(next.id).toBe(LONG_ID);
+      read += next.raw_content as string;
+      offset = next.raw_next_offset;
+    }
+    expect(read).toBe(whole);
+  });
+
+  it("capture_id for another account's capture, or one that is not an id, is NOT_FOUND", async () => {
+    const other = "44444444-4444-4444-8444-444444444444";
+    fakeDb.seed("capture_queue", [{ id: other, user_id: "someone-else", status: "pending", source: "email", raw_content: "private", created_at: new Date().toISOString() }]);
+    expect((await tool("focusboard_inbox", { capture_id: other })).body.error.code).toBe("NOT_FOUND");
+    expect((await tool("focusboard_inbox", { capture_id: "abc" })).body.error.code).toBe("NOT_FOUND");
+  });
+});
+
+describe("focusboard_snooze_capture with something that is not a capture id", () => {
+  it("is NOT_FOUND, not a server error", async () => {
+    fakeDb.seedBoard(USER_A, boardState(), []);
+    const reply = await tool("focusboard_snooze_capture", { capture_id: "abc" });
+    expect(reply.isError).toBe(true);
+    expect(reply.body.error.code).toBe("NOT_FOUND");
+    expect(reply.body.error.hint).toContain("focusboard_inbox");
+  });
+});
+
+describe("focusboard_capture when the look-up for an earlier copy fails", () => {
+  it("saves nothing and says to try again, so a retry cannot become a second capture", async () => {
+    fakeDb.seedBoard(USER_A, boardState(), []);
+    fakeDb.failNext.add("capture_queue:select");
+    const reply = await tool("focusboard_capture", { content: "Ring the surgery" });
+    expect(reply.isError).toBe(true);
+    expect(reply.body.error.hint).toMatch(/Nothing was saved/);
+    expect(fakeDb.table("capture_queue")).toHaveLength(0);
+    // The retry goes through.
+    const retry = await tool("focusboard_capture", { content: "Ring the surgery" });
+    expect(retry.isError).toBe(false);
+    expect(fakeDb.table("capture_queue")).toHaveLength(1);
+  });
+});
+
+// ── Protocol edges ─────────────────────────────────────────────────────────────
+
+describe("POST /api/mcp with a body that is not one request", () => {
+  it("a batch array gets a JSON-RPC error that says so, not an empty 202", async () => {
+    const res = await rpc(app, [{ jsonrpc: "2.0", id: 1, method: "ping" }, { jsonrpc: "2.0", id: 2, method: "ping" }], auth);
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { id: null; error: { code: number; message: string } };
+    expect(body.error.code).toBe(-32600);
+    expect(body.error.message).toMatch(/one request/i);
+  });
+
+  it("a body that is not an object gets the same error and not a crash", async () => {
+    for (const body of [null, 7, "ping"]) {
+      const res = await rpc(app, body, auth);
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: { code: number } }).error.code).toBe(-32600);
+    }
+  });
+});

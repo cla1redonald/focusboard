@@ -71,12 +71,13 @@ let nextId = 1;
 export async function callTool(app: AppLike, authHeader: string, name: string, args: unknown = {}): Promise<ToolReply> {
   const res = await rpc(app, { jsonrpc: "2.0", id: nextId++, method: "tools/call", params: { name, arguments: args } }, authHeader);
   const parsed = (await res.json()) as {
-    result?: { content: { type: string; text: string }[]; isError: boolean };
+    result?: { content: { type: string; text: string }[]; isError?: boolean };
     error?: { code: number; message: string };
   };
   if (!parsed.result) throw new Error(`JSON-RPC error ${parsed.error?.code}: ${parsed.error?.message}`);
   const text = parsed.result.content[0]!.text;
-  return { isError: parsed.result.isError, body: JSON.parse(text), bytes: Buffer.byteLength(text, "utf8") };
+  // MCP lets a successful result leave isError out.
+  return { isError: parsed.result.isError ?? false, body: JSON.parse(text), bytes: Buffer.byteLength(text, "utf8") };
 }
 
 // ── A small board ──────────────────────────────────────────────────────────────

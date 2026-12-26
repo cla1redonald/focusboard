@@ -28,8 +28,10 @@ import {
   compactCard,
   projectionContext,
   dateKeyOf,
+  matchTags,
   sameJson,
   stableJson,
+  tagChoices,
   type BoardData,
 } from "./board.js";
 import {
@@ -59,6 +61,8 @@ export const CHECKLIST_BATCH_MAX = 20;
  * for a retry of the first call and not a second request.
  */
 export const RETRY_WINDOW_MS = 120_000;
+/** How many earlier cards with the same details an add looks past before it takes a random id. */
+const ADD_ID_CHAIN = 1000;
 /** The older name, kept for callers that import it. */
 export const ADD_RETRY_WINDOW_MS = RETRY_WINDOW_MS;
 
@@ -110,23 +114,56 @@ function columnTitle(board: BoardData, id: string): string {
   return board.columns.find((col) => col.id === id)?.title ?? id;
 }
 
-/** Map tag names to the board's tag ids. An unknown name is an error, never dropped. */
-export function tagIds(board: BoardData, names: unknown, label = "tags"): string[] {
+/** The board's tags for a hint. A name that several tags share is shown with each tag's id. */
+function tagList(board: BoardData): string {
+  const tags = board.state.tags ?? [];
+  if (tags.length === 0) return "(none)";
+  const counts = new Map<string, number>();
+  for (const t of tags) counts.set(t.name.toLowerCase(), (counts.get(t.name.toLowerCase()) ?? 0) + 1);
+  return tags.map((t) => ((counts.get(t.name.toLowerCase()) ?? 0) > 1 ? `${t.name} (id:${t.id})` : t.name)).join(", ");
+}
+
+/**
+ * Map tag names to the board's tag ids. An unknown name is an error, never
+ * dropped.
+ *
+ * Two tags can share a name: the default board has a priority tag and an
+ * effort tag both called Medium. A lookup by name alone then picked whichever
+ * came last, so "Medium" always stored the effort tag and the priority tag
+ * could not be set at all. A name that several tags share, in any letter case,
+ * is refused with "id:<tag id>" for each, which is how a caller picks one.
+ *
+ * `onCard` is for removal: a shared name means the tag of that name the card
+ * holds. It is refused only when the card holds more than one of them.
+ */
+export function tagIds(board: BoardData, names: unknown, label = "tags", onCard?: string[]): string[] {
   if (!Array.isArray(names)) throw new ToolFailure("VALIDATION", `${label} must be an array of tag names`);
   const tags = board.state.tags ?? [];
-  const byName = new Map(tags.map((t) => [t.name.toLowerCase(), t.id]));
   const ids: string[] = [];
   for (const name of names) {
     if (typeof name !== "string") throw new ToolFailure("VALIDATION", `${label} must be an array of tag names`);
-    const id = byName.get(name.trim().toLowerCase());
-    if (!id) {
+    const wanted = name.trim();
+    let matches = matchTags(tags, wanted);
+    if (matches.length > 1 && onCard) {
+      matches = matches.filter((t) => onCard.includes(t.id));
+      if (matches.length === 0) continue; // none of them is on the card: already removed
+    }
+    if (matches.length > 1) {
+      throw new ToolFailure(
+        "VALIDATION",
+        `${matches.length} tags are named "${wanted}"`,
+        `Pass the one you mean by its id, as written here: ${tagChoices(matches, board.state.tagCategories)}. Nothing was changed.`
+      );
+    }
+    const match = matches[0];
+    if (!match) {
       throw new ToolFailure(
         "VALIDATION",
         `Unknown tag "${name}"`,
-        `Existing tags: ${tags.map((t) => t.name).join(", ") || "(none)"}. Tags are created in the web app.`
+        `Existing tags: ${tagList(board)}. Tags are created in the web app.`
       );
     }
-    if (!ids.includes(id)) ids.push(id);
+    if (!ids.includes(match.id)) ids.push(match.id);
   }
   return ids;
 }
@@ -293,14 +330,19 @@ function changedJustNow(card: Card, now: Date): boolean {
  *
  * The caller gave an intent ("complete this card"), not a version, so if the
  * card changes between our read and our write the plan is made again on the
- * fresh card, once. A second miss is reported as STALE_STATE.
+ * fresh card. An assistant often sends several tool calls for one card in the
+ * same moment, and each of them loses the race to the one before it, so the
+ * plan is made up to APPLY_ATTEMPTS times before the write is reported as
+ * STALE_STATE. Every attempt is still behind the version check.
  */
+const APPLY_ATTEMPTS = 5;
+
 async function applyToCard(
   userId: string,
   cardId: string,
   plan: (board: BoardData, card: Card) => Plan
 ): Promise<Applied> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < APPLY_ATTEMPTS; attempt += 1) {
     const board = await requireBoard(userId);
     const before = findCard(board, cardId);
     const version = versionOf(board, cardId);
@@ -426,17 +468,22 @@ export async function addCard(userId: string, args: Args, now: Date = new Date()
     let id = idAt(0);
     let taken = existingById.has(id);
     if (!key) {
-      for (let n = 0; n < 1000; n += 1) {
+      let free = false;
+      taken = false;
+      for (let n = 0; n < ADD_ID_CHAIN && !free && !taken; n += 1) {
         id = idAt(n);
         const existing = existingById.get(id);
-        taken = false;
-        if (!existing) break;
-        const age = now.getTime() - new Date(existing.createdAt).getTime();
-        if (Number.isFinite(age) && age < RETRY_WINDOW_MS && asAdded(existing)) {
-          taken = true;
+        if (!existing) {
+          free = true;
           break;
         }
+        const age = now.getTime() - new Date(existing.createdAt).getTime();
+        taken = Number.isFinite(age) && age < RETRY_WINDOW_MS && asAdded(existing);
       }
+      // Every id in the chain belongs to an older card with these details.
+      // The add still has to work, so it takes a random id. Only the retry
+      // check is lost, and only for a card added this many times before.
+      if (!free && !taken) id = randomUUID();
     }
 
     if (!taken) {
@@ -696,7 +743,7 @@ export async function updateCard(userId: string, args: Args, now: Date = new Dat
     if (args.tags !== undefined) nextTags = tagIds(board, args.tags);
     if (args.add_tags !== undefined || args.remove_tags !== undefined) {
       const add = args.add_tags === undefined ? [] : tagIds(board, args.add_tags, "add_tags");
-      const remove = args.remove_tags === undefined ? [] : tagIds(board, args.remove_tags, "remove_tags");
+      const remove = args.remove_tags === undefined ? [] : tagIds(board, args.remove_tags, "remove_tags", oldTags);
       const both = add.filter((id) => remove.includes(id));
       if (both.length > 0) throw new ToolFailure("VALIDATION", "The same tag is in add_tags and remove_tags");
       nextTags = [...oldTags.filter((id) => !remove.includes(id)), ...add.filter((id) => !oldTags.includes(id))];
@@ -964,9 +1011,60 @@ function stringList(args: Args, plural: string, single: string, max: number): st
   });
 }
 
+/** Room for the item list in an error hint. A checklist can hold 200 items. */
+const CHECKLIST_HINT_CHARS = 1500;
+/** Room for checklist items in a write reply. The same budget as one focusboard_get_card slice. */
+const CHECKLIST_REPLY_BYTES = 6000;
+
 function checklistHint(list: ChecklistItem[]): string {
   if (list.length === 0) return "The card has no checklist items.";
-  return "Items: " + list.map((i) => `${i.id} ${i.done ? "[x]" : "[ ]"} ${quote(i.text)}`).join("; ");
+  const parts: string[] = [];
+  let used = 0;
+  for (const item of list) {
+    const part = `${item.id} ${item.done ? "[x]" : "[ ]"} ${quote(item.text)}`;
+    if (parts.length > 0 && used + part.length > CHECKLIST_HINT_CHARS) break;
+    parts.push(part);
+    used += part.length + 2;
+  }
+  const left = list.length - parts.length;
+  return (
+    "Items: " + parts.join("; ") +
+    (left > 0 ? `; and ${left} more. Read them all, with their ids, with focusboard_get_card.` : "")
+  );
+}
+
+/**
+ * The checklist part of a write reply. A checklist that fits the budget comes
+ * back whole. A longer one (it can reach 100 KB) comes back as the items this
+ * call added or changed, with the totals, and the rest is read a slice at a
+ * time with focusboard_get_card.
+ */
+function checklistReply(list: ChecklistItem[], before: ChecklistItem[] | null): Body {
+  const slim = (i: ChecklistItem) => ({ id: i.id, text: i.text, done: Boolean(i.done) });
+  const progress = `${list.filter((i) => i.done).length}/${list.length}`;
+  const all = list.map(slim);
+  if (Buffer.byteLength(JSON.stringify(all), "utf8") <= CHECKLIST_REPLY_BYTES) {
+    return { checklist: all, progress };
+  }
+  const was = new Map((before ?? list).map((i) => [i.id, Boolean(i.done)]));
+  const changed = list.filter((i) => !was.has(i.id) || was.get(i.id) !== Boolean(i.done)).map(slim);
+  const shown: typeof changed = [];
+  let bytes = 0;
+  for (const item of changed) {
+    const size = Buffer.byteLength(JSON.stringify(item), "utf8") + 1;
+    if (bytes + size > CHECKLIST_REPLY_BYTES) break;
+    shown.push(item);
+    bytes += size;
+  }
+  return {
+    checklist: shown,
+    progress,
+    checklistTotal: list.length,
+    checklistChanged: changed.length,
+    more:
+      "The checklist is too long to return whole, so checklist holds only the items this call added or changed. " +
+      "Read the rest, with their ids, with focusboard_get_card.",
+  };
 }
 
 export async function editChecklist(userId: string, args: Args, now: Date = new Date()): Promise<Body> {
@@ -1018,9 +1116,21 @@ export async function editChecklist(userId: string, args: Args, now: Date = new 
     if (ids) {
       for (const id of ids) {
         if (!list.some((i) => i.id === id)) {
+          // An id that is not on the card is already in the state a remove
+          // asks for. The first call may have removed it and its reply been
+          // lost, so the same call again must not fail.
+          if (action === "remove") continue;
           throw new ToolFailure("VALIDATION", `No checklist item with id "${id}"`, checklistHint(list));
         }
         targets.add(id);
+      }
+      if (targets.size === 0) {
+        return {
+          kind: "noop",
+          summary:
+            `No item with ${ids.length === 1 ? "that id" : "those ids"} is on the checklist of ${quote(card.title)}. ` +
+            "It may already have been removed. Nothing was changed.",
+        };
       }
     } else if (typeof args.text === "string" && args.text.trim()) {
       const wanted = args.text.trim().toLowerCase();
@@ -1059,11 +1169,11 @@ export async function editChecklist(userId: string, args: Args, now: Date = new 
   });
 
   const list: ChecklistItem[] = Array.isArray(applied.card.checklist) ? applied.card.checklist : [];
+  const earlier = applied.recorded[0]?.before?.checklist;
   return finish(userId, "checklist", applied.summary, applied.recorded.length > 0, applied.recorded, {
     ...repeatFields(applied),
     card: { id: applied.card.id, title: applied.card.title, version: applied.version },
-    checklist: list.map((i) => ({ id: i.id, text: i.text, done: Boolean(i.done) })),
-    progress: `${list.filter((i) => i.done).length}/${list.length}`,
+    ...checklistReply(list, Array.isArray(earlier) ? earlier : null),
     now: now.toISOString(),
   });
 }
@@ -1219,7 +1329,9 @@ export async function undoWrite(userId: string, args: Args, now: Date = new Date
   };
   // An undo that hit a transient failure stays open so the same token can finish it.
   if (unfinished) return undoReply(outcome, "incomplete");
-  await markRecordUndone(userId, stored.rowId, stored.record, outcome);
+  // An undo that put nothing back has not happened. The record stays open, so
+  // the same token gives the same refusal again and never "already undone".
+  if (restored > 0) await markRecordUndone(userId, stored.rowId, stored.record, outcome);
   return undoReply(outcome, "undone");
 }
 

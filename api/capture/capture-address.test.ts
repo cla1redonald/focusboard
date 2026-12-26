@@ -65,7 +65,14 @@ vi.mock("@supabase/supabase-js", () => ({
     from: vi.fn(() => {
       const filter: Record<string, unknown> = {};
       filter.eq = vi.fn(() => filter);
-      filter.gte = vi.fn(async () => ({ count: 0, error: null }));
+      filter.in = vi.fn(() => filter);
+      // Awaited directly by the rate-limit count. The MCP capture tool's look-up
+      // for an earlier copy of the same text goes on to .limit(), and finds none.
+      filter.gte = vi.fn(() =>
+        Object.assign(Promise.resolve({ count: 0, error: null }), {
+          limit: vi.fn(async () => ({ data: [], error: null })),
+        })
+      );
       filter.maybeSingle = vi.fn(async () => ({ data: null, error: null }));
       return {
         select: vi.fn(() => filter),

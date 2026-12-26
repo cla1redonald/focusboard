@@ -48,10 +48,10 @@ The server has 25 tools, all named `focusboard_*`.
 | `focusboard_cards` | Cards in play, in board order, with the board's columns |
 | `focusboard_search` | Find cards by text, column, swimlane, tag, late, undated, due-by date, time since last change, or status |
 | `focusboard_get_card` | Everything about one card: full notes, checklist with item ids, links, version. A very long checklist comes in slices |
-| `focusboard_wip` | Card count per column against its WIP limit |
+| `focusboard_wip` | Cards in play per column against its WIP limit. Done columns always show 0 |
 | `focusboard_shutdown` | End-of-day review |
 | `focusboard_week` | Weekly review |
-| `focusboard_inbox` | Captures waiting for triage, with the true total |
+| `focusboard_inbox` | Captures waiting for triage, with the true total. With `capture_id`, one capture and the rest of a long text |
 | `focusboard_capture` | Save one raw thought to the inbox |
 | `focusboard_capture_actions` | Save up to 25 items to the inbox |
 | `focusboard_snooze_capture` | Hide a capture for a while |
@@ -98,7 +98,24 @@ Pass `detail: "full"` to `focusboard_cards` or `focusboard_search` to add a note
 
 Every list returns `items`, `returned`, `next_cursor` and `total`, where `total` counts every match and `returned` counts this page. A page ends at `limit` rows (default 50, at most 200) or at about 8.5 KB of rows, whichever comes first. To read on, pass `next_cursor` back as `cursor` with the same filters. A cursor used with different filters is refused.
 
-The cursor names the last row returned, so the next page starts after that row wherever it now sits. A card added or archived between two calls does not make a row repeat or go missing.
+The cursor carries the sort position of the last row returned (its column, swimlane, order and the dates the sort uses), and the next page is every card that sorts after that position. The last row does not have to be in the list any more. An assistant can read a page, archive, complete or move every card on it, and ask for the next page: no card is skipped.
+
+What a cursor promises, and what it does not:
+
+- A card that is not changed between two calls is listed exactly once, whatever happens to the cards around it.
+- A card that is archived, completed or moved out of the list after it was listed is not listed again.
+- A card whose own position changes between two calls is listed where it now sits. Moved to a place further on, it turns up a second time. Moved or added to a place the reader has already passed, it is not listed in this pass. `sort: "touched"` orders by last change, so any edit moves a card to the far end of that list.
+- For a complete list of a board that is changing, read to the end and then read again from the start.
+
+`total` is counted fresh on every call, so it goes down as cards are archived during a pass.
+
+The earlier version of the cursor looked the last row up by its id. When that row had been archived it fell back to a row count, which skipped one card for each card removed. When the row had moved, paging went on from its new place, which ended the list early or repeated whole pages. A cursor made by that version still works, with those limits.
+
+### Boards with many rows
+
+The database API returns at most 1,000 rows per request on a default project and cuts a longer reply without an error. Archived cards are rows too, and nothing deletes them. The server now asks for the exact row count with the first request, and when the count is higher than the rows it got, it reads the rows again in id order, a page at a time, until it has them all. A board under the limit is still read in one request.
+
+The web app's own loader (`src/app/sync.ts`) does not do this yet, so in a browser a board with more than 1,000 card rows, archived ones included, still loses the rows past the limit.
 
 ### Summaries
 
@@ -106,7 +123,9 @@ The cursor names the last row returned, so the next page starts after that row w
 
 ### The inbox
 
-`focusboard_inbox` used to stop at 50 captures and report 50 as the total. It now reports the true number waiting and pages with `next_cursor` like the card lists, 20 captures a page by default and at most 50. Compact rows carry the first 160 characters of each capture, and `detail: "full"` returns more.
+`focusboard_inbox` used to stop at 50 captures and report 50 as the total. It now reports the true number waiting and pages with `next_cursor` like the card lists, 20 captures a page by default and at most 50. Compact rows carry the first 160 characters of each capture, and `detail: "full"` returns about the first 6 KB of the text.
+
+A capture can hold 10,000 characters. When a full-detail row is cut it has `raw_truncated: true`, `raw_length` and `raw_next_offset`. Call `focusboard_inbox` with `capture_id` and `text_offset` set to that number for the next part, and repeat until the reply has no `raw_next_offset`. `capture_id` alone reads one capture in full detail, whatever its status.
 
 ### Size budgets
 
@@ -161,19 +180,43 @@ Outside those windows the same call adds a second time. An assistant that cannot
 
 The keyless check looks at the card's content and not at its version. The web app writes a card back whenever its stored JSON differs from what the tab holds, a changed position included, so a new card can reach version 2 while its title, column and other details are the same. A check on the version would then turn a retry into a second card.
 
-Removing a checklist item twice is not applied twice either, but the second call is an error (`VALIDATION`, no such item) and not a quiet no-op.
+Removing a checklist item twice is not applied twice either. The second call finds no item with that id, changes nothing and returns `changed: false` with a summary that says the item may already have been removed. An id that was never on the card gets the same reply, since the card is already in the state a remove asks for. `tick` and `untick` with an unknown id are still `VALIDATION` errors.
+
+A capture is refused with `INTERNAL` and "Nothing was saved" when the server cannot check for an earlier copy of the same text. Sending it again is safe.
+
+The retry checks look at the end of the notes and the end of the checklist only. If another paragraph or item was added after the first attempt, a late retry of the first is not recognised and adds again.
 
 ### Two devices at once
 
-Every card write is a compare-and-swap on the card's `version`, which is the check the web app and the REST API already use. If another device changes the card between the tool's read and its write, the tool reads the card again and tries once more. If that second attempt also loses, it returns `STALE_STATE` and applies nothing. The assistant never passes a version, because the tool reads it.
+Every card write is a compare-and-swap on the card's `version`, which is the check the web app and the REST API already use. If another device changes the card between the tool's read and its write, the tool reads the card again and plans the change afresh, up to five times in all. If every attempt loses, it returns `STALE_STATE` and applies nothing. The assistant never passes a version, because the tool reads it.
+
+Five attempts are there because assistants send several tool calls at once. Four different writes to one card in the same moment each lose the race to the one before, and with two attempts most of them came back as `STALE_STATE`.
 
 ### Input checks
 
-Arguments are checked before anything is written. An unknown column, an unknown tag name, notes over 5000 characters, a title over 300 and a date that does not exist are all `VALIDATION` errors. The REST routes cut over-long notes and titles to fit without saying so. These tools refuse them, so the caller finds out and can shorten the text itself.
+Arguments are checked before anything is written. An unknown column, an unknown tag name, a tag name that two tags share, notes over 5000 characters, a title over 300 and a date that does not exist are all `VALIDATION` errors. The REST routes cut over-long notes and titles to fit without saying so. These tools refuse them, so the caller finds out and can shorten the text itself.
+
+Tag arguments take a tag's name, in any letter case. Two tags can share a name: the default board has a priority tag and an effort tag both called Medium. A shared name is refused however it is typed (`Medium`, `medium`, `MEDIUM`), and the hint lists both tags in the form to pass back: `id:medium (Priority)`, `id:medium-effort (Effort)`. Pass `id:medium` for the first and `id:medium-effort` for the second, without the category in brackets.
+
+`id:` followed by a tag's id always means that one tag. An id on its own works too, unless it is also a tag's name, in which case it is read as the name. That is why `medium` on its own is refused.
+
+`remove_tags` looks at the card. If the card holds only one of the tags that share the name, that one is removed. If it holds none of them, nothing changes. If it holds more than one, the call is refused with the same hint.
+
+Replies and list rows show tag names, so two tags with one name look the same there. `POST /api/cards` and `PATCH /api/cards/:id` follow the same naming rule.
 
 On `focusboard_update_card`, `notes` replaces the whole text and `append_notes` adds a paragraph to what is there. Passing `null` clears the notes, the due date or the blocked reason.
 
 Moving a card into a done column with `focusboard_move_card` or `focusboard_move_cards` stamps `completedAt`, the same as `focusboard_complete_card`. Moving it out again leaves the old `completedAt` on the card, as the REST move route always has; the reviews count a card only while it sits in a done column, so a reopened card is not counted.
+
+### Checklist replies
+
+`focusboard_checklist` returns the card's checklist after the change, with `progress`. A checklist can hold 200 items of 500 characters, about 100 KB, so a list over about 6 KB is not returned whole: `checklist` then holds only the items this call added or changed, `checklistTotal` and `checklistChanged` give the counts, and `more` points at `focusboard_get_card` for the rest. The list of items in an error hint is cut the same way.
+
+The undo record for a checklist write holds the card as it was, checklist included, so on such a card it is about as large as the card.
+
+### Archived cards
+
+`focusboard_move_card`, `focusboard_move_cards` and `focusboard_complete_card` refuse an archived card and say to restore it first. `focusboard_update_card` and `focusboard_checklist` do work on an archived card: its text, tags, dates and checklist can be corrected while it stays in the archive.
 
 ### Bulk tools
 
@@ -191,7 +234,9 @@ An undo is refused for any card that has changed since the write. The undo is it
 
 Undoing an add archives the new card and leaves it in the archive.
 
-Calling undo twice with the same token is safe, because the second call changes nothing. If a failure cuts an undo short, calling again with the same token finishes it.
+Calling undo twice with the same token is safe, because the second call changes nothing and reports `already_undone`. If a failure cuts an undo short, calling again with the same token finishes it. An undo that was refused for every card has undone nothing, so calling again gives the same refusal (`status: "refused"`), never `already_undone`.
+
+Several undo calls sent at once with one token all report success and the card is put back once: the first restores it and the others find it already as it was.
 
 Undo reverses one write, the latest one on a card. It is not a stack. After write A and then write B on the same card, B's token works and A's does not, because B changed the card after A. Undoing B does not bring A's token back either: the undo is itself a change to the card, so A's token is still refused. To go back two steps, change the card by hand.
 
@@ -217,6 +262,7 @@ This has a cost. An assistant that misreads a request now changes the board stra
 Who can call what has not changed.
 
 - Tokens and scopes are the same. Every tool checks its scope before it does anything, and a tool that runs through an API route is checked again by that route.
+- A write reply shows the card it changed (title, column, flags, checklist items), and an error hint can list tag names or checklist items. So a token with `card:write` and no `board:read` still sees the text of the cards it writes to. Give `card:write` only to a caller that may read the board.
 - Every query and write is filtered by the caller's user id. An undo or confirm token works only for the user whose write produced it.
 - Every card write names the version it read.
 - Captures still go through the capture routes and their limit of 30 a minute.
@@ -269,13 +315,17 @@ A failed call has `isError: true` and a body like this one.
 | Code | Meaning |
 |------|---------|
 | `VALIDATION` | An argument is missing, the wrong type, or not allowed. Nothing was changed. |
-| `NOT_FOUND` | No such card, capture, board or undo record for this user |
+| `NOT_FOUND` | No such card, capture, board or undo record for this user. A capture id that is not an id at all gets this too |
 | `INSUFFICIENT_SCOPE` | The token lacks the scope the tool needs |
 | `STALE_STATE` | The card changed while the write was in progress, or since the write being undone |
 | `CONFIRM_NOT_FOUND` | The confirm token is unknown, expired or already used |
 | `RATE_LIMITED` | Too many captures in a minute |
 | `ALREADY_ACTIVE` | A focus session is already running |
 | `INTERNAL` | The server or database failed, and the change may or may not have been made. Read the card or list again before retrying. |
+
+### Requests the endpoint refuses
+
+One request object per POST. A JSON array (a batch) or a body that is not an object gets HTTP 400 with JSON-RPC error `-32600`. Malformed JSON gets HTTP 400; on Vercel the platform answers that before the app runs, so the body is empty and carries no `-32700` error object. A request with no credentials gets 401 with the usual error envelope and no `WWW-Authenticate` header.
 
 ## Where the code is
 
@@ -288,6 +338,7 @@ A failed call has `isError: true` and a body like this one.
 | `api/_lib/mcp-server.test.ts` | Protocol, tool list, scopes, argument checks, capture, the inbox and its isolation between users |
 | `api/_lib/mcp-writes.test.ts` | Writes, undo, confirm, races, isolation between users |
 | `api/_lib/mcp-contract.test.ts` | Tool names against the CLI, and reply sizes on a board with 221 cards in play |
+| `api/_lib/mcp-live-test-fixes.test.ts` | Faults found by running against a real database: paging while cards are archived or moved, boards past the row limit, tags that share a name, long checklists, long captures |
 | `api/_lib/board-projection.test.ts` | Unit tests for the helpers in `board.ts` |
 | `api/_lib/testing/` | An in-memory database and fixtures used by those tests |
 

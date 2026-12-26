@@ -161,7 +161,7 @@ Create a card. `version` is not used (the card is new).
 | `title` | yes | trimmed, ≤300 chars |
 | `column` | no | default `backlog`; must be a valid column id |
 | `swimlane` | no | `work` (default) or `personal` |
-| `tags` | no | array of tag **names** (resolved to ids; unknown name → `400`) |
+| `tags` | no | array of tag **names**, any letter case, or `id:<tag id>` (resolved to ids; unknown name → `400`; a name that two tags share → `400` listing each as `id:<tag id>`) |
 | `dueDate` | no | ISO date `YYYY-MM-DD` |
 | `notes` | no | ≤5000 chars |
 
@@ -171,7 +171,7 @@ Create a card. `version` is not used (the card is new).
 
 #### `PATCH /api/cards/:id`
 
-Partial update. Body: `version` (required) plus any of `title`, `notes` (string|null), `dueDate` (ISO|null), `blockedReason` (string|null), `tags` (array of names). Empty patch → `400 VALIDATION`. Returns `{ card: { ...slimCard, version } }`.
+Partial update. Body: `version` (required) plus any of `title`, `notes` (string|null), `dueDate` (ISO|null), `blockedReason` (string|null), `tags` (array of names or `id:<tag id>`; a name two tags share is refused). Empty patch → `400 VALIDATION`. Returns `{ card: { ...slimCard, version } }`.
 
 #### `POST /api/cards/:id/move`
 

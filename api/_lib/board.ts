@@ -1,6 +1,6 @@
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { createHash } from "crypto";
-import type { AppState, Card, Column, CompletedCardMetric, MetricsState, Tag } from "../../src/app/types.js";
+import type { AppState, Card, Column, CompletedCardMetric, MetricsState, Tag, TagCategory } from "../../src/app/types.js";
 import { filterCards, DEFAULT_FILTER } from "../../src/app/filters.js";
 import { NOTES_MAX_LENGTH } from "./constants.js";
 
@@ -47,7 +47,7 @@ export async function loadBoard(userId: string): Promise<BoardData | null> {
 
   const [blobRes, cardsRes] = await Promise.all([
     supabase.from("app_state").select("state").eq("user_id", userId).maybeSingle(),
-    supabase.from("cards").select("id, card_json, version").eq("user_id", userId),
+    loadCardRows(supabase, userId),
   ]);
 
   if (blobRes.error) {
@@ -75,6 +75,77 @@ export async function loadBoard(userId: string): Promise<BoardData | null> {
     columns: state.columns ?? [],
     versions,
   };
+}
+
+type CardRowsResult = {
+  data: { id: unknown; card_json: unknown; version: unknown }[] | null;
+  error: { message: string } | null;
+};
+
+/** The most pages read for one board. Far above any real board; it only stops a loop that cannot end. */
+const CARD_PAGES_MAX = 200;
+
+/**
+ * Every card row for a user.
+ *
+ * The database API returns at most a fixed number of rows per request (1,000
+ * unless the project says otherwise) and says nothing when it cuts a reply
+ * short. Archived cards are rows too and are never deleted, so a board passes
+ * that number in time. Read that way, cards in play went missing: lists came
+ * back short and a card that exists was reported as not found.
+ *
+ * The first request asks for the rows and their exact count. When the count is
+ * higher than the rows returned, the rows are read again in id order, in pages
+ * of the size the server allowed, until all of them are in.
+ */
+async function loadCardRows(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  supabase: SupabaseClient<any, any, any>,
+  userId: string
+): Promise<CardRowsResult> {
+  const first = (await supabase
+    .from("cards")
+    .select("id, card_json, version", { count: "exact" })
+    .eq("user_id", userId)) as CardRowsResult & { count?: number | null };
+  if (first.error) return first;
+  const rows = first.data ?? [];
+  const total = typeof first.count === "number" ? first.count : rows.length;
+  if (rows.length === 0 || rows.length >= total) return { data: rows, error: null };
+
+  const size = rows.length;
+  const byId = new Map<string, { id: unknown; card_json: unknown; version: unknown }>();
+  for (let page = 0; page < CARD_PAGES_MAX; page += 1) {
+    const res = (await supabase
+      .from("cards")
+      .select("id, card_json, version")
+      .eq("user_id", userId)
+      .order("id", { ascending: true })
+      .range(page * size, page * size + size - 1)) as CardRowsResult;
+    if (res.error) return res;
+    const batch = res.data ?? [];
+    for (const row of batch) byId.set(String(row.id), row);
+    if (batch.length < size) return { data: [...byId.values()], error: null };
+  }
+  return { data: null, error: { message: "the board has more card rows than can be read" } };
+}
+
+/**
+ * The tags a caller's text can mean: none, one, or several that share the name.
+ * A name wins over an id, because the default board has a tag whose id is
+ * "medium" and two tags named "Medium": with the id first, letter case alone
+ * decided which one was stored. "id:<tag id>" always means that one tag.
+ */
+export function matchTags(tags: Tag[], wanted: string): Tag[] {
+  const byId = wanted.startsWith("id:") ? tags.filter((t) => t.id === wanted.slice(3)) : [];
+  if (byId.length > 0) return byId;
+  const named = tags.filter((t) => t.name.toLowerCase() === wanted.toLowerCase());
+  return named.length > 0 ? named : tags.filter((t) => t.id === wanted);
+}
+
+/** Tags that share a name, each written the way a caller can pass it: "id:medium (Priority)". */
+export function tagChoices(tags: Tag[], categories: TagCategory[] = []): string {
+  const names = new Map(categories.map((c) => [c.id, c.name]));
+  return tags.map((t) => (names.get(t.categoryId) ? `id:${t.id} (${names.get(t.categoryId)})` : `id:${t.id}`)).join(", ");
 }
 
 export function tagNameResolver(tags: Tag[] | undefined): (ids?: string[]) => string[] {
@@ -300,11 +371,18 @@ export function queryCards(board: BoardData, query: CardQuery, now: Date = new D
     );
   }
 
+  return [...cards].sort(cardOrder(board, query.sort ?? "board"));
+}
+
+/**
+ * The comparator behind each sort. Every one ends on the id, so the order is
+ * total: any two different cards have a definite order, and a place in the
+ * list can be described by one card's sort fields alone.
+ */
+export function cardOrder(board: BoardData, sort: CardSort): (a: Card, b: Card) => number {
   const columnOrder = new Map(
     [...board.columns].sort((a, b) => a.order - b.order).map((col, index) => [col.id, index])
   );
-  // Every comparator ends on the id, so the order is total and a cursor that
-  // names the last card of a page always finds the same place.
   const byId = (a: Card, b: Card) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   const byBoard = (a: Card, b: Card) => {
     const ca = columnOrder.get(a.column) ?? Number.MAX_SAFE_INTEGER;
@@ -320,24 +398,69 @@ export function queryCards(board: BoardData, query: CardQuery, now: Date = new D
   };
   const text = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
-  const sort = query.sort ?? "board";
-  const sorted = [...cards];
   if (sort === "due") {
-    sorted.sort((a, b) => {
+    return (a, b) => {
       const da = dateKeyOf(a.dueDate) ?? "9999-12-31";
       const db = dateKeyOf(b.dueDate) ?? "9999-12-31";
       return text(da, db) || byBoard(a, b);
-    });
-  } else if (sort === "touched") {
-    sorted.sort(
-      (a, b) => text(a.updatedAt || a.createdAt || "", b.updatedAt || b.createdAt || "") || byBoard(a, b)
-    );
-  } else if (sort === "newest") {
-    sorted.sort((a, b) => text(b.createdAt || "", a.createdAt || "") || byBoard(a, b));
-  } else {
-    sorted.sort(byBoard);
+    };
   }
-  return sorted;
+  if (sort === "touched") {
+    return (a, b) => text(a.updatedAt || a.createdAt || "", b.updatedAt || b.createdAt || "") || byBoard(a, b);
+  }
+  if (sort === "newest") {
+    return (a, b) => text(b.createdAt || "", a.createdAt || "") || byBoard(a, b);
+  }
+  return byBoard;
+}
+
+/** Where a row sits in a sorted list, in a form small enough to ride in a cursor. */
+export type PagePosition<R> = {
+  /** The sort fields of a row. */
+  of: (row: R) => unknown;
+  /**
+   * A test for "sorts after that position", or null when the value is not a
+   * position this sort understands (an old cursor, or one that was altered).
+   */
+  after: (position: unknown) => ((row: R) => boolean) | null;
+};
+
+/**
+ * A card's place in one sort: the fields the comparator reads and nothing else.
+ * The next page is every card that sorts after this place, so it does not
+ * matter whether the card itself is still in the list or where it has gone.
+ */
+export function cardPosition(board: BoardData, sort: CardSort): PagePosition<Card> {
+  const compare = cardOrder(board, sort);
+  const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+  return {
+    of: (card) => ({
+      id: card.id,
+      c: card.column,
+      s: card.swimlane ?? "work",
+      o: card.order ?? 0,
+      ...(card.dueDate ? { d: card.dueDate } : {}),
+      ...(card.updatedAt ? { u: card.updatedAt } : {}),
+      ...(card.createdAt ? { n: card.createdAt } : {}),
+    }),
+    after: (position) => {
+      if (position === null || typeof position !== "object" || Array.isArray(position)) return null;
+      const p = position as Record<string, unknown>;
+      if (typeof p.id !== "string" || typeof p.c !== "string" || typeof p.o !== "number" || !Number.isFinite(p.o)) {
+        return null;
+      }
+      const anchor = {
+        id: p.id,
+        column: p.c,
+        swimlane: p.s === "personal" ? "personal" : "work",
+        order: p.o,
+        dueDate: str(p.d),
+        updatedAt: str(p.u) ?? "",
+        createdAt: str(p.n) ?? "",
+      } as unknown as Card;
+      return (card) => compare(card, anchor) > 0;
+    },
+  };
 }
 
 // ── Paging ─────────────────────────────────────────────────────────────────────
@@ -349,7 +472,7 @@ export type Page<T> = {
   nextCursor: string | null;
 };
 
-type CursorPayload = { k: string; a: string; o: number };
+type CursorPayload = { k: string; a: string; o: number; p?: unknown };
 
 /** A short, stable key for a query, so a cursor cannot be replayed against another one. */
 export function queryKey(parts: unknown): string {
@@ -367,7 +490,7 @@ function decodeCursor(cursor: string): CursorPayload | null {
       return null;
     }
     if (!Number.isInteger(parsed.o) || parsed.o < 0) return null;
-    return { k: parsed.k, a: parsed.a, o: parsed.o };
+    return { k: parsed.k, a: parsed.a, o: parsed.o, ...(parsed.p !== undefined ? { p: parsed.p } : {}) };
   } catch {
     return null;
   }
@@ -377,19 +500,33 @@ function decodeCursor(cursor: string): CursorPayload | null {
  * One page of an already sorted list. A page ends at `limit` rows or at the
  * byte budget, whichever comes first, and always holds at least one row.
  *
- * The cursor names the last row returned. The next page starts after that row
- * wherever it now sits, so a card added or removed between two calls neither
- * repeats nor hides a row. If that row has left the list, the page starts at
- * the saved offset instead.
+ * With `position`, the cursor carries the sort fields of the last row returned
+ * and the next page is every row that sorts after that place. It works the
+ * same whether that row is still in the list, has left it (archived, moved,
+ * completed) or has moved somewhere else in it. So a caller can page through a
+ * list and archive or move each page as it goes without a card being skipped.
+ * The earlier version looked the row up by id and fell back to a row count
+ * when it was gone, which skipped a card for every one removed, and it resumed
+ * from the row's new place when it had moved, which skipped or repeated whole
+ * pages.
+ *
+ * What it cannot do: a card whose own sort fields change between two calls
+ * (it is moved, reordered or edited) is listed where it now sits, so it can
+ * turn up a second time on a later page, or not at all if it moved to a place
+ * already passed. Cards that were not changed are each listed exactly once.
+ *
+ * Without `position` (or for a cursor that carries none) the page starts after
+ * the row with the cursor's id, or at the saved row count if it has gone.
  */
-export function pageOf<T>(
-  sorted: { id: string }[],
+export function pageOf<T, R extends { id: string } = { id: string }>(
+  sorted: R[],
   opts: {
     limit: number;
     cursor?: string;
     key: string;
     budgetBytes: number;
     render: (index: number) => T;
+    position?: PagePosition<R>;
   }
 ): Page<T> | { error: string } {
   let start = 0;
@@ -399,8 +536,14 @@ export function pageOf<T>(
     if (payload.k !== opts.key) {
       return { error: "cursor belongs to a different query; repeat the same filters or drop the cursor" };
     }
-    const index = sorted.findIndex((row) => row.id === payload.a);
-    start = index >= 0 ? index + 1 : Math.min(payload.o, sorted.length);
+    const after = opts.position && payload.p !== undefined ? opts.position.after(payload.p) : null;
+    if (after) {
+      const next = sorted.findIndex(after);
+      start = next >= 0 ? next : sorted.length;
+    } else {
+      const index = sorted.findIndex((row) => row.id === payload.a);
+      start = index >= 0 ? index + 1 : Math.min(payload.o, sorted.length);
+    }
   }
 
   const items: T[] = [];
@@ -415,9 +558,15 @@ export function pageOf<T>(
     index += 1;
   }
 
+  const last = index > 0 ? sorted[index - 1] : undefined;
   const nextCursor =
-    index < sorted.length && items.length > 0
-      ? encodeCursor({ k: opts.key, a: sorted[index - 1]!.id, o: index })
+    index < sorted.length && items.length > 0 && last
+      ? encodeCursor({
+          k: opts.key,
+          a: last.id,
+          o: index,
+          ...(opts.position ? { p: opts.position.of(last) } : {}),
+        })
       : null;
   return { items, total: sorted.length, returned: items.length, nextCursor };
 }
@@ -478,9 +627,14 @@ export function withCardCompletions(metrics: MetricsState, cards: Card[], column
     if (!terminalIds.has(card.column) || typeof card.completedAt !== "string") continue;
     const completedAt = new Date(card.completedAt).getTime();
     if (Number.isNaN(completedAt)) continue;
-    const since = Math.min(completedAt, enteredDoneAt(card, terminalIds) ?? completedAt);
+    const entry = lastEntryToDone(card, terminalIds);
+    const since = Math.min(completedAt, entry.enteredAt ?? completedAt);
     const last = latestRecorded.get(card.id);
-    if (last !== undefined && last >= since - COMPLETION_MATCH_SLACK_MS) continue;
+    // The clock allowance must not reach back past a reopening. A card
+    // completed, reopened and completed again inside a minute has two
+    // completions, and the record of the first is not a record of the second.
+    const reopened = entry.reopenedAt !== null && last !== undefined && last < entry.reopenedAt;
+    if (last !== undefined && !reopened && last >= since - COMPLETION_MATCH_SLACK_MS) continue;
     extra.push(completionOf(card));
   }
   if (extra.length === 0) return { ...metrics, completedCards: recorded };
@@ -491,16 +645,33 @@ export function withCardCompletions(metrics: MetricsState, cards: Card[], column
   return { ...metrics, completedCards };
 }
 
-/** When the card last moved into a done column from somewhere that was not one. */
-function enteredDoneAt(card: Card, terminalIds: Set<string>): number | null {
+/**
+ * When the card last moved into a done column from somewhere that was not one,
+ * and, if it had been done before that, when it last left a done column.
+ */
+function lastEntryToDone(
+  card: Card,
+  terminalIds: Set<string>
+): { enteredAt: number | null; reopenedAt: number | null } {
   const history = Array.isArray(card.columnHistory) ? card.columnHistory : [];
+  const time = (value: string): number | null => {
+    const at = new Date(value).getTime();
+    return Number.isNaN(at) ? null : at;
+  };
   for (let i = history.length - 1; i >= 0; i -= 1) {
     const step = history[i]!;
     if (!terminalIds.has(step.to) || (step.from !== null && terminalIds.has(step.from))) continue;
-    const at = new Date(step.at).getTime();
-    return Number.isNaN(at) ? null : at;
+    let reopenedAt: number | null = null;
+    for (let j = i - 1; j >= 0; j -= 1) {
+      const earlier = history[j]!;
+      if (earlier.from !== null && terminalIds.has(earlier.from) && !terminalIds.has(earlier.to)) {
+        reopenedAt = time(earlier.at);
+        break;
+      }
+    }
+    return { enteredAt: time(step.at), reopenedAt };
   }
-  return null;
+  return { enteredAt: null, reopenedAt: null };
 }
 
 /** The same lead and cycle time sums as recordCompletedCard in src/app/metrics.ts. */
