@@ -10,7 +10,7 @@
  *     run has stopped reporting, the steps that run recorded.
  *   - Before each change the run writes what it is about to do (a write-ahead journal),
  *     with a copy of the fields it will change. That write only succeeds while the run
- *     still holds its claim, so a run that was taken for dead cannot make further changes.
+ *     still holds its claim, so a run that was taken for dead cannot start another change.
  *   - Undo reads the journal. The browser sends only the run id, so it cannot ask for
  *     anything the run did not do.
  *
@@ -20,6 +20,7 @@
  * another server instance, or arrives after a restart, does not find the run.
  */
 
+import { randomUUID } from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
 import type { BoardData } from "./board.js";
 
@@ -84,11 +85,12 @@ export type ClaimResult =
   | { outcome: "running" }
   /** The same id was used for a different instruction. */
   | { outcome: "mismatch" }
-  /** The earlier run stopped reporting. It can change nothing more; this is what it recorded. */
+  /** The earlier run stopped reporting. It can start no new change; this is what it recorded. */
   | { outcome: "interrupted"; journal: JournalEntry[] };
 
 export type BeginUndoResult =
-  | { outcome: "claimed"; journal: JournalEntry[] }
+  /** `token` names this claim. Only its holder can finish or release the undo. */
+  | { outcome: "claimed"; journal: JournalEntry[]; token: string }
   | { outcome: "replay"; result: unknown }
   | { outcome: "not_found" }
   | { outcome: "run_active" }
@@ -106,13 +108,16 @@ export interface AgentRunStore {
    */
   abandon(userId: string, runId: string): Promise<boolean>;
   beginUndo(userId: string, runId: string): Promise<BeginUndoResult>;
-  /** Store what the undo did. After this, another undo of the run gets that result again. */
-  finishUndo(userId: string, runId: string, result: unknown): Promise<boolean>;
+  /**
+   * Store what the undo did. After this, another undo of the run gets that result again.
+   * False means `token` no longer holds the undo: it went stale and another one took over.
+   */
+  finishUndo(userId: string, runId: string, token: string, result: unknown): Promise<boolean>;
   /**
    * Give up an undo that did not finish the job, storing nothing, so it can be started
-   * again at once. False means no undo of this run was in progress.
+   * again at once. False means `token` does not hold the undo.
    */
-  releaseUndo(userId: string, runId: string): Promise<boolean>;
+  releaseUndo(userId: string, runId: string, token: string): Promise<boolean>;
 }
 
 /** A run with no journal entry for this long is taken to be over. A live run writes far more often. */
@@ -133,6 +138,7 @@ type MemoryRun = {
   undoStatus: "running" | "done" | null;
   undoResult: unknown;
   undoStartedAt: number;
+  undoToken: string | null;
   createdAt: number;
   heartbeatAt: number;
 };
@@ -176,7 +182,7 @@ export class MemoryRunStore implements AgentRunStore {
       }
       this.runs.set(key, {
         instructionHash, status: "running", journal: [], reply: null,
-        undoStatus: null, undoResult: null, undoStartedAt: 0, createdAt: now, heartbeatAt: now,
+        undoStatus: null, undoResult: null, undoStartedAt: 0, undoToken: null, createdAt: now, heartbeatAt: now,
       });
       return { outcome: "claimed" };
     }
@@ -226,20 +232,21 @@ export class MemoryRunStore implements AgentRunStore {
     if (run.undoStatus === "running" && now - run.undoStartedAt < UNDO_STALE_SECONDS * 1000) return { outcome: "undo_active" };
     run.undoStatus = "running";
     run.undoStartedAt = now;
-    return { outcome: "claimed", journal: [...run.journal] };
+    run.undoToken = randomUUID();
+    return { outcome: "claimed", journal: [...run.journal], token: run.undoToken };
   }
 
-  async finishUndo(userId: string, runId: string, result: unknown): Promise<boolean> {
+  async finishUndo(userId: string, runId: string, token: string, result: unknown): Promise<boolean> {
     const run = this.runs.get(this.key(userId, runId));
-    if (!run || run.undoStatus !== "running") return false;
+    if (!run || run.undoStatus !== "running" || run.undoToken !== token) return false;
     run.undoStatus = "done";
     run.undoResult = result;
     return true;
   }
 
-  async releaseUndo(userId: string, runId: string): Promise<boolean> {
+  async releaseUndo(userId: string, runId: string, token: string): Promise<boolean> {
     const run = this.runs.get(this.key(userId, runId));
-    if (!run || run.undoStatus !== "running") return false;
+    if (!run || run.undoStatus !== "running" || run.undoToken !== token) return false;
     run.undoStatus = null;
     run.undoStartedAt = 0;
     return true;
@@ -357,21 +364,26 @@ export class DurableRunStore implements AgentRunStore {
     const data = await this.call("fb_agent_run_begin_undo", {
       p_user: userId, p_run: runId, p_stale_seconds: RUN_STALE_SECONDS, p_undo_stale_seconds: UNDO_STALE_SECONDS,
     });
-    if (data === MISSING || !isRecord(data)) return { outcome: "not_found" };
-    if (data.outcome === "claimed" && Array.isArray(data.journal)) return { outcome: "claimed", journal: data.journal as JournalEntry[] };
-    if (data.outcome === "replay") return { outcome: "replay", result: data.result };
-    if (data.outcome === "run_active" || data.outcome === "undo_active") return { outcome: data.outcome };
-    return { outcome: "not_found" };
+    if (data === MISSING) return { outcome: "not_found" };
+    if (isRecord(data)) {
+      if (data.outcome === "claimed" && Array.isArray(data.journal) && typeof data.token === "string") {
+        return { outcome: "claimed", journal: data.journal as JournalEntry[], token: data.token };
+      }
+      if (data.outcome === "replay") return { outcome: "replay", result: data.result };
+      if (data.outcome === "run_active" || data.outcome === "undo_active" || data.outcome === "not_found") return { outcome: data.outcome };
+    }
+    // As in claim: a different version of the function. Saying "nothing to undo" would be a guess.
+    throw new RunStoreError("fb_agent_run_begin_undo returned an unexpected answer");
   }
 
-  async finishUndo(userId: string, runId: string, result: unknown): Promise<boolean> {
-    if (this.memory.has(userId, runId)) return this.memory.finishUndo(userId, runId, result);
-    return this.flag("fb_agent_run_finish_undo", userId, runId, { p_result: result });
+  async finishUndo(userId: string, runId: string, token: string, result: unknown): Promise<boolean> {
+    if (this.memory.has(userId, runId)) return this.memory.finishUndo(userId, runId, token, result);
+    return this.flag("fb_agent_run_finish_undo", userId, runId, { p_token: token, p_result: result });
   }
 
-  async releaseUndo(userId: string, runId: string): Promise<boolean> {
-    if (this.memory.has(userId, runId)) return this.memory.releaseUndo(userId, runId);
-    return this.flag("fb_agent_run_release_undo", userId, runId, {});
+  async releaseUndo(userId: string, runId: string, token: string): Promise<boolean> {
+    if (this.memory.has(userId, runId)) return this.memory.releaseUndo(userId, runId, token);
+    return this.flag("fb_agent_run_release_undo", userId, runId, { p_token: token });
   }
 }
 
@@ -472,7 +484,12 @@ export function planUndo(journal: JournalEntry[]): UndoPlan {
       }
 
       const before = intent.targets.find((target) => target.cardId === card.cardId)?.before ?? null;
-      if (!before || card.versionAfter !== before.version + 1 || (existing && existing.expectedVersion !== before.version)) {
+      if (!before) {
+        // The card could not be read before the step, so there is nothing to put back. No one else need have touched it.
+        breakChain(card.cardId, card.title, "unknown");
+        continue;
+      }
+      if (card.versionAfter !== before.version + 1 || (existing && existing.expectedVersion !== before.version)) {
         breakChain(card.cardId, card.title, "changed");
         continue;
       }

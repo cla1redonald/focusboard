@@ -96,6 +96,43 @@ describe("consumeAiCall when the database cannot count", () => {
     expect(nextDay).toMatchObject({ allowed: true, used: 1 });
   });
 
+  it("still counts the calls let through during an outage once the database answers again", async () => {
+    const down = () => Promise.reject(new Error("network down"));
+    // Both of today's requests are let through in memory. The database knows of neither.
+    expect((await consumeAiCall("user-1", { rpc: down, now: NOON, env })).allowed).toBe(true);
+    expect((await consumeAiCall("user-1", { rpc: down, now: NOON, env })).allowed).toBe(true);
+    const back = () => Promise.resolve({ data: [{ allowed: true, used: 1 }], error: null });
+    expect(await consumeAiCall("user-1", { rpc: back, now: NOON, env })).toMatchObject({ allowed: false, used: 2, durable: true });
+    // Nobody else is affected, and the next day starts clean.
+    expect((await consumeAiCall("user-2", { rpc: back, now: NOON, env })).allowed).toBe(true);
+    const nextDay = () => new Date("2026-03-11T00:00:01.000Z");
+    expect(await consumeAiCall("user-1", { rpc: back, now: nextDay, env })).toMatchObject({ allowed: true, used: 1 });
+  });
+
+  it("does not lose the new day's count when an answer from before midnight arrives late", async () => {
+    const down = () => Promise.reject(new Error("network down"));
+    let clock = new Date("2026-03-10T23:59:59.000Z");
+    const now = () => clock;
+    let answer: (value: { data: unknown; error: null }) => void = () => {};
+    const slow = consumeAiCall("user-1", { rpc: () => new Promise((resolve) => { answer = resolve; }), now, env });
+    clock = new Date("2026-03-11T00:00:01.000Z");
+    expect((await consumeAiCall("user-1", { rpc: down, now, env })).allowed).toBe(true);
+    expect((await consumeAiCall("user-1", { rpc: down, now, env })).allowed).toBe(true);
+    answer({ data: [{ allowed: true, used: 1 }], error: null });
+    await slow;
+    expect((await consumeAiCall("user-1", { rpc: down, now, env })).allowed).toBe(false);
+  });
+
+  it("counts a call whose database request fails after midnight against the new day", async () => {
+    let clock = new Date("2026-03-10T23:59:59.000Z");
+    const now = () => clock;
+    const failsLate = async () => { clock = new Date("2026-03-11T00:00:01.000Z"); throw new Error("timeout"); };
+    const decision = await consumeAiCall("user-1", { rpc: failsLate, now, env });
+    expect(decision).toMatchObject({ allowed: true, used: 1, resetAt: "2026-03-12T00:00:00.000Z" });
+    const down = () => Promise.reject(new Error("network down"));
+    expect((await consumeAiCall("user-1", { rpc: down, now, env })).used).toBe(2);
+  });
+
   it("counts each user separately", async () => {
     const rpc = () => Promise.resolve(missingFunction);
     await consumeAiCall("user-1", { rpc, now: NOON, env });

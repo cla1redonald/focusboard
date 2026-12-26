@@ -321,7 +321,7 @@ describe("ai/parse-card", () => {
     const reply = await call(parseCard, {
       input: "call the plumber",
       availableColumns: [{ id: longId, title: "Long" }, { id: "todo", title: "To Do" }],
-      availableTags: [{ id: longId }, { id: "high", name: "High" }],
+      availableTags: [{ id: longId, name: "Long" }, { id: "high", name: "High" }],
     });
     expect(reply.body.card).toEqual({ title: "Call the plumber", tags: ["high"] });
     const prompt = create.mock.calls[0][0].messages[0].content as string;
@@ -386,6 +386,14 @@ describe("ai/daily-focus", () => {
     const reply = await call(dailyFocus, { cards });
     expect(reply.status).toBe(502);
     expect(reply.body).not.toHaveProperty("suggestions");
+  });
+
+  it("does not pass off an empty answer as a clear board: the panel would say there is nothing to do", async () => {
+    create.mockResolvedValue(answer({ suggestions: [], insight: null }));
+    expect((await call(dailyFocus, { cards })).status).toBe(502);
+    // An empty list that comes with a reason is an answer.
+    create.mockResolvedValue(answer({ suggestions: [], insight: "Everything is waiting on someone else." }));
+    expect((await call(dailyFocus, { cards })).body).toEqual({ success: true, suggestions: [], insight: "Everything is waiting on someone else." });
   });
 
   it("does not offer a card whose id is too long, and never returns a cut id", async () => {

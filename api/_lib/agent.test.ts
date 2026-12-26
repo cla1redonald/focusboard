@@ -416,7 +416,7 @@ describe("runBoardAgent: large columns", () => {
         .flatMap((m) => (m.role === "user" && Array.isArray(m.content) ? m.content : []))
         .find((block) => block.type === "tool_result") as { is_error?: boolean; content: string };
       expect(toModel, tool).toMatchObject({ type: "tool_result", is_error: true });
-      const fixed = tool === "list_cards" ? "ERROR: The board could not be read." : "ERROR: The change could not be made.";
+      const fixed = tool === "list_cards" ? "ERROR: The board could not be read." : "ERROR: The change could not be confirmed.";
       expect(JSON.parse(toModel.content).error).toBe(fixed);
       if (tool !== "list_cards") expect(result.steps).toEqual([{ tool, args: input, ok: false, error: fixed }]);
       expect(JSON.stringify(result) + JSON.stringify(create.mock.calls[1][0].messages)).not.toMatch(/ECONNREFUSED|db\.internal|fb_service|<html>|is not a function|Unexpected token/);
@@ -698,6 +698,18 @@ describe("runBoardAgent: how a run ends", () => {
     expect((app as { fetch: ReturnType<typeof vi.fn> }).fetch).not.toHaveBeenCalled();
   });
 
+  it("starts no read after the cut-off either: no model call would follow to use it", async () => {
+    let clock = 0;
+    const loadBoardFn = vi.fn(async () => null);
+    const create = vi.fn(async () => {
+      clock += 81_000;
+      return asst([toolUse("t", "list_cards", {})], "tool_use");
+    });
+    const result = await run(create as never, { now: () => clock, loadBoardFn });
+    expect(loadBoardFn).not.toHaveBeenCalled();
+    expect(result.outcome).toBe("out_of_time");
+  });
+
   it("starts no change when reading the card or writing the journal ran past the cut-off", async () => {
     let clock = 0;
     const app = fakeApp();
@@ -902,6 +914,15 @@ describe("runBoardAgent: the journal", () => {
     expect(journal).toHaveBeenCalledTimes(2);
     expect(result.steps.map((step) => step.ok)).toEqual([false, false]);
     expect(result.outcome).toBe("done");
+  });
+
+  it("does not say nothing was changed when a change may have been made and the model wrote no reply", async () => {
+    const app = fakeApp(() => new Response(JSON.stringify({ ok: false, error: { code: "INTERNAL", message: "Internal server error" } }), { status: 500 }));
+    const create = vi.fn()
+      .mockResolvedValueOnce(asst([toolUse("t1", "add_card", { title: "Book the venue" })], "tool_use"))
+      .mockResolvedValueOnce(asst([], "end_turn"));
+    const result = await run(create, { app });
+    expect(result.summary).toBe("A change may have been made. Check the board before trying again.");
   });
 
   it("does not add that note when the change was refused before any write", async () => {

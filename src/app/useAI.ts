@@ -461,6 +461,7 @@ export function useAI({ availableTags = [], availableColumns = [] }: UseAIOption
         const subtasks = isRecord(answer) && Array.isArray(answer.subtasks)
           ? answer.subtasks.filter(isSubtask)
           : [];
+        if (subtasks.length === 0) throw new AiRequestError("The assistant did not return a usable answer. Try again.");
         const suggestion = isRecord(answer) && typeof answer.suggestion === "string"
           ? answer.suggestion
           : undefined;

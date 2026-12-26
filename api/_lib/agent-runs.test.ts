@@ -18,6 +18,7 @@ import {
   resultFromJournal,
   sameJson,
   undoRun,
+  type AgentRunStore,
   type CardBefore,
   type JournalEntry,
   type MutateOutcome,
@@ -36,6 +37,14 @@ const intent = (seq: number, tool: string, targets: { cardId: string; before: Ca
 const outcome = (seq: number, cards: StepCard[], ok = true): JournalEntry => ({ type: "outcome", seq, ok, cards });
 const card = (cardId: string, kind: StepCard["kind"], versionAfter: number | null, over: Partial<StepCard> = {}): StepCard =>
   ({ cardId, title: `Card ${cardId}`, kind, applied: "yes", versionAfter, ...over });
+
+/** Start an undo that must be granted, and return the token that names this claim of it. */
+async function claimUndo(store: AgentRunStore, runId = "run-00000001"): Promise<string> {
+  const begin = await store.beginUndo("u1", runId);
+  if (begin.outcome !== "claimed") throw new Error(`expected the undo to be granted, got ${begin.outcome}`);
+  expect(begin.token).toMatch(/^.{8,}$/);
+  return begin.token;
+}
 
 describe("MemoryRunStore", () => {
   let clock: number;
@@ -109,7 +118,7 @@ describe("MemoryRunStore", () => {
     await store.claim("u1", "run-active", "h");
     await store.claim("u1", "run-undoing", "h");
     await store.finish("u1", "run-undoing", REPLY);
-    await store.beginUndo("u1", "run-undoing");
+    const undoing = await claimUndo(store, "run-undoing");
     await store.claim("u1", "run-finished", "h");
     await store.finish("u1", "run-finished", REPLY);
     for (let i = 0; i < MEMORY_MAX_RUNS; i++) {
@@ -119,7 +128,7 @@ describe("MemoryRunStore", () => {
     // A retry of the active run is still told it is running, not handed a fresh claim.
     expect(await store.claim("u1", "run-active", "h")).toEqual({ outcome: "running" });
     expect(await store.append("u1", "run-active", intent(1, "add_card"))).toBe(true);
-    expect(await store.finishUndo("u1", "run-undoing", { summary: "done" })).toBe(true);
+    expect(await store.finishUndo("u1", "run-undoing", undoing, { summary: "done" })).toBe(true);
     // The finished one was the oldest that could go, and it went.
     expect(store.has("u1", "run-finished")).toBe(false);
   });
@@ -152,6 +161,19 @@ describe("MemoryRunStore", () => {
     expect(cleanUp).toContain("created_at < now() - make_interval(days => p_retention_days)");
     // "is distinct from" and not "<>": undo_status is null on a run nobody has undone.
     expect(cleanUp).toContain("and (undo_status is distinct from 'running' or undo_started_at <= now() - make_interval(secs => p_stale_seconds))");
+  });
+
+  it("checks the undo's claim token in the migration, and replaces the versions that did not", () => {
+    // Reads the SQL as text: no test database runs it.
+    const sql = readFileSync(new URL("../../supabase/migrations/20261225120000_ai_usage_and_agent_runs.sql", import.meta.url), "utf8")
+      .replace(/--.*$/gm, "").replace(/\s+/g, " ").toLowerCase();
+    for (const name of ["finish_undo", "release_undo"]) {
+      const start = sql.indexOf(`create or replace function public.fb_agent_run_${name}(`);
+      expect(sql.slice(start, sql.indexOf("$$;", start))).toContain("and undo_status = 'running' and undo_token = p_token;");
+    }
+    expect(sql).toContain("drop function if exists public.fb_agent_run_finish_undo(uuid, text, jsonb);");
+    expect(sql).toContain("drop function if exists public.fb_agent_run_release_undo(uuid, text);");
+    expect(sql).toContain("add column if not exists undo_token uuid;");
   });
 
   it("leaves the migration's functions callable, and keeps callers out at the tables", () => {
@@ -188,10 +210,12 @@ describe("MemoryRunStore", () => {
 
     it("hands the journal to one undo at a time, then replays what that undo reported", async () => {
       await store.finish("u1", "run-00000001", REPLY);
-      expect(await store.beginUndo("u1", "run-00000001")).toEqual({ outcome: "claimed", journal: entries });
+      const begin = await store.beginUndo("u1", "run-00000001");
+      expect(begin).toEqual({ outcome: "claimed", journal: entries, token: expect.any(String) });
+      const token = (begin as { token: string }).token;
       expect(await store.beginUndo("u1", "run-00000001")).toEqual({ outcome: "undo_active" });
-      expect(await store.finishUndo("u1", "run-00000001", { summary: "Undid 1." })).toBe(true);
-      expect(await store.finishUndo("u1", "run-00000001", { summary: "again" })).toBe(false);
+      expect(await store.finishUndo("u1", "run-00000001", token, { summary: "Undid 1." })).toBe(true);
+      expect(await store.finishUndo("u1", "run-00000001", token, { summary: "again" })).toBe(false);
       expect(await store.beginUndo("u1", "run-00000001")).toEqual({ outcome: "replay", result: { summary: "Undid 1." } });
     });
 
@@ -202,6 +226,20 @@ describe("MemoryRunStore", () => {
       expect((await store.beginUndo("u1", "run-00000001")).outcome).toBe("claimed");
     });
 
+    it("lets only the current claimant finish or release: an undo that was taken over changes nothing", async () => {
+      await store.finish("u1", "run-00000001", REPLY);
+      const first = await claimUndo(store);
+      clock += (UNDO_STALE_SECONDS + 1) * 1000;
+      const second = await claimUndo(store);
+      expect(second).not.toBe(first);
+      // The first undo wakes up. It must not close or free the second one's claim.
+      expect(await store.finishUndo("u1", "run-00000001", first, { summary: "half done" })).toBe(false);
+      expect(await store.releaseUndo("u1", "run-00000001", first)).toBe(false);
+      expect(await store.beginUndo("u1", "run-00000001")).toEqual({ outcome: "undo_active" });
+      expect(await store.finishUndo("u1", "run-00000001", second, { summary: "all back" })).toBe(true);
+      expect(await store.beginUndo("u1", "run-00000001")).toEqual({ outcome: "replay", result: { summary: "all back" } });
+    });
+
     it("closes a run that stopped reporting before undoing it, so the run cannot write during the undo", async () => {
       clock += (RUN_STALE_SECONDS + 1) * 1000;
       expect((await store.beginUndo("u1", "run-00000001")).outcome).toBe("claimed");
@@ -210,20 +248,19 @@ describe("MemoryRunStore", () => {
 
     it("lets an undo that gave up its claim be started again at once, with nothing stored", async () => {
       await store.finish("u1", "run-00000001", REPLY);
-      expect((await store.beginUndo("u1", "run-00000001")).outcome).toBe("claimed");
-      expect(await store.releaseUndo("u1", "run-00000001")).toBe(true);
+      expect(await store.releaseUndo("u1", "run-00000001", await claimUndo(store))).toBe(true);
       // No waiting for the claim to go stale, and no stored result to replay.
-      expect(await store.beginUndo("u1", "run-00000001")).toEqual({ outcome: "claimed", journal: entries });
+      expect(await store.beginUndo("u1", "run-00000001")).toEqual({ outcome: "claimed", journal: entries, token: expect.any(String) });
     });
 
     it("does not reopen an undo that finished, or release one that was never started", async () => {
       await store.finish("u1", "run-00000001", REPLY);
-      expect(await store.releaseUndo("u1", "run-00000001")).toBe(false);
-      await store.beginUndo("u1", "run-00000001");
-      await store.finishUndo("u1", "run-00000001", { summary: "Undid 1." });
-      expect(await store.releaseUndo("u1", "run-00000001")).toBe(false);
+      expect(await store.releaseUndo("u1", "run-00000001", "never-started")).toBe(false);
+      const token = await claimUndo(store);
+      expect(await store.releaseUndo("u2", "run-00000001", token)).toBe(false);
+      await store.finishUndo("u1", "run-00000001", token, { summary: "Undid 1." });
+      expect(await store.releaseUndo("u1", "run-00000001", token)).toBe(false);
       expect(await store.beginUndo("u1", "run-00000001")).toEqual({ outcome: "replay", result: { summary: "Undid 1." } });
-      expect(await store.releaseUndo("u2", "run-00000001")).toBe(false);
     });
   });
 
@@ -269,8 +306,8 @@ function fakeDatabase() {
     if (fn === "fb_agent_run_append") return { data: await shared.append(user, run, args.p_entry as JournalEntry), error: null };
     if (fn === "fb_agent_run_finish") return { data: await shared.finish(user, run, args.p_reply as never), error: null };
     if (fn === "fb_agent_run_begin_undo") return { data: await shared.beginUndo(user, run), error: null };
-    if (fn === "fb_agent_run_finish_undo") return { data: await shared.finishUndo(user, run, args.p_result), error: null };
-    if (fn === "fb_agent_run_release_undo") return { data: await shared.releaseUndo(user, run), error: null };
+    if (fn === "fb_agent_run_finish_undo") return { data: await shared.finishUndo(user, run, args.p_token as string, args.p_result), error: null };
+    if (fn === "fb_agent_run_release_undo") return { data: await shared.releaseUndo(user, run, args.p_token as string), error: null };
     if (fn === "fb_agent_run_abandon") return { data: await shared.abandon(user, run), error: null };
     return { data: null, error: { code: "PGRST202", message: "no such function" } };
   };
@@ -301,9 +338,10 @@ describe("DurableRunStore", () => {
     const instanceB = new DurableRunStore(db.rpc);
     await instanceA.claim("u1", "run-00000001", "h");
     await instanceA.finish("u1", "run-00000001", REPLY);
-    expect((await instanceA.beginUndo("u1", "run-00000001")).outcome).toBe("claimed");
-    expect(await instanceA.releaseUndo("u1", "run-00000001")).toBe(true);
-    expect((await instanceB.beginUndo("u1", "run-00000001")).outcome).toBe("claimed");
+    expect(await instanceA.releaseUndo("u1", "run-00000001", await claimUndo(instanceA))).toBe(true);
+    const result = { ok: true, restored: 1 };
+    expect(await instanceB.finishUndo("u1", "run-00000001", await claimUndo(instanceB), result)).toBe(true);
+    expect(await instanceA.beginUndo("u1", "run-00000001")).toMatchObject({ outcome: "replay", result });
 
     await instanceA.claim("u1", "run-00000002", "h");
     expect(await instanceA.abandon("u1", "run-00000002")).toBe(true);
@@ -316,12 +354,18 @@ describe("DurableRunStore", () => {
     const store = new DurableRunStore(async () => null);
     await store.claim("u1", "run-00000001", "h");
     await store.finish("u1", "run-00000001", REPLY);
-    await store.beginUndo("u1", "run-00000001");
-    expect(await store.releaseUndo("u1", "run-00000001")).toBe(true);
+    expect(await store.releaseUndo("u1", "run-00000001", await claimUndo(store))).toBe(true);
     expect((await store.beginUndo("u1", "run-00000001")).outcome).toBe("claimed");
     await store.claim("u1", "run-00000002", "h");
     expect(await store.abandon("u1", "run-00000002")).toBe(true);
     expect(await store.claim("u1", "run-00000002", "h")).toEqual({ outcome: "claimed" });
+  });
+
+  it("refuses an undo answer it cannot read, instead of saying there is nothing to undo", async () => {
+    for (const data of [{ outcome: "claimed", journal: [] }, { outcome: "new_word" }, null]) {
+      const store = new DurableRunStore(async () => ({ data, error: null }));
+      await expect(store.beginUndo("u1", "run-00000001")).rejects.toThrow(RunStoreError);
+    }
   });
 
   it.each([
@@ -471,7 +515,7 @@ describe("planUndo", () => {
   });
 
   it.each([
-    ["the card could not be read before the step", [intent(1, "move_card", [{ cardId: "a", before: null }]), outcome(1, [card("a", "moved", 5)])], "changed"],
+    ["the card could not be read before the step", [intent(1, "move_card", [{ cardId: "a", before: null }]), outcome(1, [card("a", "moved", 5)])], "unknown"],
     ["something else wrote between the copy and the step", [intent(1, "move_card", [{ cardId: "a", before: before(4, "todo") }]), outcome(1, [card("a", "moved", 6)])], "changed"],
     ["the API reported no version", [intent(1, "move_card", [{ cardId: "a", before: before(4, "todo") }]), outcome(1, [card("a", "moved", null)])], "unknown"],
     ["the step's result is unknown", [intent(1, "move_card", [{ cardId: "a", before: before(4, "todo") }]), outcome(1, [card("a", "moved", null, { applied: "unknown" })], false)], "unknown"],
@@ -533,13 +577,13 @@ describe("sameJson", () => {
 describe("undoRun", () => {
   type Row = { card: Record<string, unknown>; version: number };
   function boardWith(rows: Row[], columns = ["todo", "doing", "done"]) {
-    const loadBoardFn = vi.fn(async (_userId: string) => ({
+    const loadBoardFn = vi.fn<UndoDeps["loadBoardFn"]>(async () => ({
       state: {},
       cards: rows.map((r) => r.card),
       columns: columns.map((id, order) => ({ id, title: id, order, isTerminal: id === "done" })),
       versions: new Map(rows.map((r) => [r.card.id as string, r.version])),
     }) as never);
-    const mutate = vi.fn(async (..._args: Parameters<UndoDeps["mutate"]>): Promise<MutateOutcome> => "ok");
+    const mutate = vi.fn<UndoDeps["mutate"]>(async () => "ok" satisfies MutateOutcome);
     return { loadBoardFn, mutate, now: () => new Date("2026-03-10T12:00:00.000Z") };
   }
 

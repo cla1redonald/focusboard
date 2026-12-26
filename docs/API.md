@@ -360,14 +360,14 @@ Returns `{ summary, steps, stoppedAtCap, outcome, changes, runId, undoable }`:
 | Finished, with any result | The same status and body again, with the header `Idempotent-Replayed: true`. No model call, nothing counted against the daily limit |
 | Refused by the daily limit (429) | Nothing was stored, so the retry is judged afresh: 429 with a current `Retry-After` while the limit stands, a normal run once it has reset |
 | Still running | `409 ALREADY_ACTIVE` with `Retry-After: 5`. Nothing is started |
-| Stopped reporting for 2 minutes | `200` with `outcome: "interrupted"`, built from the steps it recorded. The first run is closed at that moment and can make no further change |
+| Stopped reporting for 2 minutes | `200` with `outcome: "interrupted"`, built from the steps it recorded. The first run is closed at that moment and can start no further change |
 | Same key, different instruction | `422 VALIDATION` |
 
-A run writes down each change before making it, and that write is only accepted while the run still holds its claim. So a run that was taken for dead cannot change a card afterwards. A step whose result was never recorded is reported as not confirmed, because it may or may not have happened.
+A run writes down each change before making it, and that write is only accepted while the run still holds its claim. So a run that was taken for dead cannot start another change. A step whose result was never recorded is reported as not confirmed, because it may or may not have happened.
 
 The key is claimed before the server checks that AI is set up, so a retry of a finished run gets its stored reply even if the model key has been removed since. A request refused because AI is not set up keeps no claim, as with the daily limit.
 
-Inside a run, three more rules apply. The time limit is checked again after each change has been written down and before it is made, and a change that would start too late is recorded as not made (`outcome: "out_of_time"`). A change whose result is unknown is reported to the model as possibly made, and the same call is not run a second time in that run. And if the server itself fails after the run has changed something, the answer is still a `200` built from the journal, with the `runId`, so the changes are listed and can be undone.
+Inside a run, three more rules apply. No tool call, a read included, starts after the time limit. For a change the limit is checked again after each change has been written down and before it is made, and a change that would start too late is recorded as not made (`outcome: "out_of_time"`). A change whose result is unknown is reported to the model as possibly made, and the same call is not run a second time in that run. And if the server itself fails after the run has changed something, the answer is still a `200` built from the journal, with the `runId`, so the changes are listed and can be undone.
 
 Without a key the route behaves as it always did: every request is a new run.
 
@@ -394,9 +394,9 @@ What a repeated call gets:
 | Finished with nothing `failed` | The same result again, with `Idempotent-Replayed: true`. Nothing is written |
 | Finished with a `failed` card, or stopped with `503` | A new pass, at once |
 | Still running | `409 ALREADY_ACTIVE` with `Retry-After` |
-| Stopped without reporting (the server died part way) | A new pass once 30 seconds have gone by |
+| Stopped without reporting (the server died part way) | A new pass once 30 seconds have gone by. If the earlier one wakes up after that, it can no longer store its result or release the undo |
 
-Errors: `400 VALIDATION` (no `runId`), `403 INSUFFICIENT_SCOPE`, `404 NOT_FOUND` (no such run for this user; records are kept for 7 days), `409 ALREADY_ACTIVE` (the run, or an undo of it, is still going), `503 INTERNAL` (the undo could not finish, for example the board could not be read; try again).
+Errors: `400 VALIDATION` (no `runId`), `403 INSUFFICIENT_SCOPE`, `404 NOT_FOUND` (no such run for this user; records are kept for 7 days), `409 ALREADY_ACTIVE` (the run, or an undo of it, is still going), `503 INTERNAL` (the undo could not finish, for example the board could not be read, or the run store gave an answer the server does not recognise; try again).
 
 ---
 
@@ -513,7 +513,7 @@ Five standalone Vercel functions backing the web app's AI helpers. They are **no
 - **Model:** one Messages API call to Claude Haiku 5.5 (`claude-haiku-5-5`, effort `low`, 4096 output tokens including thinking, at most two attempts of 20 seconds each). Every request that reaches the model is billable.
 - **Structured output:** the call asks for JSON that matches a fixed schema (`output_config.format` with `type: "json_schema"`). The server reads the answer from the reply's last text block, chosen by type, and only when the reply finished normally. It then checks the JSON against the request: card ids, tags, columns and dates that were not in the request are dropped. There is no made-up fallback: if the model gives no usable answer the endpoint says so.
 - **Untrusted text:** card titles, notes and typed input are wrapped in tags in the prompt, and the system prompt says to treat them as data, not instructions.
-- **Daily limit:** each call that reaches the model counts once against the caller's daily AI limit, shared with the command bar. The limit is `AI_DAILY_CALL_LIMIT` (default 100, per user, per UTC day; `0` switches these endpoints and the command bar off; a value that is not a whole number falls back to the default). Capture extraction (`POST /api/capture/process`, which also calls the model) is not counted and `0` does not stop it. Its only limit is the capture rate limit of 30 captures per user per 60 seconds. It is counted in Postgres (`fb_ai_consume`, see [SUPABASE.md](./SUPABASE.md)). If that function is missing or the database cannot be reached, the limit is still enforced, but in memory per server instance, which is looser. An instance that has had an answer from the database carries on from that count, not from zero. Calls counted in memory are not written back when the database returns.
+- **Daily limit:** each call that reaches the model counts once against the caller's daily AI limit, shared with the command bar. The limit is `AI_DAILY_CALL_LIMIT` (default 100, per user, per UTC day; `0` switches these endpoints and the command bar off; a value that is not a whole number falls back to the default). Capture extraction (`POST /api/capture/process`, which also calls the model) is not counted and `0` does not stop it. Its only limit is the capture rate limit of 30 captures per user per 60 seconds. It is counted in Postgres (`fb_ai_consume`, see [SUPABASE.md](./SUPABASE.md)). If that function is missing or the database cannot be reached, the limit is still enforced, but in memory per server instance, which is looser. An instance that has had an answer from the database carries on from that count, not from zero. Calls counted in memory are not written back when the database returns, but the instance that let them through keeps adding them to the database's count until midnight UTC.
 - **Request id:** every response has an `X-Request-Id` header, and every failure body has the same value as `requestId`. The detail of a failure is written to the server log under that id and is never sent to the browser.
 
 **Failures (all five):**
@@ -538,7 +538,7 @@ Break a task into ordered, actionable subtasks. Body: `{ title* (required), note
 
 #### `POST /api/ai/daily-focus`
 
-Pick up to 5 cards to focus on today. Body: `{ cards*: CardInput[], completedToday?, avgCycleTime?, wipLimit? }`. Blocked and done cards are filtered out first, and at most 150 cards are sent to the model. On a bigger board the 150 are chosen in this order: due today or overdue, then marked urgent, then in progress, then with a later due date, then the rest in board order. A card whose id is longer than 100 characters is not offered. Returns `{ success, suggestions: [{ cardId, reason, priority: 1|2|3 }], insight? }`. A suggestion for a card id that was not in the request is dropped. An empty board gets a fixed insight with no model call and nothing counted against the daily limit.
+Pick up to 5 cards to focus on today. Body: `{ cards*: CardInput[], completedToday?, avgCycleTime?, wipLimit? }`. Blocked and done cards are filtered out first, and at most 150 cards are sent to the model. On a bigger board the 150 are chosen in this order: due today or overdue, then marked urgent, then in progress, then with a later due date, then the rest in board order. A card whose id is longer than 100 characters is not offered. Returns `{ success, suggestions: [{ cardId, reason, priority: 1|2|3 }], insight? }`. A suggestion for a card id that was not in the request is dropped. No usable suggestion and no insight is `502 AI_NO_RESULT`, not an empty list. An empty board gets a fixed insight with no model call and nothing counted against the daily limit.
 
 #### `POST /api/ai/parse-card`
 

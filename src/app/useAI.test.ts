@@ -266,6 +266,17 @@ describe("the single-shot endpoints: reading a failure", () => {
     expect(result.current.error).toBe("The assistant could not complete this request. (ref req_aaaaaaaaaaaaaaaa)");
   });
 
+  it("treats a breakdown with no usable subtask as a failure, not as an empty success", async () => {
+    const { result } = renderHook(() => useAI());
+    answers.push(json(200, { success: true, subtasks: [{ text: 7 }] }));
+    let out: unknown;
+    await act(async () => {
+      out = await result.current.breakdownTask("Plan the launch");
+    });
+    expect(out).toBeNull();
+    expect(result.current.error).toBe("The assistant did not return a usable answer. Try again.");
+  });
+
   it("shows the daily limit message without a reference", async () => {
     const { result } = renderHook(() => useAI());
     const error = "You have used all 100 AI requests for today. The limit resets at midnight UTC.";

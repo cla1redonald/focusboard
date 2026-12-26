@@ -568,6 +568,34 @@ describe("POST /api/ai/agent/undo", () => {
     expect(db.cards.get(data.changes[0].cardId)!.card_json.archivedAt).toBeUndefined();
   });
 
+  it("ignores cards named by the run's own user: only the run's journal decides", async () => {
+    seed("z", { title: "Not in the run", column: "doing" }, 5);
+    addsOneCard();
+    await runCommand("add a card to book the venue", SUBMISSION);
+    const res = await post("/ai/agent/undo", { runId: SUBMISSION, cardIds: ["z"], plan: [{ cardId: "z", archive: true }] });
+    expect(res.body.data!.undone!.map((c) => c.title)).toEqual(["Book the venue"]);
+    expect(db.cards.get("z")).toMatchObject({ version: 5, card_json: { title: "Not in the run", column: "doing" } });
+  });
+
+  it("does not let an undo that was taken over close the one that replaced it", async () => {
+    await mixedRun();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    // The first undo stalls while it reads the board, for long enough to be taken for dead.
+    let stalled = false;
+    agentRouteDeps.loadBoardFn = async () => { stalled = true; await gate; throw new Error("Failed to load board"); };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const slow = undo(SUBMISSION);
+    await vi.waitFor(() => expect(stalled).toBe(true));
+    clock += (UNDO_STALE_SECONDS + 1) * 1000;
+    // Another press takes over. While it holds the undo, the first one fails and lets go.
+    const second = await store.beginUndo("user-1", SUBMISSION);
+    expect(second.outcome).toBe("claimed");
+    release();
+    expect((await slow).status).toBe(503);
+    expect((await undo(SUBMISSION)).status).toBe(409);
+  });
+
   it("answers 404 for a run that does not exist and 400 for a missing run id", async () => {
     expect((await undo("11111111-2222-4333-8444-555555555555")).status).toBe(404);
     expect((await post("/ai/agent/undo", {})).status).toBe(400);

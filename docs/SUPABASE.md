@@ -324,6 +324,7 @@ CREATE TABLE agent_runs (
   undo_status      TEXT        CHECK (undo_status IN ('running', 'done')),
   undo_result      JSONB,
   undo_started_at  TIMESTAMPTZ,
+  undo_token       UUID,                          -- names the current claim of the undo
   created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
   heartbeat_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (user_id, run_id)
@@ -340,12 +341,12 @@ CREATE TABLE agent_runs (
 | `fb_agent_run_claim(p_user, p_run, p_instruction_hash, p_stale_seconds, p_retention_days)` | Claims a run id, or reports what already happened to it: `claimed`, `replay` (with the stored reply), `running`, `mismatch` (same id, different instruction) or `interrupted` (the earlier run stopped reporting for `p_stale_seconds`; it is closed here and its journal returned) |
 | `fb_agent_run_append(p_user, p_run, p_entry)` | Appends a journal entry and refreshes the heartbeat, only while the run is still `running`. Returns `false` otherwise, and the API then does not make the change |
 | `fb_agent_run_finish(p_user, p_run, p_reply)` | Stores the reply and marks the run `done`, only while it is still `running` |
-| `fb_agent_run_begin_undo(p_user, p_run, p_stale_seconds, p_undo_stale_seconds)` | Claims the undo of a run: `claimed` (with the journal), `replay` (with the stored undo result), `undo_active`, `run_active` or `not_found`. A run that stopped reporting is closed first |
-| `fb_agent_run_finish_undo(p_user, p_run, p_result)` | Stores the undo result and marks the undo `done`. Only called when no write failed |
-| `fb_agent_run_release_undo(p_user, p_run)` | Gives up an undo in progress and stores nothing, so the next undo of the run starts at once. Called when a card could not be written back or the undo stopped with an error. Returns `false` if no undo was in progress |
+| `fb_agent_run_begin_undo(p_user, p_run, p_stale_seconds, p_undo_stale_seconds)` | Claims the undo of a run: `claimed` (with the journal and a `token` for this claim), `replay` (with the stored undo result), `undo_active`, `run_active` or `not_found`. A run that stopped reporting is closed first |
+| `fb_agent_run_finish_undo(p_user, p_run, p_token, p_result)` | Stores the undo result and marks the undo `done`, only while `p_token` holds the undo. Returns `false` otherwise. Only called when no write failed |
+| `fb_agent_run_release_undo(p_user, p_run, p_token)` | Gives up an undo in progress and stores nothing, so the next undo of the run starts at once. Called when a card could not be written back or the undo stopped with an error. Returns `false` if `p_token` does not hold the undo |
 | `fb_agent_run_abandon(p_user, p_run)` | Removes a run that was claimed and then did nothing, so its id can be claimed again. Called when the daily limit refuses a run. Only a `running` row with an empty journal is removed; returns `false` otherwise |
 
-Every write to a run is conditional on its status, in one statement or under a row lock, so two server instances cannot both own a run and a run that was taken for dead cannot write again.
+Every write to a run is conditional on its status, in one statement or under a row lock, so two server instances cannot both own a run, a run that was taken for dead cannot add to its journal again, and an undo that was taken over cannot close the one that replaced it.
 
 #### `oauth_clients` / `oauth_codes` / `oauth_tokens` / `oauth_login_attempts`
 

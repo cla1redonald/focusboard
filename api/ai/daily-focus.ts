@@ -130,9 +130,11 @@ export default aiHandler<DailyFocusResponse>({
           suggestions.push({ cardId: item.cardId, reason: cleanString(item.reason, 200) ?? "Suggested", priority });
           if (suggestions.length === MAX_SUGGESTIONS) break;
         }
-        // Suggestions that all pointed at cards we never sent are not an answer.
-        if (suggestions.length === 0 && value.suggestions.length > 0) return null;
         const insight = cleanString(value.insight, 300);
+        // Suggestions that all pointed at cards we never sent are not an answer. Nor is an
+        // empty list with no reason: there were cards to pick from, and the panel would
+        // tell the person that they have nothing to do.
+        if (suggestions.length === 0 && (value.suggestions.length > 0 || !insight)) return null;
         return insight ? { suggestions, insight } : { suggestions };
       },
     };

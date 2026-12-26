@@ -18,7 +18,8 @@
  * Each instance also remembers the last count the database gave it for a user. If the
  * database then fails, the count in memory carries on from that number, so a user who
  * was already at the limit stays refused on that instance. Calls counted in memory are
- * not written back when the database recovers.
+ * not written back when the database recovers, but the instance that let them through
+ * goes on adding them to the database's count until midnight UTC.
  */
 
 import { createClient } from "@supabase/supabase-js";
@@ -61,38 +62,59 @@ export function aiDailyLimit(env: Record<string, string | undefined> = process.e
   return value;
 }
 
-// userId -> today's count on this instance. Only used when the database cannot count.
-const memoryCounts = new Map<string, { day: string; calls: number }>();
+// userId -> what this instance knows of today's count: the last number the database gave
+// (`durable`) and the calls let through while it could not count (`extra`).
+type DayCount = { day: string; durable: number; extra: number };
+const memoryCounts = new Map<string, DayCount>();
 
 /** For tests. */
 export function resetAiQuotaMemory(): void {
   memoryCounts.clear();
 }
 
-/** Yesterday's entries are dead weight: drop them when the day turns. */
-function dropOldDays(day: string): void {
+/**
+ * This user's entry for `day`. Entries from earlier days are dropped on the way. An answer
+ * that set out before midnight can arrive after it, so an entry from a later day is never
+ * dropped or replaced: such an answer gets a blank entry that is not kept.
+ */
+function countFor(userId: string, day: string): DayCount {
   for (const [key, entry] of memoryCounts) {
-    if (entry.day !== day) memoryCounts.delete(key);
+    if (entry.day < day) memoryCounts.delete(key);
   }
+  const known = memoryCounts.get(userId);
+  if (known?.day === day) return known;
+  const fresh = { day, durable: 0, extra: 0 };
+  if (!known) memoryCounts.set(userId, fresh);
+  return fresh;
 }
 
 /**
- * Keep the database's latest count for this user, so that if the database stops
- * answering later today the count in memory carries on from there, not from zero.
- * Without this, a user at the limit would get a whole new allowance from one failed call.
+ * Combine the database's answer with the calls it never saw. The number is also kept, so
+ * that if the database stops answering later today the count carries on from there. Without
+ * the first, an outage would hand out a second allowance; without the second, one failed
+ * call would.
  */
-function rememberDurableCount(userId: string, used: number, day: string): void {
-  dropOldDays(day);
-  const known = memoryCounts.get(userId)?.calls ?? 0;
-  memoryCounts.set(userId, { day, calls: Math.max(known, used) });
+function withUnseenCalls(userId: string, row: { allowed: boolean; used: number }, limit: number, day: string) {
+  const count = countFor(userId, day);
+  count.durable = Math.max(count.durable, row.used);
+  const used = row.used + count.extra;
+  return { allowed: row.allowed && used <= limit, used: count.extra > 0 ? Math.min(used, limit) : row.used };
 }
 
 function consumeInMemory(userId: string, limit: number, day: string): { allowed: boolean; used: number } {
-  dropOldDays(day);
-  const used = memoryCounts.get(userId)?.calls ?? 0;
+  const count = countFor(userId, day);
+  const used = count.durable + count.extra;
   if (used >= limit) return { allowed: false, used };
-  memoryCounts.set(userId, { day, calls: used + 1 });
+  count.extra += 1;
   return { allowed: true, used: used + 1 };
+}
+
+/** The UTC day a moment falls in, and when that day's count resets. */
+function dayOf(now: Date): { day: string; resetAt: string } {
+  return {
+    day: now.toISOString().slice(0, 10),
+    resetAt: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)).toISOString(),
+  };
 }
 
 async function defaultRpc(userId: string, limit: number): Promise<RpcResult | null> {
@@ -105,10 +127,9 @@ async function defaultRpc(userId: string, limit: number): Promise<RpcResult | nu
 
 /** Count one AI request for this user and say whether it may go ahead. */
 export async function consumeAiCall(userId: string, deps: QuotaDeps = {}): Promise<QuotaDecision> {
-  const now = (deps.now ?? (() => new Date()))();
+  const now = deps.now ?? (() => new Date());
   const limit = aiDailyLimit(deps.env);
-  const day = now.toISOString().slice(0, 10);
-  const resetAt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)).toISOString();
+  const { day, resetAt } = dayOf(now());
   const base = { limit, resetAt };
 
   // Nothing to count: the routes are switched off.
@@ -119,8 +140,8 @@ export async function consumeAiCall(userId: string, deps: QuotaDeps = {}): Promi
     if (result && !result.error) {
       const row = (Array.isArray(result.data) ? result.data[0] : result.data) as ConsumeRow | null | undefined;
       if (row && typeof row.allowed === "boolean" && typeof row.used === "number") {
-        rememberDurableCount(userId, row.used, day);
-        return { ...base, allowed: row.allowed, used: row.used, durable: true };
+        const answer = { allowed: row.allowed, used: row.used };
+        return { ...base, ...withUnseenCalls(userId, answer, limit, day), durable: true };
       }
       console.error("[ai-quota] fb_ai_consume returned an unexpected shape; counting in memory.");
     } else if (result?.error) {
@@ -130,7 +151,9 @@ export async function consumeAiCall(userId: string, deps: QuotaDeps = {}): Promi
     console.error("[ai-quota] fb_ai_consume threw; counting in memory.", err);
   }
 
-  return { ...base, ...consumeInMemory(userId, limit, day), durable: false };
+  // The day is read again: the failed call may have crossed midnight.
+  const today = dayOf(now());
+  return { limit, resetAt: today.resetAt, ...consumeInMemory(userId, limit, today.day), durable: false };
 }
 
 /** What a refused caller is told. Plain, and shown as is by the UI. */

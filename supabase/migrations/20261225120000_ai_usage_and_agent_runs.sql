@@ -100,10 +100,14 @@ create table if not exists public.agent_runs (
   undo_status      text        check (undo_status in ('running', 'done')),
   undo_result      jsonb,
   undo_started_at  timestamptz,
+  undo_token       uuid,
   created_at       timestamptz not null default now(),
   heartbeat_at     timestamptz not null default now(),
   primary key (user_id, run_id)
 );
+
+-- For a database that ran an earlier version of this file, before the column existed.
+alter table public.agent_runs add column if not exists undo_token uuid;
 
 alter table public.agent_runs enable row level security;
 revoke all on public.agent_runs from anon, authenticated;
@@ -218,7 +222,9 @@ end;
 $$;
 
 -- Claim the undo of a run, or say why not.
---   claimed      the caller now owns the undo: `journal` says what to put back
+--   claimed      the caller now owns the undo: `journal` says what to put back, and `token`
+--                names this claim. Finishing or releasing the undo needs the token, so an
+--                undo that went stale and was taken over cannot close the new one
 --   replay       it was undone before: `result` is what that undo reported. An undo that
 --                could not write a card back stores nothing (see fb_agent_run_release_undo),
 --                so it is never replayed
@@ -236,7 +242,8 @@ language plpgsql
 set search_path = public
 as $$
 declare
-  v_row public.agent_runs;
+  v_row   public.agent_runs;
+  v_token uuid := gen_random_uuid();
 begin
   select * into v_row from public.agent_runs
   where user_id = p_user and run_id = p_run
@@ -263,14 +270,19 @@ begin
     return jsonb_build_object('outcome', 'undo_active');
   end if;
 
-  update public.agent_runs set undo_status = 'running', undo_started_at = now()
+  update public.agent_runs set undo_status = 'running', undo_started_at = now(), undo_token = v_token
   where user_id = p_user and run_id = p_run;
-  return jsonb_build_object('outcome', 'claimed', 'journal', v_row.journal);
+  return jsonb_build_object('outcome', 'claimed', 'journal', v_row.journal, 'token', v_token);
 end;
 $$;
 
--- Store what the undo did. False means no undo of this run was in progress.
-create or replace function public.fb_agent_run_finish_undo(p_user uuid, p_run text, p_result jsonb)
+-- An earlier version of this file had these two without the token. "create or replace" would
+-- keep the old ones beside the new ones, because their arguments differ.
+drop function if exists public.fb_agent_run_finish_undo(uuid, text, jsonb);
+drop function if exists public.fb_agent_run_release_undo(uuid, text);
+
+-- Store what the undo did. False means p_token does not hold an undo of this run.
+create or replace function public.fb_agent_run_finish_undo(p_user uuid, p_run text, p_token uuid, p_result jsonb)
 returns boolean
 language plpgsql
 set search_path = public
@@ -278,23 +290,23 @@ as $$
 begin
   update public.agent_runs
   set undo_status = 'done', undo_result = p_result
-  where user_id = p_user and run_id = p_run and undo_status = 'running';
+  where user_id = p_user and run_id = p_run and undo_status = 'running' and undo_token = p_token;
   return found;
 end;
 $$;
 
 -- Give up an undo that did not finish the job (a card could not be written back), with
 -- nothing stored, so the next undo of the run starts again at once instead of replaying
--- a half-done result. False means no undo of this run was in progress.
-create or replace function public.fb_agent_run_release_undo(p_user uuid, p_run text)
+-- a half-done result. False means p_token does not hold an undo of this run.
+create or replace function public.fb_agent_run_release_undo(p_user uuid, p_run text, p_token uuid)
 returns boolean
 language plpgsql
 set search_path = public
 as $$
 begin
   update public.agent_runs
-  set undo_status = null, undo_started_at = null
-  where user_id = p_user and run_id = p_run and undo_status = 'running';
+  set undo_status = null, undo_started_at = null, undo_token = null
+  where user_id = p_user and run_id = p_run and undo_status = 'running' and undo_token = p_token;
   return found;
 end;
 $$;
@@ -308,15 +320,15 @@ grant execute on function
   public.fb_agent_run_append(uuid, text, jsonb),
   public.fb_agent_run_finish(uuid, text, jsonb),
   public.fb_agent_run_begin_undo(uuid, text, integer, integer),
-  public.fb_agent_run_finish_undo(uuid, text, jsonb),
+  public.fb_agent_run_finish_undo(uuid, text, uuid, jsonb),
   public.fb_agent_run_abandon(uuid, text),
-  public.fb_agent_run_release_undo(uuid, text)
+  public.fb_agent_run_release_undo(uuid, text, uuid)
 to public, anon, authenticated;
 
 grant execute on function public.fb_agent_run_claim(uuid, text, text, integer, integer) to service_role;
 grant execute on function public.fb_agent_run_append(uuid, text, jsonb) to service_role;
 grant execute on function public.fb_agent_run_finish(uuid, text, jsonb) to service_role;
 grant execute on function public.fb_agent_run_begin_undo(uuid, text, integer, integer) to service_role;
-grant execute on function public.fb_agent_run_finish_undo(uuid, text, jsonb) to service_role;
+grant execute on function public.fb_agent_run_finish_undo(uuid, text, uuid, jsonb) to service_role;
 grant execute on function public.fb_agent_run_abandon(uuid, text) to service_role;
-grant execute on function public.fb_agent_run_release_undo(uuid, text) to service_role;
+grant execute on function public.fb_agent_run_release_undo(uuid, text, uuid) to service_role;

@@ -424,7 +424,7 @@ async function executeTool(
     if (!fromApi) console.error(`[agent] tool failed: ${name}${opts.tag}`, err);
     const error = fromApi
       ? `${e.code ?? "ERROR"}: ${e.message ?? "tool failed"}${e.hint ? ` (${e.hint})` : ""}`
-      : name === READ_TOOL ? "ERROR: The board could not be read." : "ERROR: The change could not be made.";
+      : name === READ_TOOL ? "ERROR: The board could not be read." : "ERROR: The change could not be confirmed.";
     return { ok: false, result: null, error, applied: nothingChanged ? "no" : "unknown" };
   }
 }
@@ -637,11 +637,11 @@ export async function runBoardAgent(opts: RunBoardAgentOptions): Promise<AgentRe
       const input = (tu.input ?? {}) as Record<string, unknown>;
       const mutating = tu.name !== READ_TOOL;
       const signature = `${tu.name}\n${JSON.stringify(input)}`;
+      if (now() - startedAt >= TOOL_CUTOFF_MS) {
+        outcome = "out_of_time";
+        break run;
+      }
       if (mutating) {
-        if (now() - startedAt >= TOOL_CUTOFF_MS) {
-          outcome = "out_of_time";
-          break run;
-        }
         // The same call, word for word, as one whose result is unknown. Running it again
         // could make the change twice, so it is refused here whatever the model decides.
         if (maybeApplied.has(signature)) {
@@ -698,6 +698,10 @@ export async function runBoardAgent(opts: RunBoardAgentOptions): Promise<AgentRe
   const changes = changesFrom(entries);
   if (outcome !== "done") summary = incompleteSummary(outcome, changes.length, unsure);
   // The model can finish without writing anything. Say something, so the result is never blank.
-  else if (!summary) summary = changes.length > 0 ? "Done." : "Nothing was changed.";
+  else if (!summary) {
+    summary = unsure
+      ? "A change may have been made. Check the board before trying again."
+      : changes.length > 0 ? "Done." : "Nothing was changed.";
+  }
   return { summary, steps, stoppedAtCap: outcome !== "done", outcome, changes, ...(errorCode ? { errorCode } : {}) };
 }

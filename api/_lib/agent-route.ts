@@ -249,13 +249,13 @@ export function registerAgentRoutes(app: Hono<AuthEnv>): void {
     if (!RUN_ID.test(runId)) return send(c, failure(400, "VALIDATION", "runId is required", requestId, "Use the runId from the command's result"));
 
     const { store } = agentRouteDeps;
-    // True while this request holds the undo and has neither stored a result nor let go.
-    let holding = false;
+    // Set while this request holds the undo and has neither stored a result nor let go.
+    let holding: string | null = null;
     /** Let go of the undo with nothing stored, so the next press starts it again at once. */
-    const release = async () => {
-      holding = false;
+    const release = async (token: string) => {
+      holding = null;
       try {
-        await store.releaseUndo(userId, runId);
+        await store.releaseUndo(userId, runId, token);
       } catch (err) {
         // Still held in the store. It frees itself after UNDO_STALE_SECONDS.
         logAiError("ai/agent/undo release", requestId, err);
@@ -279,18 +279,21 @@ export function registerAgentRoutes(app: Hono<AuthEnv>): void {
         return c.json({ ok: true, data: begin.result }, 200);
       }
 
-      holding = true;
+      const { token } = begin;
+      holding = token;
       const result = { runId, ...(await undoRun({ loadBoardFn: agentRouteDeps.loadBoardFn, mutate: agentRouteDeps.mutate }, userId, begin.journal)) };
       if (result.retryable) {
         // A write failed, and the reply says to try again. Storing this result would make
         // every later press replay it and write nothing, so it is not stored. The next
         // press runs the undo again: cards already back are left as they are (undoRun).
-        await release();
+        await release(token);
         return c.json({ ok: true, data: result }, 200);
       }
-      holding = false;
+      holding = null;
       try {
-        await store.finishUndo(userId, runId, result);
+        // False when this undo took so long that another one took over. That one stores its
+        // own result, and this reply still says what this one did.
+        await store.finishUndo(userId, runId, token, result);
       } catch (err) {
         // The cards are back. Only the record of it is missing, and a second undo is
         // harmless: every write checks the card's version first.
@@ -301,7 +304,7 @@ export function registerAgentRoutes(app: Hono<AuthEnv>): void {
       logAiError("ai/agent/undo", requestId, err);
       // The undo stopped part way (the board could not be read, say). Let go of it so
       // "try again" does not have to wait for the claim to go stale.
-      if (holding) await release();
+      if (holding !== null) await release(holding);
       return send(c, failure(503, "INTERNAL", "Undo could not finish. Try again in a minute.", requestId));
     }
   });
