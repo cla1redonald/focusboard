@@ -1,0 +1,8 @@
+# Paths the independent review leaves out, one git glob a line. Read from the base branch, so a pull
+# request cannot add itself here.
+
+# A factory run's own records. The spec is a copy of what a person approved when they merged the order,
+# and cannot be corrected on the run's branch. .factory/lessons.md is not listed: agents read it, so it
+# is reviewed like code.
+.factory/*/spec.md
+.factory/*/run.json
