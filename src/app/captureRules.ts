@@ -297,9 +297,9 @@ const VALUE =
   /(?:(?<q>\\{0,4}["'])(?<quoted>[^\s"']{1,32768}|[^"'\n]{1,200})(?:\k<q>|$)|(?<bare>[^\s"']{1,32768}))/y;
 
 // The two patterns below match a label and its separator, never the value. The
-// search goes on right after the separator unless the value is removed, so a
-// harmless label cannot hide a secret named inside its own value, as in
-// "Note: DB_PASSWORD=..." or a web address with several parameters.
+// search goes on right after the separator, so a label cannot hide a secret
+// named inside its own value, as in "Note: DB_PASSWORD=..." or a web address
+// with several parameters.
 
 // Formatting that may end between a label and its separator: "*password*:",
 // "**password**:", "`password`:", "<b>password</b>:".
@@ -360,66 +360,60 @@ function skipClosing(text: string, nameAt: number, name: string, at: number): nu
   return end === at ? at : end + read(GAP, end).length;
 }
 
-// A setting's name where a value was expected, plain, quoted or formatted, as
-// in "Password:" above a line "OAUTH2_TOKEN = ...". Read from one fixed position.
-const SETTING = new RegExp(
-  String.raw`(?:<[A-Za-z][A-Za-z0-9]{0,9}>){0,3}[*_~\x60]{0,6}(?<label>${CONFIG_NAME.source})`,
-  "y"
-);
-
-/** The value of the secret setting named at this position, if there is one. */
-function settingValue(text: string, nameAt: number): { at: number; end: number } | null {
-  SETTING.lastIndex = nameAt;
-  const found = SETTING.exec(text);
-  if (!found) return null;
-  const names = found.groups as LabelGroups & { label: string };
-  if (!namesSecret(names.name)) return null;
-  const labelAt = found.index + found[0].length - names.label.length;
-  const at = skipClosing(text, labelAt + (names.kq ?? "").length, names.name, SETTING.lastIndex);
-  VALUE.lastIndex = at;
-  const value = VALUE.exec(text)?.groups;
-  if (!value || NOTES.some((note) => text.startsWith(note, at + (value.q ?? "").length))) return null;
-  return isSettingSecret(names, value.quoted ?? value.bare) ? { at, end: VALUE.lastIndex } : null;
-}
-
 type LabelGroups = { name: string; kq?: string; sep?: string };
 
+type Span = { at: number; end: number };
+
 /**
- * Replace the values that follow a label, where isSecret says the value is one.
+ * Where the values that follow a label are, when isSecret says the value is one.
+ * The search always goes on right after the separator, inside the value too, so
+ * no value can hide a label: "Password:" may stand above "OAUTH2_TOKEN = ...",
+ * and a password may itself look like a setting's name.
  * A label that names no secret is passed over before its value is read: reading
  * on from every "a:" in "a:a:a:..." would be slow.
  */
-function removeLabelled(
+function labelledValues(
   text: string,
   label: RegExp,
   mayHold: (name: string) => boolean,
   isSecret: (label: LabelGroups, value: string) => boolean
-): { text: string; removed: number } {
-  let removed = 0;
-  let out = "";
-  let copied = 0;
+): Span[] {
+  const spans: Span[] = [];
+  // Where the last unbroken run ended. Labels packed into one run share that
+  // end, so it is read once and not again from every label in it.
+  let runEnd = -1;
   label.lastIndex = 0;
   for (let found = label.exec(text); found; found = label.exec(text)) {
     const names = found.groups as LabelGroups;
     if (!mayHold(names.name)) continue;
     const at = skipClosing(text, found.index + (names.kq ?? "").length, names.name, label.lastIndex);
+    // Not when an escaped quote ends the run: that quote opens a quoted value.
+    if (at < runEnd && (text[at] !== "\\" || runEnd - at > 4)) {
+      if (!NOTES.some((note) => text.startsWith(note, at)) && isSecret(names, text.slice(at, runEnd))) spans.push({ at, end: runEnd });
+      continue;
+    }
     VALUE.lastIndex = at;
     const value = VALUE.exec(text)?.groups;
     if (!value) continue;
+    if (value.bare !== undefined) runEnd = VALUE.lastIndex;
     const start = at + (value.q ?? "").length;
     if (NOTES.some((note) => text.startsWith(note, start))) continue;
-    if (!isSecret(names, value.quoted ?? value.bare)) continue;
-    out += text.slice(copied, at) + SECRET_NOTE;
-    copied = VALUE.lastIndex;
-    removed++;
-    // What was removed may have been the name of a setting, whose own value
-    // comes next. A password can look like such a name, so both go.
-    for (let next = settingValue(text, at); next && next.at >= copied; next = settingValue(text, next.at)) {
-      out += text.slice(copied, next.at) + SECRET_NOTE;
-      copied = next.end;
+    if (isSecret(names, value.quoted ?? value.bare)) spans.push({ at, end: VALUE.lastIndex });
+  }
+  return spans;
+}
+
+/** Replace each stretch with the note. Stretches that overlap count as one. */
+function removeSpans(text: string, spans: Span[]): { text: string; removed: number } {
+  let removed = 0;
+  let out = "";
+  let copied = 0;
+  for (const { at, end } of [...spans].sort((a, b) => a.at - b.at)) {
+    if (removed === 0 || at >= copied) {
+      out += text.slice(copied, at) + SECRET_NOTE;
       removed++;
     }
-    label.lastIndex = copied;
+    copied = Math.max(copied, end);
   }
   return { text: out + text.slice(copied), removed };
 }
@@ -462,7 +456,7 @@ function isTokenLimit(name: string, value: string): boolean {
 }
 
 /** In ordinary writing the value has to look like a credential. */
-const looksSecret = (value: string) => value.length >= 6 && (/\d/.test(value) || value.length >= 16);
+const looksSecret = (value: string) => value.length >= 16 || (value.length >= 6 && /\d/.test(value));
 
 /** Whether the value of a setting whose name says "secret" is one. */
 function isSettingSecret({ name, kq, sep }: LabelGroups, value: string): boolean {
@@ -543,10 +537,12 @@ export function redactSecrets(input: string): { text: string; removed: number } 
   text = text.replace(AUTH_HEADER, (_whole, label: string) => note(label));
   text = text.replace(BEARER, (_whole, label: string) => note(label));
   text = text.replace(URL_PASSWORD, (_whole, start: string) => `${note(start)}@`);
-  const labelled = removeLabelled(text, LABEL, () => true, (_label, value) => looksSecret(value));
-  const named = removeLabelled(labelled.text, CONFIG_NAME, namesSecret, isSettingSecret);
-  removed += labelled.removed + named.removed;
-  text = named.text;
+  const labelled = removeSpans(text, [
+    ...labelledValues(text, LABEL, () => true, (_label, value) => looksSecret(value)),
+    ...labelledValues(text, CONFIG_NAME, namesSecret, isSettingSecret),
+  ]);
+  removed += labelled.removed;
+  text = labelled.text;
   text = text.replace(ONE_TIME_CODE, (_whole, label: string) => note(label));
   text = text.replace(/\b\d(?:[ -]?\d){12,18}\b/g, (candidate) => {
     const digits = candidate.replace(/[ -]/g, "");

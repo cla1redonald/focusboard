@@ -144,6 +144,16 @@ describe("a secret label with a secret setting after it", () => {
     }
   });
 
+  it("finds the setting wherever it starts in what the label removes", () => {
+    const settings = [
+      `$OAUTH2_TOKEN = ${mixed}`, `$env:OAUTH2_TOKEN = ${mixed}`, `(OAUTH2_TOKEN = ${mixed})`, `x1y2z3:secret: ${mixed}`,
+      `A1_TOKEN=B2_TOKEN: ${mixed}`, `A1_TOKEN: B2_TOKEN: C3_TOKEN: ${mixed}`, `export:S3_SECRET = "${mixed}"`,
+    ];
+    for (const label of [...labels, "API_KEY="]) {
+      for (const setting of settings) expect(redactSecrets(`${label} ${setting}`).text).not.toContain(mixed);
+    }
+  });
+
   // From the security reviews of the first version of this, which kept them.
   it.each([
     ["password is ", "Summer" + "2024Secret", ": do not share it"],
@@ -273,6 +283,8 @@ describe("on 10,000 crafted characters", () => {
     ["arrows", "db_password=>"],
     ["settings with gaps", `password: a1_token${" ".repeat(40)}`],
     ["settings that chain", "password: a1_token : "],
+    ["labels packed together", "password:"],
+    ["labels and backslashes packed together", "password:\\"],
     ["the start of the note", "password=[removed: looked like a "],
   ])("finishes quickly on %s", (_name, unit) => {
     for (const run of [redactSecrets, (text: string) => redactAndCut(text, 5000)]) {

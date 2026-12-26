@@ -321,9 +321,8 @@ Friday.
   when it was opened on the same line, within 200 characters before the label.
 - A quoted password that holds the other kind of quote or an escaped quote, and
   a password holding "/" or "@" inside an address, can be missed or only partly
-  removed. A setting name longer than 81 characters is not recognised. When a
-  value runs straight into another label with no space between them, as in
-  `token=...&password: ...`, the second value can be missed.
+  removed. A setting name longer than 81 characters is not recognised, nor is
+  one in square brackets (`[API_TOKEN]: ...`).
 - The weekday check cannot tell this Friday from the Friday after when the text
   says only "Friday". It reads a written date only when the month is a word or
   the date is in the form 2026-12-27. So "Tuesday 5/1", "Tuesday the 5th" and
