@@ -407,3 +407,78 @@ describe("access", () => {
     expect(db.log.filter((e) => e.table === "app_state" && e.op !== "select")).toEqual([]);
   });
 });
+
+// From the review of pull request 98 and the live test.
+describe("fixes after live testing", () => {
+  it("picks up a capture whose worker died after claiming it", async () => {
+    // Claimed an hour ago and never finished.
+    Object.assign(capture(), {
+      status: "processing",
+      created_at: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+      processed_at: new Date(Date.now() - 3_600_000).toISOString(),
+    });
+    mockCreate.mockResolvedValue(modelReply([{ title: "Book the boiler service" }]));
+    const res = await run();
+    expect(res.body).toMatchObject({ success: true, status: "ready", parsed: true });
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    expect(suggestions()[0].title).toBe("Book the boiler service");
+  });
+
+  it("picks up a stuck capture from before claims were stamped", async () => {
+    Object.assign(capture(), { status: "processing", created_at: new Date(Date.now() - 3_600_000).toISOString(), processed_at: null });
+    mockCreate.mockResolvedValue(modelReply([{ title: "Book the boiler service" }]));
+    expect((await run()).body).toMatchObject({ status: "ready" });
+  });
+
+  it("leaves alone a capture another worker claimed a moment ago", async () => {
+    Object.assign(capture(), {
+      status: "processing",
+      created_at: new Date(Date.now() - 3_600_000).toISOString(),
+      processed_at: new Date(Date.now() - 30_000).toISOString(),
+    });
+    const res = await run();
+    expect(res.body).toMatchObject({ skipped: true, status: "processing" });
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+
+  it("stamps the claim, so a second trigger in the same minute does not run the model again", async () => {
+    let stampedAt: unknown;
+    mockCreate.mockImplementation(async () => {
+      stampedAt = capture().processed_at;
+      const second = await run();
+      expect(second.body).toMatchObject({ skipped: true, status: "processing" });
+      return modelReply([{ title: "Book the boiler service" }]);
+    });
+    await run();
+    expect(typeof stampedAt).toBe("string");
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops adding cards the moment she dismisses the capture", async () => {
+    setMode("add");
+    mockCreate.mockResolvedValue(modelReply([{ title: "Book the boiler service" }, { title: "Email the landlord" }]));
+    const real = db.rpc.fb_add_card;
+    db.rpc.fb_add_card = (args, d) => {
+      const out = real(args, d);
+      // She dismisses it right after the first card lands.
+      capture().status = "dismissed";
+      return out;
+    };
+    const res = await run();
+    expect(addCalls()).toHaveLength(1);
+    expect(res.body.status).toBe("unchanged");
+    expect(capture().status).toBe("dismissed");
+  });
+
+  it("answers 404, not 500, for an id that is not an id", async () => {
+    db.failOnce("capture_queue", "update", { code: "22P02", message: 'invalid input syntax for type uuid: "not-a-uuid"' });
+    const res = await run({ capture_id: "not-a-uuid" });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it("rejects a wrong secret of the same length in characters but not in bytes", async () => {
+    const res = await run({ internal_secret: "\u00e9".repeat(INTERNAL.length) });
+    expect(res.statusCode).toBe(401);
+    expect(capture().status).toBe("pending");
+  });
+});

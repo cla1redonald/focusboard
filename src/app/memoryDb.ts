@@ -31,7 +31,7 @@ function compare(a: unknown, b: unknown): number {
     const da = Date.parse(a);
     const db = Date.parse(b);
     if (!Number.isNaN(da) && !Number.isNaN(db) && /^\d{4}-\d{2}-\d{2}T/.test(a) && /^\d{4}-\d{2}-\d{2}T/.test(b)) {
-      return da === db ? (a === b ? 0 : a < b ? -1 : 1) : da < db ? -1 : 1;
+      return da === db ? 0 : da < db ? -1 : 1;
     }
     return a < b ? -1 : 1;
   }
@@ -85,7 +85,14 @@ function condition(expr: string): Filter {
     case "eq":
       return (row) => compare(row[column], value) === 0 || String(row[column]) === String(value);
     case "neq":
-      return (row) => String(row[column]) !== String(value);
+      // In SQL "null <> x" is not true, so a row with no value is left out.
+      return (row) => {
+        const held = row[column];
+        if (held === null || held === undefined) return false;
+        // The literal comes from the filter text, so numbers are compared as text too.
+        const same = typeof held === "object" ? false : String(held as string | number | boolean) === String(value);
+        return compare(held, value) !== 0 && !same;
+      };
     case "lt":
       return (row) => row[column] != null && compare(row[column], value) < 0;
     case "lte":
@@ -178,12 +185,16 @@ export class FakeDb {
     return columns.find((c) => missing.has(c)) ?? null;
   }
 
-  violation(table: string, row: Row, ignore?: Row): DbError | null {
+  /**
+   * `pool` is the rows to check against: the table as it would be once the
+   * whole statement has run, when a statement touches more than one row.
+   */
+  violation(table: string, row: Row, ignore?: Row, pool: Row[] = this.rows(table)): DbError | null {
     const check = this.checks[table]?.(row);
     if (check) return { code: "23514", message: check };
     for (const cols of this.uniques[table] ?? []) {
       if (cols.some((c) => row[c] === null || row[c] === undefined)) continue;
-      const clash = this.rows(table).some(
+      const clash = pool.some(
         (other) => other !== ignore && cols.every((c) => other[c] === row[c])
       );
       if (clash) return { code: "23505", message: `duplicate key on ${table}(${cols.join(",")})` };
@@ -275,7 +286,8 @@ export class QueryBuilder implements PromiseLike<DbResult> {
   }
 
   neq(column: string, value: unknown): this {
-    return this.add(column, (row) => compare(row[column], value) !== 0);
+    // In SQL "null <> x" is not true, so a row with no value is left out.
+    return this.add(column, (row) => row[column] != null && compare(row[column], value) !== 0);
   }
 
   in(column: string, values: unknown[]): this {
@@ -288,7 +300,7 @@ export class QueryBuilder implements PromiseLike<DbResult> {
 
   not(column: string, operator: string, value: unknown): this {
     if (operator === "is") return this.add(column, (row) => (row[column] ?? null) !== value);
-    if (operator === "eq") return this.add(column, (row) => compare(row[column], value) !== 0);
+    if (operator === "eq") return this.add(column, (row) => row[column] != null && compare(row[column], value) !== 0);
     throw new Error(`memoryDb: unsupported operator in not(): ${operator}`);
   }
 
@@ -407,51 +419,48 @@ export class QueryBuilder implements PromiseLike<DbResult> {
     const rows = db.rows(table);
     const matches = (row: Row) => this.filters.every((f) => f(row));
 
-    if (this.op === "insert") {
-      const added: Row[] = [];
+    // A statement that touches several rows is all or nothing, as in the real
+    // database: every row is checked against the table as it would be once the
+    // whole statement had run, and nothing is stored unless all of them pass.
+    if (this.op === "insert" || this.op === "upsert") {
+      const staged: { existing: Row | null; next: Row }[] = [];
       for (const raw of payloadRows) {
-        const row: Row = { id: db.newId(), ...raw };
-        const violation = db.violation(table, row);
+        // A null never equals a null, so a row with no value in a conflict
+        // column is always a new row.
+        const existing = this.op === "upsert" && this.conflictColumns.every((c) => raw[c] != null)
+          ? rows.find((r) => this.conflictColumns.every((c) => r[c] === raw[c])) ?? null
+          : null;
+        const earlier = existing ? staged.find((entry) => entry.existing === existing) : undefined;
+        if (earlier) earlier.next = { ...earlier.next, ...raw };
+        else staged.push({ existing, next: existing ? { ...existing, ...raw } : { id: db.newId(), ...raw } });
+      }
+      const replaced = new Set(staged.map((entry) => entry.existing));
+      const after = [...rows.filter((r) => !replaced.has(r)), ...staged.map((entry) => entry.next)];
+      for (const entry of staged) {
+        const violation = db.violation(table, entry.next, entry.next, after);
         if (violation) return this.fail(violation);
-        rows.push(row);
-        added.push(row);
       }
-      return this.returning ? this.finish(added, null) : { data: null, error: null, count: null };
-    }
-
-    if (this.op === "upsert") {
-      const touched: Row[] = [];
-      for (const raw of payloadRows) {
-        const existing = rows.find((r) => this.conflictColumns.every((c) => r[c] === raw[c]));
-        if (existing) {
-          const next = { ...existing, ...raw };
-          const violation = db.violation(table, next, existing);
-          if (violation) return this.fail(violation);
-          Object.assign(existing, raw);
-          touched.push(existing);
-        } else {
-          const row: Row = { id: db.newId(), ...raw };
-          const violation = db.violation(table, row);
-          if (violation) return this.fail(violation);
-          rows.push(row);
-          touched.push(row);
-        }
-      }
+      const touched = staged.map((entry) => {
+        if (entry.existing) return Object.assign(entry.existing, entry.next);
+        rows.push(entry.next);
+        return entry.next;
+      });
       return this.returning ? this.finish(touched, null) : { data: null, error: null, count: null };
     }
 
     if (this.op === "update") {
       const patch = payloadRows[0] ?? {};
       const hit = rows.filter(matches);
-      for (const row of hit) {
-        const violation = db.violation(table, { ...row, ...patch }, row);
+      const next = hit.map((row) => ({ ...row, ...patch }));
+      const after = [...rows.filter((r) => !hit.includes(r)), ...next];
+      for (const row of next) {
+        const violation = db.violation(table, row, row, after);
         if (violation) return this.fail(violation);
       }
-      for (const row of hit) {
-        const next = { ...row, ...patch };
-        db.beforeUpdate[table]?.(next, row);
-        Object.assign(row, next);
-      }
+      hit.forEach((row, index) => {
+        db.beforeUpdate[table]?.(next[index], row);
+        Object.assign(row, next[index]);
+      });
       return this.returning ? this.finish(hit, null) : { data: null, error: null, count: null };
     }
 

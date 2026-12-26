@@ -21,7 +21,7 @@
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { waitUntil } from "@vercel/functions";
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import {
   enforceRouteScopes,
   authenticateWebhook,
@@ -51,6 +51,7 @@ import { CONFIRMATION_TOOL_ALLOWLIST, executeConfirmedOp } from "./confirm-execu
 import { handleMcpRpc } from "./mcp-server.js";
 import { runBoardAgent } from "./agent.js";
 import { captureProcessUrl } from "./own-address.js";
+import { stuckCapture, triggerProcessing } from "./capture-trigger.js";
 import {
   expireDue,
   isMissingColumn,
@@ -70,6 +71,7 @@ import {
   normalizeTitle,
   openSuggestions,
   provenanceOf,
+  storableText,
 } from "../../src/app/captureRules.js";
 import type { CaptureQueueItem } from "../../src/app/captureTypes.js";
 
@@ -174,6 +176,24 @@ function pageParam(raw: string | undefined, fallback: number, min: number, max: 
   return Math.min(max, Math.max(min, n));
 }
 
+/** 22P02: the id in the address is not a uuid, so no capture has it. */
+const NOT_AN_ID = "22P02";
+
+/**
+ * Why a snooze or dismiss changed nothing: the capture is not hers (or does
+ * not exist), or it has already left the inbox. Dismissing one that was added
+ * to the board, or that expired, would wipe the record of what happened to it.
+ */
+async function captureStatus(supabase: SupabaseClient, userId: string, captureId: string): Promise<string | null> {
+  const { data } = await supabase
+    .from("capture_queue")
+    .select("status")
+    .eq("id", captureId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  return (data as { status?: string } | null)?.status ?? null;
+}
+
 app.get("/capture", async (c: Context<AuthEnv>) => {
   const principal = c.get("principal");
   try {
@@ -210,7 +230,21 @@ app.get("/capture", async (c: Context<AuthEnv>) => {
     // back to the columns that have always existed if it is not there yet.
     let result = await page(`${INBOX_COLUMNS}, first_shown_at`);
     if (result.error && isMissingColumn(result.error)) result = await page(INBOX_COLUMNS);
-    const { data, error, count } = result;
+    let { data, error, count } = result;
+
+    // PGRST103: the offset is past the last row. That is an empty page, not a
+    // failure. Count again without a range so the total is still the real one.
+    if (error && error.code === "PGRST103") {
+      const counted = await supabase
+        .from("capture_queue")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", principal.userId)
+        .in("status", [...TRIAGE_STATUSES])
+        .or(`snoozed_until.is.null,snoozed_until.lte.${now}`);
+      data = [] as never;
+      error = counted.error;
+      count = counted.count;
+    }
 
     if (error) {
       console.error("Inbox fetch error:", error.message);
@@ -225,7 +259,7 @@ app.get("/capture", async (c: Context<AuthEnv>) => {
       digest: isDigestItem({ raw_metadata }),
       open: openSuggestions({ ...row, raw_metadata }, nowMs).length,
     }));
-    const total = typeof count === "number" ? count : offset + items.length;
+    const total = typeof count === "number" ? count : items.length > 0 ? offset + items.length : 0;
 
     return ok(c, { items, total, limit, offset, has_more: offset + items.length < total });
   } catch (err) {
@@ -243,7 +277,7 @@ app.on(["PUT", "PATCH", "HEAD"], "/capture", (c: Context<AuthEnv>) =>
 
 app.post("/capture/:id/snooze", async (c: Context<AuthEnv>) => {
   const principal = c.get("principal");
-  const captureId = c.req.param("id");
+  const captureId = c.req.param("id") ?? "";
 
   let body: { minutes?: unknown };
   try {
@@ -265,14 +299,21 @@ app.post("/capture/:id/snooze", async (c: Context<AuthEnv>) => {
       .update({ snoozed_until: snoozedUntil })
       .eq("id", captureId)
       .eq("user_id", principal.userId)
+      .in("status", [...TRIAGE_STATUSES])
       .select("id")
       .maybeSingle();
 
     if (error) {
+      if (error.code === NOT_AN_ID) return fail(c, 404, "NOT_FOUND", "Capture not found");
       console.error("Snooze update error:", error.message);
       return fail(c, 500, "INTERNAL", "Failed to snooze capture");
     }
-    if (!data) return fail(c, 404, "NOT_FOUND", "Capture not found");
+    if (!data) {
+      const status = await captureStatus(supabase, principal.userId, captureId);
+      if (!status) return fail(c, 404, "NOT_FOUND", "Capture not found");
+      return fail(c, 409, "NOT_IN_INBOX", `Capture is no longer in the inbox (${status})`,
+        "Only a capture still waiting for review can be snoozed");
+    }
 
     return ok(c, { captureId, snoozedUntil });
   } catch (err) {
@@ -285,7 +326,7 @@ app.post("/capture/:id/snooze", async (c: Context<AuthEnv>) => {
 
 app.post("/capture/:id/dismiss", async (c: Context<AuthEnv>) => {
   const principal = c.get("principal");
-  const captureId = c.req.param("id");
+  const captureId = c.req.param("id") ?? "";
 
   try {
     const supabase = getServiceClient();
@@ -294,14 +335,24 @@ app.post("/capture/:id/dismiss", async (c: Context<AuthEnv>) => {
       .update({ status: "dismissed" })
       .eq("id", captureId)
       .eq("user_id", principal.userId)
+      .in("status", [...TRIAGE_STATUSES])
       .select("id")
       .maybeSingle();
 
     if (error) {
+      if (error.code === NOT_AN_ID) return fail(c, 404, "NOT_FOUND", "Capture not found");
       console.error("Dismiss update error:", error.message);
       return fail(c, 500, "INTERNAL", "Failed to dismiss capture");
     }
-    if (!data) return fail(c, 404, "NOT_FOUND", "Capture not found");
+    if (!data) {
+      const status = await captureStatus(supabase, principal.userId, captureId);
+      if (!status) return fail(c, 404, "NOT_FOUND", "Capture not found");
+      // Dismissing twice is the same as dismissing once.
+      if (status !== "dismissed") {
+        return fail(c, 409, "NOT_IN_INBOX", `Capture is no longer in the inbox (${status})`,
+          "Only a capture still waiting for review can be dismissed");
+      }
+    }
 
     return ok(c, { captureId });
   } catch (err) {
@@ -398,7 +449,7 @@ app.post("/capture", async (c: Context<AuthEnv>) => {
 
   if (!userId) return fail(c, 400, "VALIDATION", "User ID required");
 
-  if (typeof content !== "string" || !content.trim()) {
+  if (typeof content !== "string" || !storableText(content).trim()) {
     return fail(c, 400, "VALIDATION", "Content is required");
   }
 
@@ -442,10 +493,40 @@ app.post("/capture", async (c: Context<AuthEnv>) => {
     return (found as { id: string } | null)?.id ?? null;
   };
 
+  // Agent tokens can never add a card by themselves, whatever the source is
+  // set to. For everyone else the source's mode decides, and the default mode
+  // is Review.
+  const mayAdd = !isPatCapture;
+
+  const handOver = (captureId: string, allowAutoAdd: boolean) => {
+    const processUrl = captureProcessUrl(c.req.header("host"));
+    if (!processUrl) {
+      console.error("Capture saved but not processed, not a FocusBoard address:", captureId);
+      return;
+    }
+    waitUntil(
+      triggerProcessing(processUrl, {
+        capture_id: captureId,
+        user_id: userId,
+        internal_secret: process.env.CAPTURE_INTERNAL_SECRET,
+        allow_auto_add: allowAutoAdd,
+      })
+    );
+  };
+
+  // The same message again. If the first copy is still unread long after it
+  // was stored, its hand-off to processing was lost: make it again now. Both
+  // callers must be allowed to add: the one who stored it, and this one.
+  const repeatOf = async (existingId: string | null) => {
+    const stuck = existingId ? await stuckCapture(supabase, userId, existingId) : null;
+    if (existingId && stuck) handOver(existingId, mayAdd && stuck.mayAdd);
+    return ok(c, { captureId: existingId, duplicate: true });
+  };
+
   for (const key of new Set([clientKey, storedKey])) {
     if (!key) continue;
     const existingId = await findByKey(key);
-    if (existingId) return ok(c, { captureId: existingId, duplicate: true });
+    if (existingId) return repeatOf(existingId);
   }
 
   // Her settings decide what this capture becomes: off, ignored, digest, or
@@ -456,6 +537,7 @@ app.post("/capture", async (c: Context<AuthEnv>) => {
     source: captureSource,
     content: content as string,
     metadata: metadataObj,
+    reviewOnly: !mayAdd,
     now: new Date().toISOString(),
   });
 
@@ -477,7 +559,7 @@ app.post("/capture", async (c: Context<AuthEnv>) => {
 
     if (insertError) {
       if (insertError.code === "23505" && insertKey) {
-        return ok(c, { captureId: await findByKey(insertKey), duplicate: true });
+        return repeatOf(await findByKey(insertKey));
       }
 
       console.error("Capture insert error:", insertError.message);
@@ -486,29 +568,7 @@ app.post("/capture", async (c: Context<AuthEnv>) => {
 
     const captureId = (data as { id: string }).id;
 
-    if (prepared.needsProcessing) {
-      const processUrl = captureProcessUrl(c.req.header("host"));
-      if (processUrl) {
-        const internalSecret = process.env.CAPTURE_INTERNAL_SECRET;
-        waitUntil(
-          fetch(processUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              capture_id: captureId,
-              user_id: userId,
-              internal_secret: internalSecret,
-              // Agent tokens can never add a card by themselves, whatever the
-              // source is set to. For everyone else the source's mode decides,
-              // and the default mode is Review.
-              allow_auto_add: !isPatCapture,
-            }),
-          }).catch((err) => console.error("Process trigger failed:", err))
-        );
-      } else {
-        console.error("Capture saved but not processed, not a FocusBoard address:", captureId);
-      }
-    }
+    if (prepared.needsProcessing) handOver(captureId, mayAdd);
 
     return ok(c, {
       captureId,
@@ -1394,11 +1454,12 @@ app.post("/capture/batch", async (c: Context<AuthEnv>) => {
   const items: { content: string; source: CaptureQueueItem["source"] }[] = [];
   for (const [i, raw] of body.items.entries()) {
     const item = raw as { content?: unknown; source?: unknown };
-    if (typeof item?.content !== "string" || !item.content.trim()) {
+    if (typeof item?.content !== "string" || !storableText(item.content).trim()) {
       return fail(c, 400, "VALIDATION", `items[${i}].content is required (non-empty string)`);
     }
     items.push({
-      content: item.content.trim().substring(0, 10000),
+      // prepareCapture cuts it to the stored limit, between characters.
+      content: item.content.trim(),
       source: safeSource(item.source),
     });
   }

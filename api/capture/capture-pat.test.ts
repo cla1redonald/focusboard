@@ -93,11 +93,14 @@ vi.mock("@supabase/supabase-js", () => ({
     const updateChain = {
       eq: vi.fn(),
       is: vi.fn(),
+      in: vi.fn(),
       select: vi.fn(),
       maybeSingle: vi.fn(async () => ({ data: mockUpdateData, error: null })),
     };
     updateChain.eq.mockReturnValue(updateChain);
     updateChain.is.mockReturnValue(updateChain);
+    // Snooze and dismiss now also filter on status.
+    updateChain.in.mockReturnValue(updateChain);
     updateChain.select.mockReturnValue(updateChain);
 
     const insertChain = {

@@ -45,7 +45,13 @@ export function ignoreThingsLikeThis(item: CaptureQueueItem, deps: IgnoreDeps): 
   }
   if (withRule) deps.setCapture(withRule);
 
-  const dismissed = deps.dismissMatching(rule);
+  // The rule exactly as this tap stored it, so undo can tell it from one she
+  // adds herself for the same sender while the toast is still up.
+  const added = withRule ? matchIgnore(withRule, item.source, item.raw_metadata) : null;
+
+  // A dismissal that throws is reported like one that did not save, and
+  // leaves undo with nothing to put back.
+  const dismissed = deps.dismissMatching(rule).catch(() => ({ undo: [] as DismissUndo[], failed: 1 }));
   void dismissed.then(({ failed }) => {
     if (failed > 0) deps.onWriteFailed();
   });
@@ -55,14 +61,20 @@ export function ignoreThingsLikeThis(item: CaptureQueueItem, deps: IgnoreDeps): 
     message: `Ignoring ${rule.kind === "channel" ? "channel" : "sender"} ${rule.value}.`,
     duration: IGNORE_UNDO_MS,
     undoAction: () => {
-      // Only take the rule out if this tap put it in.
-      if (withRule) deps.setCapture(removeIgnoreRule(normalizeCaptureSettings(deps.getCapture()), rule));
+      // Only take the rule out if this tap put it in, and it is still the one
+      // this tap put in.
+      if (added) {
+        const now = normalizeCaptureSettings(deps.getCapture());
+        const stored = now.ignore.find((r) => r.id === added.id);
+        if (stored?.createdAt === added.createdAt) deps.setCapture(removeIgnoreRule(now, rule));
+      }
       // Waits for the dismissals, so an early undo still puts every one back.
       void dismissed
         .then(({ undo }) => Promise.all(undo.map((entry) => deps.undoDismiss(entry))))
         .then((results) => {
           if (results.some((r) => !r.ok && r.reason === "error")) deps.onWriteFailed();
-        });
+        })
+        .catch(() => deps.onWriteFailed());
     },
   });
 }

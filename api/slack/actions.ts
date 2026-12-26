@@ -3,7 +3,9 @@ import { createClient } from "@supabase/supabase-js";
 import { createHmac, timingSafeEqual, createHash } from "crypto";
 import { waitUntil } from "@vercel/functions";
 import { loadCaptureSettings, prepareCapture } from "../_lib/capture-intake.js";
+import { storableText } from "../../src/app/captureRules.js";
 import { captureProcessUrl } from "../_lib/own-address.js";
+import { stuckCapture, triggerProcessing } from "../_lib/capture-trigger.js";
 
 /**
  * Slack message-action endpoint — "right-click a message → Add to FocusBoard".
@@ -137,9 +139,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // Decided from the signed payload and the server's own configuration only.
   const fromOwner = isSlackOwner(payload, process.env.SLACK_OWNER_USER_ID, process.env.SLACK_OWNER_TEAM_ID);
 
-  const text = (payload.message?.text ?? "").trim();
+  const text = storableText(payload.message?.text ?? "").trim();
   if (!text) {
-    res.status(200).json({ response_type: "ephemeral", text: "Nothing to capture — the message had no text." });
+    res.status(200).json({ response_type: "ephemeral", text: "Nothing to capture: the message had no text." });
     return;
   }
 
@@ -160,6 +162,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     source: "slack",
     content: text,
     metadata,
+    reviewOnly: !fromOwner,
     now: new Date().toISOString(),
   });
   const content = prepared.row.raw_content;
@@ -182,25 +185,37 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     // Slack captures used to sit unparsed until a browser tab rewrote them.
     // Hand a new one to the same processing function every other route uses.
-    // Not on a repeat (error 23505): that message is already in the pipeline.
-    const captureId = (data as { id: string } | null)?.id;
-    if (!error && captureId && prepared.needsProcessing) {
+    let captureId = (data as { id: string } | null)?.id;
+    // Her own Slack user in her own workspace: the source's mode decides.
+    // Anyone else: review only, whatever the mode.
+    let mayAdd = fromOwner;
+    let handOver = !error && Boolean(captureId) && prepared.needsProcessing;
+    if (error) {
+      // A repeat. If the first copy is still unread long after it was stored,
+      // its hand-off was lost, and her sending it again is the time to retry.
+      const { data: first } = await supabase
+        .from("capture_queue")
+        .select("id")
+        .eq("user_id", userId)
+        .eq("idempotency_key", idempotencyKey)
+        .maybeSingle();
+      captureId = (first as { id: string } | null)?.id;
+      // Whoever sent it first must have been allowed to add as well.
+      const stuck = captureId ? await stuckCapture(supabase, userId, captureId) : null;
+      handOver = stuck !== null;
+      mayAdd = fromOwner && stuck?.mayAdd === true;
+    }
+    if (handOver && captureId) {
       const host = req.headers.host;
       const processUrl = captureProcessUrl(Array.isArray(host) ? host[0] : host);
       if (processUrl) {
         waitUntil(
-          fetch(processUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              capture_id: captureId,
-              user_id: userId,
-              internal_secret: process.env.CAPTURE_INTERNAL_SECRET,
-              // Her own Slack user in her own workspace: the source's mode
-              // decides. Anyone else: review only, whatever the mode.
-              allow_auto_add: fromOwner,
-            }),
-          }).catch((err) => console.error("Slack capture process trigger failed:", err))
+          triggerProcessing(processUrl, {
+            capture_id: captureId,
+            user_id: userId,
+            internal_secret: process.env.CAPTURE_INTERNAL_SECRET,
+            allow_auto_add: mayAdd,
+          })
         );
       } else {
         console.error("Slack capture saved but not processed, not a FocusBoard address:", captureId);

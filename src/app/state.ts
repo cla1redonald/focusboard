@@ -130,7 +130,9 @@ function appReducer(state: AppState, action: Action): AppState {
       const now = nowIso();
       const { column, title, swimlane, data } = action;
       // A capture passes the id its card must have, so accepting the same suggestion twice adds one card.
-      if (data.id && state.cards.some((c) => c.id === data.id)) return state;
+      // An empty id is no id: two cards must never share "".
+      const givenId = data.id === "" ? undefined : data.id;
+      if (givenId && state.cards.some((c) => c.id === givenId)) return state;
       const initialTransition: ColumnTransition = {
         from: null,
         to: column,
@@ -152,7 +154,7 @@ function appReducer(state: AppState, action: Action): AppState {
         : suggestTagsForTitle(title, availableTagIds);
 
       const newCard: Card = {
-        id: data.id ?? nanoid(),
+        id: givenId ?? nanoid(),
         column,
         swimlane,
         title: title.trim(),

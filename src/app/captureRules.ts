@@ -59,7 +59,50 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function cleanString(value: unknown, max: number): string {
   if (typeof value !== "string") return "";
-  return value.replace(/\s+/g, " ").trim().slice(0, max);
+  return cutText(value.replace(/\s+/g, " ").trim(), max);
+}
+
+/**
+ * Cut text to a length without leaving half of a character behind. Emoji and
+ * some other characters are stored as two units; a cut between them leaves a
+ * unit that the database refuses, and the whole write fails.
+ */
+export function cutText(value: string, max: number): string {
+  if (value.length <= max) return value;
+  let end = Math.max(0, max);
+  const last = value.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return value.slice(0, end);
+}
+
+/**
+ * Text the database can store. Postgres refuses a NUL character and half of a
+ * two-unit character, in a text column and in JSON alike, and refuses the
+ * whole row with it. Both are taken out, so the rest of the capture is kept.
+ */
+export function storableText(value: string): string {
+  let clean = true;
+  for (let i = 0; i < value.length && clean; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0 || (code >= 0xd800 && code <= 0xdfff)) clean = false;
+  }
+  if (clean) return value;
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0) continue;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += value[i] + value[i + 1];
+        i++;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    out += value[i];
+  }
+  return out;
 }
 
 /**
@@ -236,12 +279,76 @@ const SECRET_PATTERNS: RegExp[] = [
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\bAIza[0-9A-Za-z_-]{30,10000}/g,
   /\bfb_(?:pat|oat|ort)_[A-Za-z0-9_-]{16,10000}/g,
+  /\bwhsec_[A-Za-z0-9+/=_-]{16,10000}/g,
 ];
 
-// "password: hunter2" keeps the label and loses the value. The value must look
-// like a credential (a digit, or long) so "token: please resend" is left alone.
-const LABELLED_SECRET =
-  /\b(pass(?:word|wd|code)?|pwd|secret|api[ _-]?key|(?:access|auth|bearer|refresh)[ _-]?token|token)\b(\s{0,40}[:=]\s{0,40})(["']?)([^\s"']{6,10000})\3/gi;
+// A value after a label: in quotes (which may then hold spaces, on one line),
+// or an unbroken run. Every repeat is bounded, as above.
+const VALUE = String.raw`(?:(?<q>["'])(?<quoted>[^\s"']{1,10000}|[^"'\n]{1,200})\k<q>|(?<bare>[^\s"']{1,10000}))`;
+
+// "password: hunter2" and "the password is hunter2" keep the label and lose the
+// value. The value must look like a credential (a digit, or long) so "token:
+// please resend" and "the password is changing" are left alone.
+const LABELLED_SECRET = new RegExp(
+  String.raw`\b(?<label>pass(?:word|wd|code|phrase)?|pwd|secret|api[ _-]?key|(?:access|auth|bearer|refresh)[ _-]?token|token)\b(?<sep>\s{0,40}[:=]\s{0,40}|\s{1,5}(?:is|was)\s{1,5})${VALUE}`,
+  "gi"
+);
+
+// The same for a label written as a name in a config file, an environment
+// variable or JSON: DB_PASSWORD=..., client_secret: ..., "apiKey": "...".
+// A word edge is no use here, because an underscore is not one.
+const NAMED_SECRET = new RegExp(
+  String.raw`(?<before>^|[^A-Za-z0-9_.-])(?<kq>["']?)(?<name>[A-Za-z][A-Za-z0-9_.-]{1,80})\k<kq>(?<sep>\s{0,40}[:=]\s{0,40})${VALUE}`,
+  "g"
+);
+
+const SECRET_WORDS = new Set([
+  "password",
+  "passwd",
+  "passcode",
+  "passphrase",
+  "pwd",
+  "secret",
+  "token",
+  "apikey",
+  "credential",
+  "credentials",
+]);
+const KEY_KINDS = new Set(["api", "access", "secret", "private", "signing", "auth", "encryption", "master", "service", "account"]);
+
+/** Whether a config-style name says its value is a credential. The last word decides. */
+function namesSecret(name: string): boolean {
+  const words = name
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[_.-]+/)
+    .filter(Boolean);
+  const last = words[words.length - 1];
+  if (!last) return false;
+  if (SECRET_WORDS.has(last)) return true;
+  if (words.length < 2) return false;
+  if (last === "pass") return true;
+  return last === "key" && KEY_KINDS.has(words[words.length - 2]);
+}
+
+/**
+ * max_token=4096 is a limit, not a token: the name says so and the value is a
+ * short plain count. Any other value under such a name is still removed.
+ */
+function isTokenLimit(name: string, value: string): boolean {
+  return /(?:^|[_.-])(?:max|min)[_-]?token$/i.test(name) && /^\d{1,7}[,;.)}\]]{0,5}$/.test(value);
+}
+
+// "Authorization: Bearer ..." and a bare "Bearer ..." followed by a long token.
+const AUTH_HEADER = /\b(authorization\s{0,5}[:=]\s{0,5}["']?(?:bearer|basic|token)\s{1,5})([^\s"',;]{6,10000})/gi;
+const BEARER = /\b(Bearer\s{1,5})([A-Za-z0-9._~+/=-]{20,10000})/g;
+// The password in scheme://user:password@host.
+const URL_PASSWORD = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:@/]{1,200}:)([^\s@/]{1,1000})@/gi;
+// A one-time code after the words that name it. These stop working in minutes
+// and are of no use in a task. A PIN or a door code is not touched: that is
+// something she may have meant to keep.
+const ONE_TIME_CODE =
+  /\b((?:(?:verification|security|log[ -]?in|sign[ -]?in|one[ -]time|authentication|2fa|two[ -]factor)\s{1,3}(?:code|passcode|password|pin)|otp)(?:\s{1,3}(?:is|was))?\s{0,3}[:=]?\s{0,3})(\d{4,8})\b/gi;
 
 /**
  * Whether a run of digits starts and is sized like a payment card. The check
@@ -292,12 +399,35 @@ export function redactSecrets(input: string): { text: string; removed: number } 
       return SECRET_NOTE;
     });
   }
-  text = text.replace(LABELLED_SECRET, (whole, label: string, sep: string, _quote: string, value: string) => {
-    if (value.startsWith("[removed")) return whole;
-    if (!/\d/.test(value) && value.length < 16) return whole;
+  const note = (kept: string) => {
     removed++;
-    return `${label}${sep}${SECRET_NOTE}`;
+    return `${kept}${SECRET_NOTE}`;
+  };
+  text = text.replace(AUTH_HEADER, (_whole, label: string) => note(label));
+  text = text.replace(BEARER, (_whole, label: string) => note(label));
+  text = text.replace(URL_PASSWORD, (_whole, start: string) => `${note(start)}@`);
+  type Groups = { label?: string; before?: string; kq?: string; name?: string; sep: string; quoted?: string; bare?: string };
+  const groupsOf = (args: unknown[]) => args[args.length - 1] as Groups;
+  // In ordinary writing the value has to look like a credential.
+  const looksSecret = (value: string) => value.length >= 6 && (/\d/.test(value) || value.length >= 16);
+  text = text.replace(LABELLED_SECRET, (whole: string, ...args: unknown[]) => {
+    const g = groupsOf(args);
+    const value = g.quoted ?? g.bare ?? "";
+    if (value.startsWith("[removed") || !looksSecret(value)) return whole;
+    return note(`${g.label}${g.sep}`);
   });
+  text = text.replace(NAMED_SECRET, (whole: string, ...args: unknown[]) => {
+    const g = groupsOf(args);
+    const name = g.name ?? "";
+    const value = g.quoted ?? g.bare ?? "";
+    if (value.startsWith("[removed") || !namesSecret(name) || isTokenLimit(name, value)) return whole;
+    // Written the way a machine reads it (NAME=value, an all-capitals name, or
+    // a quoted key), the value is a credential whatever it looks like.
+    const machine = g.kq !== "" || g.sep === "=" || (/^[A-Z0-9_]+$/.test(name) && name.includes("_"));
+    if (!machine && !looksSecret(value)) return whole;
+    return note(`${g.before}${g.kq}${name}${g.kq}${g.sep}`);
+  });
+  text = text.replace(ONE_TIME_CODE, (_whole, label: string) => note(label));
   text = text.replace(/\b\d(?:[ -]?\d){12,18}\b/g, (candidate) => {
     const digits = candidate.replace(/[ -]/g, "");
     if (!cardShaped(digits) || !luhnValid(digits)) return candidate;
@@ -329,9 +459,9 @@ function firstLine(text: string): string {
 export function fallbackSuggestion(rawContent: string, subject?: string): ParsedCaptureCard {
   const raw = typeof rawContent === "string" ? rawContent.trim() : "";
   const head = cleanString(subject, 200) || firstLine(raw) || "Captured item";
-  const title = head.length > 120 ? `${head.slice(0, 119)}\u2026` : head;
+  const title = head.length > 120 ? `${cutText(head, 119)}\u2026` : head;
   const suggestion: ParsedCaptureCard = { id: "s1", title, confidence: 0, parsed: false };
-  if (raw && raw !== title) suggestion.notes = raw.slice(0, 2000);
+  if (raw && raw !== title) suggestion.notes = cutText(raw, 2000);
   return suggestion;
 }
 

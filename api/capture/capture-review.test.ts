@@ -481,3 +481,178 @@ describe("POST /api/capture/batch", () => {
     expect((queue()[1].raw_metadata as Row).fb_mode).toBe("digest");
   });
 });
+
+// From the live test and the review of pull request 98.
+describe("fixes after live testing", () => {
+  const ID = "33333333-3333-4333-8333-333333333333";
+  const row = (over: Row = {}) => ({
+    id: ID, user_id: USER, status: "ready", source: "email", raw_content: "Send the agenda", raw_metadata: {},
+    parsed_cards: null, created_at: new Date().toISOString(), snoozed_until: null, ...over,
+  });
+  const act = async (path: string, body: Row = {}) => {
+    const res = await app.request(`/api/capture/${path}`, {
+      method: "POST",
+      headers: { Authorization: PAT, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, body: (await res.json()) as { ok: boolean; data?: Row; error?: { code: string } } };
+  };
+
+  it("does not let dismiss overwrite a capture that was added, expired or otherwise finished", async () => {
+    for (const status of ["auto_added", "expired", "added"]) {
+      db = new FakeDb();
+      db.seed("capture_queue", [row({ status })]);
+      const out = await act(`${ID}/dismiss`);
+      expect(out.status).toBe(409);
+      expect(out.body.error?.code).toBe("NOT_IN_INBOX");
+      expect(queue()[0].status).toBe(status);
+    }
+  });
+
+  it("still dismisses what is in the inbox, and answers the same for one already dismissed", async () => {
+    db.seed("capture_queue", [row()]);
+    expect((await act(`${ID}/dismiss`)).status).toBe(200);
+    expect(queue()[0].status).toBe("dismissed");
+    expect((await act(`${ID}/dismiss`)).status).toBe(200);
+  });
+
+  it("does not snooze a capture that is no longer in the inbox", async () => {
+    db.seed("capture_queue", [row({ status: "dismissed" })]);
+    const out = await act(`${ID}/snooze`, { minutes: 30 });
+    expect(out.status).toBe(409);
+    expect(queue()[0].snoozed_until).toBeNull();
+  });
+
+  it("answers 404, not 500, for an id that is not an id", async () => {
+    db.seed("capture_queue", [row()]);
+    // What the database answers when asked for a row by an id that is not a uuid.
+    const notAnId = { code: "22P02", message: 'invalid input syntax for type uuid: "not-a-uuid"' };
+    db.failOnce("capture_queue", "update", notAnId);
+    expect((await act("not-a-uuid/dismiss")).status).toBe(404);
+    db.failOnce("capture_queue", "update", notAnId);
+    expect((await act("not-a-uuid/snooze")).status).toBe(404);
+  });
+
+  it("answers an empty page, with the real total, for an offset past the end", async () => {
+    db.seed("capture_queue", [row()]);
+    // What the database answers when the range starts past the last row.
+    // Twice: the expiry sweep reads the table first, then the page is read.
+    db.failOnce("capture_queue", "select", { code: "PGRST103", message: "Requested range not satisfiable" }, 2);
+    const { status, body } = await get("?offset=5000");
+    expect(status).toBe(200);
+    expect(body.data).toMatchObject({ items: [], total: 1, has_more: false, offset: 5000 });
+  });
+
+  it("stores content with emoji and NUL characters instead of failing", async () => {
+    const { status } = await post({ content: "a" + "\u{1F600}".repeat(6000) + "\u0000", source: "email" });
+    expect(status).toBe(200);
+    const stored = queue()[0].raw_content as string;
+    expect(stored.length).toBeLessThanOrEqual(10_000);
+    expect(() => encodeURIComponent(stored)).not.toThrow();
+    expect(stored).not.toContain("\u0000");
+  });
+
+  it("refuses content that is empty once it is cleaned, alone or in a batch", async () => {
+    expect((await post({ content: "\u0000 \ud800", source: "email" })).status).toBe(400);
+    const res = await app.request("/api/capture/batch", {
+      method: "POST",
+      headers: { Authorization: PAT, "Content-Type": "application/json" },
+      body: JSON.stringify({ items: [{ content: "\u0000" }] }),
+    });
+    expect(res.status).toBe(400);
+    expect(queue()).toEqual([]);
+  });
+
+  it("cleans batch items the same way", async () => {
+    const res = await app.request("/api/capture/batch", {
+      method: "POST",
+      headers: { Authorization: PAT, "Content-Type": "application/json" },
+      body: JSON.stringify({ items: [{ content: "b" + "\u{1F600}".repeat(6000) }, { content: "Call\u0000 Sam" }] }),
+    });
+    expect(res.status).toBe(201);
+    for (const r of queue()) {
+      expect(() => encodeURIComponent(r.raw_content as string)).not.toThrow();
+      expect(JSON.stringify(r)).not.toContain("\\u0000");
+    }
+  });
+
+  it("takes a message with a 600 character id once", async () => {
+    const source_id = "m".repeat(600);
+    const first = await post({ content: "Send the agenda", source: "email", source_id });
+    const second = await post({ content: "Send the agenda", source: "email", source_id });
+    expect(second.body.data).toMatchObject({ captureId: first.body.data.captureId, duplicate: true });
+    expect(queue()).toHaveLength(1);
+  });
+
+  describe("the hand-off to processing", () => {
+    it("tries again when the processing function answers with an error", async () => {
+      fetchSpy.mockImplementationOnce(async () => new Response("{}", { status: 500 }));
+      await post({ content: "Send the agenda", source: "email" });
+      expect(await processCalls()).toHaveLength(2);
+    });
+
+    it("tries again when the call itself fails, and gives up after the second failure", async () => {
+      fetchSpy.mockImplementation(async () => { throw new Error("network"); });
+      await post({ content: "Send the agenda", source: "email" });
+      expect(await processCalls()).toHaveLength(2);
+    });
+
+    it("hands a repeat to processing again when the first copy has been waiting too long", async () => {
+      await post({ content: "Send the agenda", source: "email", source_id: "m1" });
+      expect(await processCalls()).toHaveLength(1);
+      // The first hand-off was lost: ten minutes on, the capture is still waiting.
+      queue()[0].created_at = new Date(Date.now() - 10 * 60_000).toISOString();
+      const again = await post({ content: "Send the agenda", source: "email", source_id: "m1" });
+      expect(again.body.data.duplicate).toBe(true);
+      const calls = await processCalls();
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({ capture_id: queue()[0].id, allow_auto_add: true });
+    });
+
+    // From the second review of pull request 98: the repeat used to carry its
+    // own caller's permission, so an agent's capture could be added unreviewed.
+    it("keeps an agent's capture review only when someone else repeats it", async () => {
+      const message = { content: "Send the agenda", source: "email", source_id: "m1" };
+      await post({ ...message, secret: undefined }, { Authorization: PAT });
+      queue()[0].created_at = new Date(Date.now() - 10 * 60_000).toISOString();
+      await post(message);
+      expect((await processCalls()).map((c) => c.allow_auto_add)).toEqual([false, false]);
+    });
+
+    it("keeps it review only when an agent repeats a capture that was allowed to add", async () => {
+      const message = { content: "Send the agenda", source: "email", source_id: "m1" };
+      await post(message);
+      queue()[0].created_at = new Date(Date.now() - 10 * 60_000).toISOString();
+      await post({ ...message, secret: undefined }, { Authorization: PAT });
+      expect((await processCalls()).map((c) => c.allow_auto_add)).toEqual([true, false]);
+    });
+
+    it("does not let an agent overwrite or crowd out the review only mark", async () => {
+      for (const metadata of [
+        { fb_review_only: false, "\u0000fb_review_only": false },
+        { blob: "x".repeat(6000) },
+      ]) {
+        db.tables.capture_queue = [];
+        fetchSpy.mockClear();
+        const { waitUntil } = await import("@vercel/functions");
+        vi.mocked(waitUntil).mockClear();
+        const message = { content: "Send the agenda", source: "email", source_id: "m1", metadata };
+        await post({ ...message, secret: undefined }, { Authorization: PAT });
+        expect(queue()).toHaveLength(1);
+        expect(queue()[0].raw_metadata).toEqual({ fb_review_only: true });
+        queue()[0].created_at = new Date(Date.now() - 10 * 60_000).toISOString();
+        await post(message);
+        expect((await processCalls()).map((c) => c.allow_auto_add)).toEqual([false, false]);
+      }
+    });
+
+    it("does not hand a repeat over again when the first copy is fresh, or already read", async () => {
+      await post({ content: "Send the agenda", source: "email", source_id: "m1" });
+      await post({ content: "Send the agenda", source: "email", source_id: "m1" });
+      queue()[0].created_at = new Date(Date.now() - 10 * 60_000).toISOString();
+      queue()[0].status = "ready";
+      await post({ content: "Send the agenda", source: "email", source_id: "m1" });
+      expect(await processCalls()).toHaveLength(1);
+    });
+  });
+});

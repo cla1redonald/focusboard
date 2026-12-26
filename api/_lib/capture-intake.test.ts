@@ -164,10 +164,12 @@ describe("metadata and ids", () => {
 
     it("drops a very long crafted string quickly, without running the patterns over it", () => {
       const raw = { note: crafted(200_000), subject: "Agenda" };
-      const started = performance.now();
+      // CPU time, not wall-clock time: a paused or busy test worker does not count.
+      const before = process.cpuUsage();
       expect(cleanMetadata(raw)).toEqual({});
       expect(prepare({ metadata: raw }).row.raw_metadata).toEqual({});
-      expect(performance.now() - started).toBeLessThan(500);
+      const used = process.cpuUsage(before);
+      expect((used.user + used.system) / 1000).toBeLessThan(500);
     });
 
     it("never hands the patterns a string longer than the limit", async () => {
@@ -201,7 +203,12 @@ describe("metadata and ids", () => {
     expect(sourceIdFrom({}, { message_id: "m2" })).toBe("m2");
     expect(sourceIdFrom({}, { source_id: 42 })).toBe("42");
     expect(sourceIdFrom({ source_id: "" }, { message_id: "  " })).toBeNull();
-    expect(sourceIdFrom({ source_id: "x".repeat(501) }, {})).toBeNull();
+    // Found in live testing: a 600 character id was ignored, so the same
+    // message sent twice was stored twice. The id is hashed before it is
+    // stored, so its length costs nothing. A mail Message-ID can be 998 long.
+    expect(sourceIdFrom({ source_id: "x".repeat(600) }, {})).toBe("x".repeat(600));
+    expect(sourceIdFrom({ source_id: "x".repeat(2000) }, {})).toBe("x".repeat(2000));
+    expect(sourceIdFrom({ source_id: "x".repeat(2001) }, {})).toBeNull();
   });
 
   it("derives a key that is the same for the same source and id, and different otherwise", () => {
@@ -467,5 +474,115 @@ describe("expireDue", () => {
     });
     expect(await expireDue(db.client() as never, USER, settings, NOW_MS)).toEqual([]);
     expect(db.rows("capture_queue")[0].status).toBe("ready");
+  });
+});
+
+// Each of these came from the live test or the review of pull request 98.
+describe("fixes after live testing", () => {
+  const emoji = "\u{1F600}";
+  const wellFormed = (text: string) =>
+    !/[\ud800-\udbff](?![\udc00-\udfff])|(?:^|[^\ud800-\udbff])[\udc00-\udfff]|\u0000/.test(text);
+  // Built at run time so the repo's secret scan has nothing to find in this file.
+  const key = "AK" + "IA" + "ABCDEFGHIJKLMNOP";
+
+  it("cuts long content before an emoji, not through it", () => {
+    const out = prepare({ content: "a" + emoji.repeat(6000) });
+    expect(out.row.raw_content.length).toBeLessThanOrEqual(10_000);
+    expect(out.row.raw_content.length).toBeGreaterThan(9_990);
+    expect(wellFormed(out.row.raw_content)).toBe(true);
+    expect(() => encodeURIComponent(out.row.raw_content)).not.toThrow();
+  });
+
+  it("takes NUL characters and broken characters out of content, and keeps the rest", () => {
+    expect(prepare({ content: "Call\u0000 Sam \ud83d about the lease" }).row.raw_content).toBe("Call Sam  about the lease");
+  });
+
+  it("builds a digest suggestion the database will take from text full of emoji", () => {
+    const out = prepare({
+      settings: normalizeCaptureSettings({ modes: { email: "digest" } }),
+      content: "ab" + emoji.repeat(3000),
+      metadata: {},
+    });
+    const card = out.row.parsed_cards![0];
+    expect(wellFormed(card.title)).toBe(true);
+    expect(wellFormed(card.notes ?? "")).toBe(true);
+  });
+
+  it("removes secrets and unstorable characters from nested metadata", () => {
+    const cleaned = cleanMetadata({
+      subject: "Agenda\u0000",
+      details: { token: `use ${key} here`, list: [`again ${key}`, 3, { deep: `and ${key}` }] },
+      count: 3,
+      flag: true,
+      nothing: null,
+    });
+    expect(JSON.stringify(cleaned)).not.toContain(key);
+    expect(cleaned).toEqual({
+      subject: "Agenda",
+      details: {
+        token: "use [removed: looked like a secret] here",
+        list: ["again [removed: looked like a secret]", 3, { deep: "and [removed: looked like a secret]" }],
+      },
+      count: 3,
+      flag: true,
+      nothing: null,
+    });
+  });
+
+  it("drops what is nested deeper than anything a real sender uses, without searching it", () => {
+    let deep: Record<string, unknown> = { v: key };
+    for (let i = 0; i < 12; i++) deep = { d: deep };
+    const cleaned = cleanMetadata({ subject: "Agenda", deep });
+    expect(cleaned.subject).toBe("Agenda");
+    expect(JSON.stringify(cleaned)).not.toContain(key);
+    expect(JSON.stringify(cleaned)).not.toContain('"v"');
+  });
+
+  it("removes secrets from an item the caller already split, in both modes that store it", () => {
+    const preparsed = { title: `Rotate ${key} today`, notes: `old one was ${key}\u0000`, confidence: 0, parsed: false };
+    for (const mode of ["review", "digest"] as const) {
+      const out = prepare({ settings: normalizeCaptureSettings({ modes: { email: mode } }), preparsed });
+      const card = out.row.parsed_cards![0];
+      expect(card.title).toBe("Rotate [removed: looked like a secret] today");
+      expect(card.notes).toBe("old one was [removed: looked like a secret]");
+      expect(JSON.stringify(out.row)).not.toContain(key);
+    }
+  });
+
+  it("expires what is due even when more than 500 shown items are not due yet", async () => {
+    const settings = normalizeCaptureSettings({ retentionDays: 14 });
+    const row = (id: string, shownDaysAgo: number) => ({
+      id, user_id: USER, status: "ready", source: "email", raw_content: "Water the plants", raw_metadata: {},
+      parsed_cards: [{ id: "s1", title: "Water the plants", confidence: 0.9 }],
+      created_at: new Date(NOW_MS - 60 * DAY).toISOString(), snoozed_until: null,
+      first_shown_at: new Date(NOW_MS - shownDaysAgo * DAY).toISOString(), expired_at: null,
+    });
+    const db = new FakeDb();
+    db.seed("capture_queue", [...Array.from({ length: 520 }, (_, i) => row(`recent-${i}`, 2)), row("old", 15)]);
+    expect(await expireDue(db.client() as never, USER, settings, NOW_MS)).toEqual(["old"]);
+  });
+});
+
+// From the second review of pull request 98: the fb_ test ran on the key as
+// sent, and the key was cleaned afterwards, so it could turn into a marker.
+describe("metadata keys that change when they are cleaned", () => {
+  it.each([
+    ["a NUL before the prefix", "\u0000fb_mode"],
+    ["a NUL inside the prefix", "f\u0000b_redacted"],
+    ["half a character before the prefix", "\ud800fb_skip"],
+    ["the other half inside capitals", "FB\udc00_mode"],
+    ["the marker for a review only caller", "fb_review_only\u0000"],
+  ])("does not let a marker through with %s", (_what, key) => {
+    expect(cleanMetadata({ [key]: "digest", channel: "ops" })).toEqual({ channel: "ops" });
+  });
+
+  it("keeps the key that was sent clean when two become the same, in either order and at any depth", () => {
+    expect(cleanMetadata({ "\u0000from": "a", from: "b" })).toEqual({ from: "b" });
+    expect(cleanMetadata({ from: "b", "from\u0000": "a" })).toEqual({ from: "b" });
+    expect(cleanMetadata({ deep: { "\u0000from": "a", from: "b" } })).toEqual({ deep: { from: "b" } });
+  });
+
+  it("keeps the first when neither was sent clean", () => {
+    expect(cleanMetadata({ "\u0000from": "a", "from\u0000": "b" })).toEqual({ from: "a" });
   });
 });

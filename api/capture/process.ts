@@ -32,6 +32,22 @@ import type { CaptureQueueItem, ParsedCaptureCard } from "../../src/app/captureT
 
 const IN_PIPELINE = ["pending", "processing"];
 
+/**
+ * How long a claim is honoured. A worker that is killed after claiming a
+ * capture (a timeout, a crash) leaves it in "processing" with nobody working
+ * on it. After this long another trigger may take it over. Longer than any
+ * run of this function can last.
+ */
+const STALE_CLAIM_MS = 15 * 60_000;
+
+/** Compared as bytes, in constant time. Two strings of the same length can differ in byte length. */
+function sameBytes(given: unknown, expected: string | undefined): boolean {
+  if (!expected || typeof given !== "string") return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 async function writeFallback(
   supabase: SupabaseClient,
   capture: Pick<CaptureQueueItem, "id" | "user_id" | "raw_content" | "raw_metadata">
@@ -61,10 +77,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const { capture_id, user_id, internal_secret, allow_auto_add } = req.body || {};
 
   // Authenticate: only callable by the internal trigger with the shared secret.
-  const expectedSecret = process.env.CAPTURE_INTERNAL_SECRET;
-  if (!expectedSecret || typeof internal_secret !== "string" ||
-      internal_secret.length !== expectedSecret.length ||
-      !timingSafeEqual(Buffer.from(internal_secret), Buffer.from(expectedSecret))) {
+  if (!sameBytes(internal_secret, process.env.CAPTURE_INTERNAL_SECRET)) {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
@@ -86,16 +99,38 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // Claim the capture. Scoped to the user and to "pending", so a second
     // trigger for the same capture does nothing (no second model call, no
     // second set of cards) and a capture she already dismissed stays dismissed.
-    const { data: claim, error: claimError } = await supabase
+    // While a capture is being read, processed_at holds the time it was
+    // claimed. The final write replaces it with the time it finished.
+    const claimedAt = new Date().toISOString();
+    let { data: claim, error: claimError } = await supabase
       .from("capture_queue")
-      .update({ status: "processing" })
+      .update({ status: "processing", processed_at: claimedAt })
       .eq("id", capture_id)
       .eq("user_id", user_id)
       .eq("status", "pending")
       .select("*")
       .maybeSingle();
 
+    if (!claimError && !claim) {
+      // Not pending. If it is in "processing" and was claimed long enough ago
+      // that its worker cannot still be running, take it over. The claim time
+      // is part of the condition, so two triggers cannot both take it.
+      const stale = new Date(Date.now() - STALE_CLAIM_MS).toISOString();
+      ({ data: claim, error: claimError } = await supabase
+        .from("capture_queue")
+        .update({ processed_at: claimedAt })
+        .eq("id", capture_id)
+        .eq("user_id", user_id)
+        .eq("status", "processing")
+        .lt("created_at", stale)
+        .or(`processed_at.is.null,processed_at.lt.${stale}`)
+        .select("*")
+        .maybeSingle());
+    }
+
     if (claimError) {
+      // 22P02: the id is not a uuid, so no capture has it.
+      if (claimError.code === "22P02") return res.status(404).json({ error: "Capture item not found" });
       console.error("Capture claim error:", claimError.message);
       return res.status(500).json({ error: "Processing failed" });
     }
@@ -155,15 +190,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // ── Add what is clear, one suggestion at a time ──────────────────────────
     let added = 0;
     if (mayAdd && suggestions.some(isClear)) {
-      // She may have dismissed it while the model was working.
-      const { data: current } = await supabase
-        .from("capture_queue")
-        .select("status")
-        .eq("id", capture.id)
-        .maybeSingle();
-      const stillOurs = IN_PIPELINE.includes((current as { status?: string } | null)?.status ?? "");
+      // She may dismiss it while the model is working, or between two cards.
+      // Asked again before every card, so the gap in which a dismissal can be
+      // missed is one database call, not the whole run. It is not closed
+      // completely: that needs the check and the insert in one transaction.
+      const stillOurs = async () => {
+        const { data: current } = await supabase
+          .from("capture_queue")
+          .select("status")
+          .eq("id", capture.id)
+          .maybeSingle();
+        return IN_PIPELINE.includes((current as { status?: string } | null)?.status ?? "");
+      };
 
-      if (stillOurs) {
+      if (await stillOurs()) {
         const { data: boardRow } = await supabase
           .from("app_state")
           .select("state")
@@ -190,6 +230,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         for (const suggestion of suggestions) {
           if (!isClear(suggestion) || !suggestion.id) continue;
+          if (added > 0 && !(await stillOurs())) break;
           const now = new Date().toISOString();
           const swimlane = suggestion.swimlane ?? "work";
           const order = (orderBySwimlane.get(swimlane) ?? 0) + 1;

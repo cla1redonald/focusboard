@@ -82,6 +82,19 @@ describe("state reducer", () => {
       expect(result.current.state.cards.find((c) => c.id === "cap_c1_s1")?.title).toBe("Send the agenda");
     });
 
+    // From the review of pull request 98: an empty id was kept, so every such
+    // card shared the id "" and the second one could never be told apart.
+    it("makes its own id when the id it is given is empty", () => {
+      const { result } = renderHook(() => useAppState());
+      const blank = { type: "ADD_CARD_WITH_DATA", column: "backlog", title: "Blank", swimlane: "work", data: { id: "" } } as const;
+      act(() => result.current.dispatch(blank));
+      act(() => result.current.dispatch(blank));
+      const idsNow = result.current.state.cards.map((c) => c.id);
+      expect(idsNow).toHaveLength(2);
+      expect(idsNow.every((id) => id.startsWith("mock-id-"))).toBe(true);
+      expect(new Set(idsNow).size).toBe(2);
+    });
+
     it("still makes its own id when none is given", () => {
       const { result } = renderHook(() => useAppState());
       act(() =>

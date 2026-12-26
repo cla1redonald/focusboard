@@ -92,6 +92,8 @@ describe("CaptureSettingsSection", () => {
     const note = screen.getByText(/arrives with an API token is never added for you/);
     expect(note).toHaveTextContent("email, the Share Sheet shortcut, browser clips and WhatsApp forwards all come through");
     expect(note).toHaveTextContent("Add when clear only adds cards from the Slack message shortcut when you use it yourself, and from the add-card webhook.");
+    // Found in live testing: the note left out the third way in.
+    expect(note).toHaveTextContent("A request sent straight to the capture address with the webhook secret, or from this app while you are signed in, can also add cards.");
   });
 
   it("says when expiry is not active yet, and only then", () => {
@@ -101,5 +103,10 @@ describe("CaptureSettingsSection", () => {
     expect(screen.queryByText(/Not active yet/)).toBeNull();
     rerender(<CaptureSettingsSection settings={DEFAULT_SETTINGS} onChange={vi.fn()} expiryAvailable={null} />);
     expect(screen.queryByText(/Not active yet/)).toBeNull();
+  });
+
+  it("says what choosing a shorter period does to items already past it", () => {
+    render(<CaptureSettingsSection settings={DEFAULT_SETTINGS} onChange={vi.fn()} />);
+    expect(screen.getByText(/Choosing a shorter period expires anything already past it/)).toBeInTheDocument();
   });
 });

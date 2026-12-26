@@ -128,6 +128,25 @@ describe("POST /api/webhook/add-card", () => {
     expect(JSON.stringify(queue())).not.toContain(key);
   });
 
+  // Found in live testing: the "source" label went onto the card as it was sent.
+  it("removes a secret from the source label too, in both paths", async () => {
+    const key = ["sk", "ant", "z9y8x7w6v5u4t3s2r1q0p9o8"].join("-");
+    await call({ title: "Rotate the key", source: `Shortcut ${key}`, secret: HOOK });
+    setMode("add");
+    await call({ title: "Rotate the other key", source: `Shortcut ${key}`, secret: HOOK });
+    expect(db.rows("cards")).toHaveLength(1);
+    expect(JSON.stringify(queue())).not.toContain(key);
+    expect(JSON.stringify(db.rows("cards"))).not.toContain(key);
+  });
+
+  it("cuts a long title between characters, and stores no NUL", async () => {
+    setMode("add");
+    await call({ title: "ab" + "\u{1F600}".repeat(400) + "\u0000", secret: HOOK });
+    const title = (db.rows("cards")[0].card_json as { title: string }).title;
+    expect(() => encodeURIComponent(title)).not.toThrow();
+    expect(title).not.toContain("\u0000");
+  });
+
   it.each([
     ["a wrong secret", { title: "x", secret: "nope" }],
     ["a secret of the right length but wrong value", { title: "x", secret: "x".repeat(HOOK.length) }],

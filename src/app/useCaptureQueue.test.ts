@@ -1049,6 +1049,134 @@ describe("ignore things like this, and its undo", () => {
   });
 });
 
+// From the review of pull request 98.
+describe("fixes after review", () => {
+  it("tries an expiry again after its write failed", async () => {
+    db.seed("capture_queue", [capture("old", { first_shown_at: iso(NOW - 8 * DAY) })]);
+    db.failOnce("capture_queue", "update");
+    const hook = mount(USER, { retentionDays: 7 });
+    await loaded(hook, 1);
+    await waitFor(() => expect(updates()).toBe(1));
+    expect(stored("old").status).toBe("ready");
+    // The next look at the list (a tick, or a change from the server) tries again.
+    await act(async () => {
+      await hook.result.current.fetchItems();
+    });
+    await waitFor(() => expect(stored("old").status).toBe("expired"));
+  });
+
+  it("shows the newest answer when two fetches answer out of order", async () => {
+    type Answer = { data: unknown; error: null; count: number | null };
+    const gates: ((answer: Answer) => void)[] = [];
+    const chain: Record<string, unknown> = {};
+    const proxy: unknown = new Proxy(chain, {
+      get: (_target, key) =>
+        key === "then"
+          ? (resolve: (answer: Answer) => void) => {
+              gates.push(resolve);
+            }
+          : () => proxy,
+    });
+    const client = { from: () => proxy } as unknown as CaptureClient;
+    const hook = renderHook(() => useCaptureQueue(USER, { client, now }));
+    await waitFor(() => expect(gates).toHaveLength(2));
+    let second: Promise<void> | undefined;
+    act(() => {
+      second = hook.result.current.fetchItems();
+    });
+    await waitFor(() => expect(gates).toHaveLength(4));
+    const open = (id: string): Answer => ({ data: [capture(id)], error: null, count: 1 });
+    const none: Answer = { data: [], error: null, count: null };
+    // The later fetch answers first, then the earlier one arrives with older rows.
+    await act(async () => {
+      gates[2](open("newer"));
+      gates[3](none);
+      await second;
+    });
+    expect(ids(hook)).toEqual(["newer"]);
+    await act(async () => {
+      gates[0](open("older"));
+      gates[1](none);
+      await settle();
+    });
+    expect(ids(hook)).toEqual(["newer"]);
+    expect(hook.result.current.loading).toBe(false);
+  });
+
+  it("keeps what was added for her on screen when that part of the list fails to load", async () => {
+    db.seed("capture_queue", [
+      capture("open"),
+      capture("auto", {
+        status: "auto_added",
+        parsed_cards: [{ id: "s1", title: "Pay the deposit", confidence: 0.95, parsed: true, auto: true, decision: "accepted", cardId: "cap_auto_s1" }],
+      }),
+    ]);
+    const hook = mount();
+    await loaded(hook, 2);
+    // The first read of the next fetch (open captures) works, the second
+    // fails. The failure is set only once the first read has gone through.
+    db.beforeNext("capture_queue", "select", () => undefined);
+    db.beforeNext("capture_queue", "select", async () => {
+      await settle();
+      db.failOnce("capture_queue", "select");
+    });
+    await act(async () => {
+      await hook.result.current.fetchItems();
+    });
+    expect(hook.result.current.addedForYou.map((a) => a.suggestion.title)).toEqual(["Pay the deposit"]);
+    expect(ids(hook).sort()).toEqual(["auto", "open"]);
+    expect(hook.result.current.loadError).toBe(true);
+  });
+
+  it("stops saying it is loading when she signs out in the middle of a fetch", async () => {
+    db.seed("capture_queue", [capture("a")]);
+    const release = db.hold("capture_queue", "select");
+    const hook = mount();
+    await waitFor(() => expect(hook.result.current.loading).toBe(true));
+    hook.rerender({ uid: null, cfg: undefined, ok: true });
+    expect(hook.result.current.loading).toBe(false);
+    release();
+    await act(settle);
+    expect(hook.result.current.loading).toBe(false);
+    expect(hook.result.current.items).toEqual([]);
+  });
+
+  it("counts captures beyond the loaded page again as time passes, so one whose snooze ends is counted", async () => {
+    // Collect the hook's own 30 second ticks so the test can fire them by hand.
+    const ticks: (() => void)[] = [];
+    const real = window.setInterval.bind(window);
+    const spy = vi.spyOn(window, "setInterval").mockImplementation(((run: () => void, ms?: number) => {
+      if (ms !== 30_000) return real(run, ms);
+      ticks.push(run);
+      return 0;
+    }) as unknown as typeof window.setInterval);
+    try {
+      db.seed(
+        "capture_queue",
+        Array.from({ length: 205 }, (_, i) =>
+          capture(`c${i}`, {
+            created_at: iso(NOW - i * 60_000),
+            snoozed_until: i >= 202 ? iso(NOW + 3_600_000) : null,
+          })
+        )
+      );
+      const hook = mount();
+      await loaded(hook, 200);
+      await waitFor(() => expect(hook.result.current.notLoaded).toBe(2));
+      expect(ticks.length).toBeGreaterThan(0);
+      clock = NOW + 2 * 3_600_000;
+      await act(async () => {
+        ticks.forEach((run) => run());
+        await settle();
+      });
+      await waitFor(() => expect(hook.result.current.notLoaded).toBe(5));
+      expect(hook.result.current.waitingCount).toBe(205);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
 describe("shownCandidates", () => {
   const item = (id: string, over: Partial<CaptureQueueItem> = {}): CaptureQueueItem =>
     ({ ...capture(id, { raw_metadata: { fb_mode: "digest" }, source: "slack" }), ...over }) as unknown as CaptureQueueItem;

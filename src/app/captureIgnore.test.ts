@@ -187,4 +187,41 @@ describe("ignoreThingsLikeThis", () => {
     expect(h.toasts[0].message).toBe("Ignoring channel deploys.");
     expect(h.settings().ignore[0]).toMatchObject({ source: "slack", kind: "channel", value: "deploys" });
   });
+
+  // From the review of pull request 98.
+  it("undo leaves a rule for the same sender that she removed and added again herself", async () => {
+    const h = harness();
+    ignoreThingsLikeThis(item(), h.deps);
+    await h.flush();
+    // In Settings, while the toast is still up: she removes the rule, then adds it back.
+    const hers = { ...h.settings().ignore[0], createdAt: "2026-12-25T10:00:03.000Z" };
+    h.set({ ...h.settings(), ignore: [hers] });
+    h.toasts[0].undoAction?.();
+    await h.flush();
+    expect(h.settings().ignore).toEqual([hers]);
+  });
+
+  it("reports a dismissal that threw, instead of leaving the error unhandled", async () => {
+    const h = harness();
+    h.deps.dismissMatching.mockRejectedValueOnce(new Error("offline"));
+    ignoreThingsLikeThis(item(), h.deps);
+    await h.flush();
+    expect(h.deps.onWriteFailed).toHaveBeenCalledTimes(1);
+    // Undo after that still takes the rule out, and has nothing to put back.
+    h.toasts[0].undoAction?.();
+    await h.flush();
+    expect(h.settings().ignore).toEqual([]);
+    expect(h.deps.undoDismiss).not.toHaveBeenCalled();
+    expect(h.deps.onWriteFailed).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports an undo that threw", async () => {
+    const h = harness();
+    h.deps.undoDismiss.mockRejectedValue(new Error("offline"));
+    ignoreThingsLikeThis(item(), h.deps);
+    await h.flush();
+    h.toasts[0].undoAction?.();
+    await h.flush();
+    expect(h.deps.onWriteFailed).toHaveBeenCalledTimes(1);
+  });
 });

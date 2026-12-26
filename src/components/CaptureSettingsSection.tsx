@@ -91,6 +91,8 @@ export function CaptureSettingsSection({ settings, onChange, expiryAvailable }: 
             that is the CLI, MCP and the capture relay, which email, the Share Sheet shortcut, browser clips and
             WhatsApp forwards all come through. So for now Add when clear only adds cards from the Slack message
             shortcut when you use it yourself, and from the add-card webhook.
+            A request sent straight to the capture address with the webhook secret, or from this app while you are
+            signed in, can also add cards. Nothing built into FocusBoard sends one that way today.
           </div>
         </div>
 
@@ -130,7 +132,7 @@ export function CaptureSettingsSection({ settings, onChange, expiryAvailable }: 
             <div className="text-sm font-medium text-gray-900 dark:text-white">Keep unreviewed items for</div>
             <div className="text-xs text-gray-500 dark:text-gray-400">
               Counted from when an item was first shown to you, not from when it arrived. Expired items can be restored
-              from the inbox.
+              from the inbox. Choosing a shorter period expires anything already past it.
             </div>
             {expiryAvailable === false && (
               <div className="mt-1 text-xs text-amber-700 dark:text-amber-400">

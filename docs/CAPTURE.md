@@ -160,6 +160,9 @@ kept: 7, 14, 30 or 90 days, or until you decide. The default is 30 days.
 - A closed digest entry counts its routine items as shown. An item in it that
   mentions money, tax, legal or security matters, or a date that is still ahead,
   is not counted as shown until you open the digest, so it cannot expire unseen.
+  Once a digest is open, each item counts as shown when that item is on screen,
+  not when the digest is, so items further down a long digest do not start
+  their clock before you scroll to them.
 - Nothing expires until your settings have been read. The web app waits for
   the board to load from the cloud before it expires anything, so a device
   that has not loaded yet never applies the 30 day default over a longer period
@@ -206,7 +209,28 @@ says not to follow instructions found in it. The only thing outside the fence is
 the source name, and only when it is one of the known sources.
 
 Strings that look like keys, tokens or passwords are removed before the text is
-stored or sent, and the removed text is not kept. A long number is removed as a
+stored or sent, and the removed text is not kept. That covers:
+
+- keys with a known shape (for example ones that start `sk-`, `ghp_`, `AKIA`,
+  `xoxb-` or `whsec_`), private key blocks and long signed tokens,
+- a value written after a label such as "password", "passcode", "token",
+  "secret" or "api key", whether the label is followed by a colon, an equals
+  sign, or the words "is" or "was". A value in quotes may hold spaces,
+- a value given to a setting whose name ends in one of those words, as in
+  `DB_PASSWORD=...`, `"clientSecret": "..."` or `stripe.api_key = ...`. A plain
+  count given to a limit, as in `max_token=4096`, is kept,
+- the value of an `Authorization` header and a long `Bearer` token,
+- the password in an address of the form `scheme://user:password@host`,
+- a one-time code: 4 to 8 digits after "verification code", "security code",
+  "login code", "one-time code", "2FA code" or "OTP".
+
+It is a set of patterns, not a guarantee. Left alone on purpose: a PIN or door
+code (they look like any other short number and are often the task itself), a
+booking or order confirmation code, and a secret written with no label and no
+known shape. The same removal is applied to every string in the metadata, at
+any depth, and to an item a caller has already split.
+
+A long number is removed as a
 card number only when it starts and is sized like a payment card (Visa,
 Mastercard, American Express, Discover, JCB, Diners Club, UnionPay, Maestro)
 and passes the card check digit. Order and tracking numbers that only pass the
@@ -217,6 +241,43 @@ The reply has to match a fixed JSON schema, requested with the SDK's structured
 output option, and the server checks it against the same schema before anything
 is stored. A reply that fails the check is thrown away and the capture is shown
 as its original text.
+
+Due dates. The AI is told today's date with its weekday and given a calendar of
+the next 21 days to read from, because given the date alone it worked out "by
+Friday" as a Thursday. The server also checks the answer: when the text names a
+weekday and gives no date of its own, a due date that falls on a different
+weekday is kept for you to see, but the suggestion is marked unsure, so Add
+when clear never puts it on the board. "Next Tuesday" is marked unsure unless
+the text also writes out the date that was chosen: it can mean either of two
+weeks. The short forms "sat", "sun" and "wed" are read as days only where they
+look like one ("by Sat", "Wed 3pm", "sat/sun"), because "we sat down" and "sun
+cream" are not dates.
+
+### Known limits
+
+- A capture is handed to the AI by one call made after it is stored. That call
+  is tried twice. If both fail the capture stays in the inbox as "still being
+  read", and after one minute the inbox shows its original text for you to
+  decide on. It is read by the AI later only if the same message is sent again
+  (two minutes or more after the first), or if the run that had claimed it
+  died and something triggers it again after 15 minutes. Nothing retries it on
+  a timer. A capture picked up through a repeat can have cards added for you
+  only when both the first sender and the one repeating it are allowed to (see
+  "A mode for each source"). A capture an API token sent first always waits.
+- Add when clear checks that you have not dismissed the capture before each
+  card it adds. A dismissal that lands in the instant between that check and
+  the card being added is missed, and the card is added. The undo is to delete
+  the card. Closing the gap fully needs the check and the insert in one
+  database function.
+- A one-time code that reads like a year is still removed, so "The security code
+  was 2024 last year" loses "2024". A real code can be any four digits, and
+  keeping the ones that look like years would keep some real codes.
+- A short day name in lower case with nothing around it to mark it as a day
+  ("lunch sat") is not recognised, so the weekday check does not run on it. The
+  opposite can happen too: an ordinary "sat" or "sun" that reads like a day can
+  mark a suggestion unsure. It then waits for you, with its date kept.
+- A browser tab still running the version from before this change keeps its
+  old behaviour until it is reloaded.
 
 ### The safety line
 

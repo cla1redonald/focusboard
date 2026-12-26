@@ -350,6 +350,57 @@ describe("CaptureInbox", () => {
     });
   });
 
+  // From the review of pull request 98: opening a digest marked every item in
+  // it as shown at once, including ones far below the fold, so their expiry
+  // clocks started before she had seen them.
+  describe("an open digest", () => {
+    it("counts each item as shown only when that item is on screen", async () => {
+      const observers: { node: Element | null; fire: () => void }[] = [];
+      class FakeObserver {
+        private callback: IntersectionObserverCallback;
+        private entry: { node: Element | null; fire: () => void };
+        constructor(callback: IntersectionObserverCallback) {
+          this.callback = callback;
+          this.entry = {
+            node: null,
+            fire: () => this.callback([{ isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver),
+          };
+          observers.push(this.entry);
+        }
+        observe(node: Element) {
+          this.entry.node = node;
+        }
+        disconnect() {}
+      }
+      vi.stubGlobal("IntersectionObserver", FakeObserver);
+      const invoice = (id: string, ageMs: number) =>
+        makeItem({
+          id,
+          source: "slack",
+          raw_content: `Your invoice ${id} for £40 is ready`,
+          raw_metadata: { fb_mode: "digest", channel: "alerts" },
+          parsed_cards: [{ id: "s1", title: `Your invoice ${id} for £40 is ready`, confidence: 0, parsed: false }],
+          created_at: iso(NOW - ageMs),
+        });
+      const { onShown, user } = setup([invoice("d1", 60_000), invoice("d2", 120_000), invoice("d3", 180_000)]);
+      await user.click(screen.getByRole("button", { name: /Slack digest/ }));
+      // The digest's own box coming into view says nothing about the items in it.
+      observers.filter((o) => o.node?.hasAttribute("data-digest")).forEach((o) => o.fire());
+      expect(onShown).not.toHaveBeenCalled();
+      observers.find((o) => o.node?.getAttribute("data-capture") === "d2")?.fire();
+      expect(onShown.mock.calls.flatMap((c) => c[0] as string[])).toEqual(["d2"]);
+    });
+  });
+
+  describe("the edit form", () => {
+    it("lists columns by their names, without the name of the icon", async () => {
+      const { user } = setup([makeItem()]);
+      await user.click(screen.getByRole("button", { name: /^Edit/ }));
+      const options = Array.from(screen.getByLabelText("Column").querySelectorAll("option")).map((o) => o.textContent?.trim());
+      expect(options).toEqual(DEFAULT_COLUMNS.map((c) => c.title));
+    });
+  });
+
   describe("what counts as shown", () => {
     it("reports rendered captures as shown where the browser cannot observe visibility", () => {
       const { onShown } = setup([makeItem(), makeItem({ id: "cap-2" })]);

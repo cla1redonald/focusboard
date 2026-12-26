@@ -211,7 +211,7 @@ function SuggestionRow({
           <select value={column} onChange={(e) => setColumn(e.target.value)} aria-label="Column" className={field}>
             {sortedColumns.map((col) => (
               <option key={col.id} value={col.id}>
-                {col.icon} {col.title}
+                {col.title}
               </option>
             ))}
           </select>
@@ -245,7 +245,7 @@ function SuggestionRow({
                   aria-pressed={selected}
                   onClick={() => setChosenTags((prev) => (selected ? prev.filter((t) => t !== tag.id) : [...prev, tag.id]))}
                   className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium transition ${
-                    selected ? "ring-2 ring-emerald-500/40" : "opacity-50 hover:opacity-80"
+                    selected ? "ring-2 ring-emerald-500/40" : "opacity-50 hover:opacity-80 dark:opacity-70 dark:hover:opacity-100"
                   }`}
                   style={{ backgroundColor: `${tag.color}20`, color: tag.color }}
                 >
@@ -407,7 +407,7 @@ function ExpiryNote({ item, settings, nowMs }: { item: CaptureQueueItem; setting
   );
 }
 
-function CaptureCard({ item, inDigest, ...rest }: { item: CaptureQueueItem; inDigest?: boolean } & RowProps) {
+function CaptureCard({ item, ...rest }: { item: CaptureQueueItem } & RowProps) {
   const { nowMs, settings, onDismissCapture, onSnooze, onIgnore, onShown } = rest;
   const [showOriginal, setShowOriginal] = React.useState(false);
   const source = SOURCE_CONFIG[item.source];
@@ -415,8 +415,9 @@ function CaptureCard({ item, inDigest, ...rest }: { item: CaptureQueueItem; inDi
   const suggestions = suggestionsOf(item, nowMs);
   const open = suggestions.filter((s) => !s.decision);
   const rule = ignoreRuleFor(item.source, item.raw_metadata);
-  // Inside a digest the digest entry decides when its items count as shown.
-  const ref = useShown(inDigest || item.first_shown_at !== null ? [] : [item.id], onShown);
+  // The same inside an open digest: each item counts as shown when it is on
+  // screen itself, not when the digest it sits in is.
+  const ref = useShown(item.first_shown_at !== null ? [] : [item.id], onShown);
   const onlyRaw = suggestions.length === 1 && suggestions[0].parsed === false && !suggestions[0].notes;
 
   return (
@@ -505,7 +506,10 @@ function DigestEntry({ entry, ...rest }: { entry: Extract<InboxEntry<CaptureQueu
   const unseen = shownCandidates(entry, expanded, nowMs).filter(
     (id) => entry.items.find((item) => item.id === id)?.first_shown_at === null
   );
-  const ref = useShown(unseen, onShown);
+  // Closed, the one line stands for its routine items. Open, each item reports
+  // for itself (see CaptureCard), so a long digest does not start the expiry
+  // clock on items she has not scrolled to.
+  const ref = useShown(expanded ? [] : unseen, onShown);
 
   return (
     <div
@@ -546,7 +550,7 @@ function DigestEntry({ entry, ...rest }: { entry: Extract<InboxEntry<CaptureQueu
       {expanded && (
         <div className="mt-2 space-y-2">
           {waiting.map((item) => (
-            <CaptureCard key={item.id} item={item} inDigest {...rest} />
+            <CaptureCard key={item.id} item={item} {...rest} />
           ))}
         </div>
       )}

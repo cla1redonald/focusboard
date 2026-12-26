@@ -8,6 +8,7 @@ import {
   captureCardId,
   cardFromSuggestion,
   countWaiting,
+  cutText,
   expiresAt,
   fallbackSuggestion,
   ignoreRuleFor,
@@ -24,11 +25,22 @@ import {
   shouldExpire,
   similarTitle,
   statedDates,
+  storableText,
   suggestionsOf,
   utcDayKey,
   withIds,
 } from "./captureRules";
 import type { CaptureQueueItem } from "./captureTypes";
+
+/**
+ * CPU time this process has used, in milliseconds. The timing tests measure
+ * this instead of the clock, so a paused or busy test worker cannot fail them.
+ * Read through globalThis because the web tests are typed without Node.
+ */
+function cpuMs(): number {
+  const usage = (globalThis as unknown as { process: { cpuUsage(): { user: number; system: number } } }).process.cpuUsage();
+  return (usage.user + usage.system) / 1000;
+}
 
 const NOW = Date.parse("2026-12-25T10:00:00.000Z");
 const DAY = 86_400_000;
@@ -279,9 +291,10 @@ describe("redactSecrets", () => {
       ["dashed digits", "", "1-1 "],
     ])("finishes quickly on %s", (_name, prefix, unit) => {
       const input = prefix + repeated(unit, 100_000);
-      const started = performance.now();
+      // CPU time, not wall-clock time: a paused or busy test worker does not count.
+      const before = cpuMs();
       redactSecrets(input);
-      expect(performance.now() - started).toBeLessThan(1000);
+      expect(cpuMs() - before).toBeLessThan(1000);
     });
 
     it("still removes a long real-sized token and key block whole", () => {
@@ -332,9 +345,10 @@ describe("redactSecrets", () => {
       ["key prefixes with a long tail", `sk-${part(9000)} `],
     ])("finishes quickly on %s", (_name, unit) => {
       const input = repeated(unit, 200_000);
-      const started = performance.now();
+      // CPU time, not wall-clock time: a paused or busy test worker does not count.
+      const before = cpuMs();
       redactSecrets(input);
-      expect(performance.now() - started).toBeLessThan(1000);
+      expect(cpuMs() - before).toBeLessThan(1000);
     });
 
     it("removes an unfinished key block to the end of the text", () => {
@@ -671,5 +685,157 @@ describe("addIgnoreRule", () => {
     const rule = next.ignore[0];
     const reordered = { retentionDays: next.retentionDays, ignore: [{ value: rule.value, createdAt: rule.createdAt, kind: rule.kind, source: rule.source, id: rule.id }], modes: {} };
     expect(normalizeCaptureSettings(JSON.parse(JSON.stringify(reordered)))).toEqual(next);
+  });
+});
+
+// Found in live testing: the label pattern needed a word edge before
+// "password", and an underscore is not one, so DB_PASSWORD=... got through.
+// Every value below is made up and built at run time.
+describe("redactSecrets, labels written as names", () => {
+  const value = "Zx9" + "kQ2" + "mP7w";
+  const NOTE = "[removed: looked like a secret]";
+
+  it.each<[string, string, string]>([
+    ["an environment variable", `DB_PASSWORD=${value}`, `DB_PASSWORD=${NOTE}`],
+    ["an environment variable with a colon", `POSTGRES_PASSWORD: ${value}`, `POSTGRES_PASSWORD: ${NOTE}`],
+    ["a client secret in capitals", `CLIENT_SECRET=${value}`, `CLIENT_SECRET=${NOTE}`],
+    ["a client secret in lower case", `client_secret: ${value}`, `client_secret: ${NOTE}`],
+    ["a JSON key", `{"client_secret": "${value}"}`, `{"client_secret": ${NOTE}}`],
+    ["a camel case JSON key", `{"apiKey":"${value}"}`, `{"apiKey":${NOTE}}`],
+    ["a cloud secret key", `AWS_SECRET_ACCESS_KEY=${value}`, `AWS_SECRET_ACCESS_KEY=${NOTE}`],
+    ["a hosting token", `GITHUB_TOKEN=${value}`, `GITHUB_TOKEN=${NOTE}`],
+    ["a signing secret", `SLACK_SIGNING_SECRET=${value}`, `SLACK_SIGNING_SECRET=${NOTE}`],
+    ["a header name", `X-Api-Key: ${value}`, `X-Api-Key: ${NOTE}`],
+    ["a machine name with a plain word as its value", "DB_PASSWORD=sunshine", `DB_PASSWORD=${NOTE}`],
+  ])("removes the value of %s", (_what, input, expected) => {
+    expect(redactSecrets(`set ${input} today`)).toEqual({ text: `set ${expected} today`, removed: 1 });
+  });
+
+  it("removes a quoted value that has spaces in it", () => {
+    const phrase = ["correct", "horse", "battery", "staple42"].join(" ");
+    expect(redactSecrets(`password: "${phrase}" for the wiki`)).toEqual({
+      text: `password: ${NOTE} for the wiki`,
+      removed: 1,
+    });
+  });
+
+  it("removes a bearer token, with or without the header name", () => {
+    const token = "abc" + "DEF" + "0123456789" + "ghijklmnop";
+    expect(redactSecrets(`Authorization: Bearer ${token}`).text).toBe(`Authorization: Bearer ${NOTE}`);
+    expect(redactSecrets(`curl -H "Bearer ${token}"`).text).toBe(`curl -H "Bearer ${NOTE}"`);
+    expect(redactSecrets("The bearer of this note is Sam").removed).toBe(0);
+  });
+
+  it("removes the password from a connection address and keeps the rest", () => {
+    const url = ["postgres://app", value].join(":") + "@db.example.test:5432/main";
+    expect(redactSecrets(`use ${url} for staging`)).toEqual({
+      text: `use postgres://app:${NOTE}@db.example.test:5432/main for staging`,
+      removed: 1,
+    });
+    expect(redactSecrets("see https://example.test:8443/path and mail a@b.example").removed).toBe(0);
+  });
+
+  it("removes a webhook signing value", () => {
+    const hook = "wh" + "sec_" + "A1b2C3d4E5f6G7h8I9j0";
+    expect(redactSecrets(`hook ${hook} set`).text).toBe(`hook ${NOTE} set`);
+  });
+
+  it("removes a value given in a sentence", () => {
+    expect(redactSecrets(`the password is ${value} until Friday`).text).toBe(`the password is ${NOTE} until Friday`);
+    expect(redactSecrets("the password is changing tomorrow").removed).toBe(0);
+    expect(redactSecrets("the secret is out").removed).toBe(0);
+  });
+
+  it("removes a one-time code and leaves a PIN she may want to keep", () => {
+    expect(redactSecrets("Your verification code is 482913").text).toBe(`Your verification code is ${NOTE}`);
+    expect(redactSecrets("OTP: 771204").text).toBe(`OTP: ${NOTE}`);
+    expect(redactSecrets("Bike lock PIN 4821").removed).toBe(0);
+    expect(redactSecrets("Booking confirmation code 483920").removed).toBe(0);
+  });
+
+  it.each([
+    "reset-password: done by Friday",
+    "password-reset: needed for Sam",
+    "max_tokens=1000 on the next run",
+    "token_count: 15000000",
+    "Subject: Meeting2026 notes",
+    "pass=fail on the smoke test",
+    "key: value123456",
+  ])("leaves %s as it was", (input) => {
+    expect(redactSecrets(input)).toEqual({ text: input, removed: 0 });
+  });
+
+  // CPU time, not wall-clock time: a paused test worker does not count.
+  it.each<[string, string]>([
+    ["names with no value", "DB_PASSWORD = "],
+    ["names with an open quote", "API_TOKEN='abcdef "],
+    ["long names", `${"a".repeat(90)}_secret `],
+    ["connection address starts", "ab://cd:ef "],
+    ["header starts", "Authorization: Bearer "],
+    ["one-time code labels", "verification code is "],
+  ])("finishes quickly on %s", (_name, unit) => {
+    const input = unit.repeat(Math.ceil(200_000 / unit.length));
+    const before = cpuMs();
+    redactSecrets(input);
+    expect(cpuMs() - before).toBeLessThan(1000);
+  });
+});
+
+// Found in live testing: a cut in the middle of an emoji, or a NUL character,
+// made the database refuse the whole capture.
+describe("text the database can store", () => {
+  const emoji = "\u{1F600}";
+
+  it("cuts before a two-unit character, never through it", () => {
+    const text = "a" + emoji.repeat(10);
+    expect(cutText(text, 4)).toBe("a" + emoji);
+    expect(cutText(text, 5)).toBe("a" + emoji.repeat(2));
+    expect(cutText("plain", 3)).toBe("pla");
+    expect(cutText("short", 50)).toBe("short");
+  });
+
+  it("takes out NUL characters and halves of characters, and keeps whole ones", () => {
+    expect(storableText("a\u0000b")).toBe("ab");
+    expect(storableText(`x${emoji}y`)).toBe(`x${emoji}y`);
+    expect(storableText("x\ud83dy")).toBe("xy");
+    expect(storableText("x\ude00y")).toBe("xy");
+    expect(storableText("ordinary text")).toBe("ordinary text");
+  });
+
+  it("builds a fallback suggestion that the database will take", () => {
+    const wellFormed = (text: string) => storableText(text) === text;
+    const longLine = fallbackSuggestion("ab" + emoji.repeat(200));
+    expect(wellFormed(longLine.title)).toBe(true);
+    const longBody = fallbackSuggestion(`Title\n${"b" + emoji.repeat(3000)}`);
+    expect(wellFormed(longBody.notes ?? "")).toBe(true);
+    expect(wellFormed(provenanceOf({ subject: "c" + emoji.repeat(200) }).subject ?? "")).toBe(true);
+  });
+});
+
+// From the second review of pull request 98.
+describe("redactSecrets, a limit on tokens", () => {
+  it.each(["max_token=4096", "MAX_TOKEN=4096", "llm.maxToken = 128000", '{"max_token":4096}', "min_token=16, then rerun"])(
+    "leaves %s as it was",
+    (input) => {
+      expect(redactSecrets(input)).toEqual({ text: input, removed: 0 });
+    }
+  );
+
+  it("still removes a value that is not a plain count, or a name that is not a limit", () => {
+    const value = "Zx9" + "kQ2" + "mP7w";
+    for (const input of [
+      `max_token=${value}`,
+      "max_token=" + "12345678",
+      "max_token=4096," + value,
+      "auth_token=4096",
+      "MAX_PASSWORD=4096",
+      "token_max_secret=4096",
+    ]) {
+      expect(redactSecrets(input).removed).toBe(1);
+    }
+  });
+
+  it("still removes a one-time code that happens to read like a year", () => {
+    expect(redactSecrets("Your security code was 2024").removed).toBe(1);
   });
 });

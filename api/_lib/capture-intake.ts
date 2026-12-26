@@ -10,6 +10,7 @@ import { createHash } from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 export { defaultColumnId } from "../../src/app/captureRules.js";
 import {
+  cutText,
   fallbackSuggestion,
   matchIgnore,
   modeFor,
@@ -20,6 +21,7 @@ import {
   redactSecrets,
   shouldExpire,
   similarTitle,
+  storableText,
   type CaptureMode,
   type CaptureSettings,
 } from "../../src/app/captureRules.js";
@@ -34,6 +36,10 @@ import {
 
 export const MAX_CONTENT = 10_000;
 export const MAX_METADATA_BYTES = 5120;
+/** Longer than any id a real source gives a message (a mail Message-ID can be 998). It is hashed before it is stored. */
+export const MAX_SOURCE_ID = 2000;
+/** Metadata from a real sender is flat or nearly so. Anything nested deeper than this is dropped, not searched. */
+const MAX_METADATA_DEPTH = 6;
 
 export function safeSource(value: unknown): CaptureSource {
   return (CAPTURE_SOURCES as readonly string[]).includes(value as string) ? (value as CaptureSource) : "in_app";
@@ -92,7 +98,7 @@ export async function loadCaptureSettings(supabase: SupabaseClient, userId: stri
  */
 export function sourceIdFrom(body: Record<string, unknown>, metadata: Record<string, unknown>): string | null {
   for (const candidate of [body.source_id, metadata.source_id, metadata.message_id]) {
-    if (typeof candidate === "string" && candidate.trim() && candidate.length <= 500) return candidate.trim();
+    if (typeof candidate === "string" && candidate.trim() && candidate.length <= MAX_SOURCE_ID) return candidate.trim();
     if (typeof candidate === "number" && Number.isFinite(candidate)) return String(candidate);
   }
   return null;
@@ -115,10 +121,53 @@ function jsonBytes(value: unknown): number {
   }
 }
 
+const DROP = Symbol("drop");
+
+/**
+ * An object's entries under the names they will be stored with. Cleaning can
+ * change a name, so anything decided by name must look at the cleaned one. When
+ * two names become the same, the one that was sent clean is kept, else the first.
+ */
+function cleanedEntries(value: object): [string, unknown][] {
+  const entries = Object.entries(value);
+  const taken = new Set(entries.map(([key]) => key).filter((key) => storableText(key) === key));
+  const out: [string, unknown][] = [];
+  for (const [key, entry] of entries) {
+    const name = storableText(key);
+    if (name !== key) {
+      if (taken.has(name)) continue;
+      taken.add(name);
+    }
+    out.push([name, entry]);
+  }
+  return out;
+}
+
+/**
+ * One metadata value, cleaned all the way down: secrets and characters the
+ * database refuses are taken out of every string, at any depth, in objects and
+ * lists alike. A value nested too deep, or of a kind JSON cannot hold, is dropped.
+ */
+function cleanValue(value: unknown, depth: number): unknown {
+  if (typeof value === "string") return redactSecrets(storableText(cutText(value, MAX_METADATA_BYTES))).text;
+  if (value === null || typeof value === "number" || typeof value === "boolean") return value;
+  if (typeof value !== "object" || depth >= MAX_METADATA_DEPTH) return DROP;
+  if (Array.isArray(value)) {
+    return value.map((entry) => cleanValue(entry, depth + 1)).filter((entry) => entry !== DROP);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [name, entry] of cleanedEntries(value)) {
+    const cleaned = cleanValue(entry, depth + 1);
+    if (cleaned !== DROP) out[name] = cleaned;
+  }
+  return out;
+}
+
 /**
  * Caller metadata, cleaned: plain object only, no fb_ keys (those are the
  * server's own markers and must not be forgeable), secrets removed from string
- * values, and dropped whole when it is larger than the column should hold.
+ * values at any depth, and dropped whole when it is larger than the column
+ * should hold.
  *
  * The size limit comes first, on the value as the caller sent it, so the
  * patterns that look for secrets never run over text of unbounded length and
@@ -131,9 +180,10 @@ export function cleanMetadata(raw: unknown): Record<string, unknown> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   if (jsonBytes(raw) > MAX_METADATA_BYTES) return {};
   const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (key.toLowerCase().startsWith("fb_")) continue;
-    out[key] = typeof value === "string" ? redactSecrets(value.slice(0, MAX_METADATA_BYTES)).text : value;
+  for (const [name, value] of cleanedEntries(raw)) {
+    if (name.toLowerCase().startsWith("fb_")) continue;
+    const cleaned = cleanValue(value, 1);
+    if (cleaned !== DROP) out[name] = cleaned;
   }
   if (jsonBytes(out) > MAX_METADATA_BYTES) return {};
   return out;
@@ -158,6 +208,20 @@ export type PreparedCapture = {
 };
 
 /**
+ * An item the caller already split, made safe to store: the same removal of
+ * secrets and unstorable characters as the raw text gets. Without it a secret
+ * taken out of raw_content would still sit in the suggestion beside it.
+ */
+function cleanPreparsed(card: ParsedCaptureCard): ParsedCaptureCard {
+  const text = (value: string) => redactSecrets(storableText(value)).text;
+  const out: ParsedCaptureCard = { ...card, title: text(card.title) || "Captured item" };
+  if (typeof card.notes === "string") out.notes = text(card.notes);
+  if (typeof card.suggestedColumn === "string") out.suggestedColumn = storableText(card.suggestedColumn);
+  if (Array.isArray(card.tags)) out.tags = card.tags.filter((t) => typeof t === "string").map(storableText);
+  return out;
+}
+
+/**
  * Decide what a new capture becomes. Nothing here creates a card.
  *
  *   off, or matched by the ignore list -> stored as dismissed with the reason,
@@ -172,10 +236,18 @@ export function prepareCapture(input: {
   content: string;
   metadata: unknown;
   preparsed?: ParsedCaptureCard;
+  /**
+   * True when the caller may never have a card added without review. Recorded
+   * on a queued row (fb_review_only), so a repeat by someone else cannot widen it.
+   */
+  reviewOnly?: boolean;
   now: string;
 }): PreparedCapture {
-  const redacted = redactSecrets(input.content.trim().slice(0, MAX_CONTENT));
+  // Cut between characters, never through one, and take out what the database
+  // refuses (a NUL, half an emoji): either used to lose the whole capture.
+  const redacted = redactSecrets(storableText(cutText(input.content.trim(), MAX_CONTENT)));
   const metadata = cleanMetadata(input.metadata);
+  const preparsed = input.preparsed ? cleanPreparsed(input.preparsed) : undefined;
   if (redacted.removed > 0) metadata.fb_redacted = redacted.removed;
   const mode = modeFor(input.settings, input.source);
   const base = { source: input.source, raw_content: redacted.text };
@@ -200,7 +272,7 @@ export function prepareCapture(input: {
     };
   }
   if (mode === "digest") {
-    const suggestion = input.preparsed ?? fallbackSuggestion(redacted.text, provenanceOf(metadata).subject);
+    const suggestion = preparsed ?? fallbackSuggestion(redacted.text, provenanceOf(metadata).subject);
     return {
       mode,
       outcome: "ready",
@@ -214,7 +286,7 @@ export function prepareCapture(input: {
       },
     };
   }
-  if (input.preparsed) {
+  if (preparsed) {
     return {
       mode,
       outcome: "ready",
@@ -223,7 +295,7 @@ export function prepareCapture(input: {
         ...base,
         status: "ready",
         raw_metadata: metadata,
-        parsed_cards: [{ ...input.preparsed, id: "s1" }],
+        parsed_cards: [{ ...preparsed, id: "s1" }],
         processed_at: input.now,
       },
     };
@@ -232,7 +304,7 @@ export function prepareCapture(input: {
     mode,
     outcome: "queued",
     needsProcessing: true,
-    row: { ...base, status: "pending", raw_metadata: metadata },
+    row: { ...base, status: "pending", raw_metadata: input.reviewOnly ? { ...metadata, fb_review_only: true } : metadata },
   };
 }
 
@@ -338,6 +410,10 @@ export async function expireDue(
     .eq("user_id", userId)
     .in("status", [...TRIAGE_STATUSES])
     .not("first_shown_at", "is", null)
+    // Nothing shown more recently than the period can be due, and the oldest
+    // come first, so a long inbox of recent items cannot crowd out what is due.
+    .lte("first_shown_at", new Date(nowMs - settings.retentionDays * 86_400_000).toISOString())
+    .order("first_shown_at", { ascending: true })
     .limit(500);
   if (error) {
     if (!isMissingColumn(error)) console.error("Expiry sweep read failed:", error.message);

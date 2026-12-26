@@ -138,12 +138,12 @@ CREATE TABLE capture_queue (
 | `source` | TEXT | Intake channel identifier |
 | `raw_content` | TEXT | Original captured text (max 10,000 chars) |
 | `raw_metadata` | JSONB | Source-specific context (channel name, URL, sender, etc.) |
-| `raw_metadata` (server keys) | JSONB | Keys starting `fb_` are set by the server only and stripped from caller metadata: `fb_mode: "digest"`, `fb_skip: "source_off" \| "ignored"`, `fb_rule` (the ignore rule that matched), `fb_redacted` (how many secret-looking strings were removed) |
+| `raw_metadata` (server keys) | JSONB | Keys starting `fb_` are set by the server only and stripped from caller metadata: `fb_mode: "digest"`, `fb_skip: "source_off" \| "ignored"`, `fb_rule` (the ignore rule that matched), `fb_redacted` (how many secret-looking strings were removed), `fb_review_only: true` (queued by a caller that may never have a card added without review: an agent token, or someone else using the Slack shortcut) |
 | `parsed_cards` | JSONB | Array of suggestions. Each has an `id` (`s1`, `s2`, ...), a `title`, and optionally `notes`, `dueDate`, `swimlane`, `parsed`, `notTask`, `possibleRepeat`, and once decided `decision` (`accepted` or `dismissed`), `decidedAt`, `cardId`, `auto` |
 | `snoozed_until` | TIMESTAMPTZ | Optional user snooze expiry; hidden from Capture Inbox until this time |
 | `idempotency_key` | TEXT | Optional dedup key; a CLI/MCP retry with the same key must not double-insert |
 | `created_at` | TIMESTAMPTZ | Row creation timestamp |
-| `processed_at` | TIMESTAMPTZ | When AI processing completed |
+| `processed_at` | TIMESTAMPTZ | When AI processing completed. While a row is `processing` it holds the time the row was claimed, which is how a claim left behind by a run that died is recognised (taken over after 15 minutes) |
 | `first_shown_at` | TIMESTAMPTZ | When the item was first on screen in the web inbox. The expiry clock starts here. `NULL` means not shown yet |
 | `expired_at` | TIMESTAMPTZ | When the item was moved to `expired`. Cleared when it is restored |
 | `rev` | INTEGER | Goes up by one on every update (trigger `capture_queue_bump_rev`). The web inbox writes with `rev = <the value it read>` so two devices cannot overwrite each other's decisions |

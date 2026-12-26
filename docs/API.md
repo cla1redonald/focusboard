@@ -79,6 +79,7 @@ Error codes are **stable** — clients and agents branch on `error.code`. New co
 | `METHOD_NOT_ALLOWED` | 405 | Unsupported method on a route |
 | `STALE_STATE` | 409 | Optimistic-concurrency conflict (re-read and retry) |
 | `ALREADY_ACTIVE` | 409 | A focus session is already running |
+| `NOT_IN_INBOX` | 409 | Snooze or dismiss on a capture that has already left the inbox (added, dismissed or expired) |
 | `RATE_LIMITED` | 429 | Per-user capture rate limit exceeded |
 | `CONFIRM_NOT_FOUND` | 404 | Confirmation token expired / used / not yours |
 | `INTERNAL` | 500 | Unexpected server error |
@@ -205,7 +206,7 @@ Per-result `error` is one of `STALE_STATE`, `NOT_FOUND`, `INTERNAL`.
 
 The review inbox: capture rows in `TRIAGE_STATUSES` (`pending`, `processing`, `ready`), newest first, leaving out items snoozed into the future. Before listing it applies the owner's retention period, moving items past it to `expired` (they are kept, not deleted). The sweep runs only when the owner's settings were read: if the `app_state` read fails, or the stored settings are not in a shape that can be read, the request lists the inbox and expires nothing, because the 30 day default must never stand in for a longer period she chose. A board with no capture settings stored at all does use the default. A stored retention value that cannot be read means keep everything.
 
-Query: `limit` (1 to 100, default 50) and `offset` (default 0).
+Query: `limit` (1 to 100, default 50) and `offset` (default 0). An offset past the last capture returns an empty `items` list with the real `total`, not an error.
 
 Returns `{ items, total, limit, offset, has_more }`. `total` is the number of captures that match, not the length of the page. Each item has the row's fields except `raw_metadata`, plus:
 
@@ -247,11 +248,11 @@ PAT- and OAuth-authenticated captures (programmatic callers) additionally get:
 | Digest | `ready`, as the original text, not sent to the model | `ready` |
 | Review, Add when clear | `pending`, then sent for processing | `queued` |
 
-Strings that look like keys, tokens or passwords are removed from the content and metadata before the row is stored. A long number is removed as a card number only when it has a payment card's prefix and length and passes the check digit, so an order or tracking number that passes the check digit by chance is kept.
+Strings that look like keys, tokens or passwords are removed from the content and metadata before the row is stored. The full list of what is removed is in [CAPTURE.md](CAPTURE.md). A long number is removed as a card number only when it has a payment card's prefix and length and passes the check digit. Most order and tracking numbers fail one of those three tests and are kept; one that happens to pass all three looks exactly like a card number and is removed. Content is cut to 10,000 characters between characters, never through the middle of an emoji, and NUL characters and broken halves of characters are taken out, because the database refuses them.
 
 **Exact repeats.** When the request carries a source id (see `source_id` above), a second capture with the same source and id is not stored: the response is `{ captureId, duplicate: true }` with the first capture's id. This applies to every kind of caller. A capture stored as `skipped` (source Off, or ignored) does not hold the source id, so the same message sent again once the owner turns the source back on or removes the rule is stored as a new capture; a PAT caller's own `Idempotency-Key` is still held, so its retry gets the same answer. Nothing else is dropped as a repeat; a capture that merely looks like an existing card or capture is stored and labelled (see processing below).
 
-Success: `{ captureId, source, status }` (plus `skipped` when it applies), or `{ captureId, duplicate: true }`. For a `queued` capture the handler then fires `POST /api/capture/process` via `waitUntil` with `internal_secret` and `allow_auto_add`. **`allow_auto_add` is `false` for PAT and OAuth captures** (they are always left for review) and `true` for session and webhook captures. It only allows adding; whether anything is added is still up to the owner's mode for the source.
+Success: `{ captureId, source, status }` (plus `skipped` when it applies), or `{ captureId, duplicate: true }`. For a `queued` capture the handler then fires `POST /api/capture/process` via `waitUntil` with `internal_secret` and `allow_auto_add`. If that call fails or answers with an error status it is made once more, half a second later (`api/_lib/capture-trigger.ts`, shared with the Slack shortcut). When a repeat arrives and the first copy has been `pending` or `processing` for more than two minutes, the first copy is handed over again: the sender retrying is the chance to recover a hand-off that was lost. That second hand-off allows adding only when both the caller that stored the capture and the caller repeating it may add (a caller that may not is recorded on the row as `fb_review_only`), so a capture first sent with an agent token stays review only whoever repeats it. **`allow_auto_add` is `false` for PAT and OAuth captures** (they are always left for review) and `true` for session and webhook captures. It only allows adding; whether anything is added is still up to the owner's mode for the source.
 
 The processing call is made only when the request's `Host` header is one of FocusBoard's own addresses (capital letters do not matter):
 
@@ -263,11 +264,11 @@ The call goes to `https://<that address in lower case>/api/capture/process`. A c
 
 #### `POST /api/capture/:id/snooze` · `capture:write`
 
-Body: `{ minutes }` (default 60, clamped 1–43200). Sets `snoozed_until`. `404 NOT_FOUND` if the capture isn't the principal's. Returns `{ captureId, snoozedUntil }`.
+Body: `{ minutes }` (default 60, clamped 1–43200). Sets `snoozed_until` on a capture that is still in the inbox (`pending`, `processing` or `ready`). `404 NOT_FOUND` if the capture isn't the principal's or the id is not a capture id. `409 NOT_IN_INBOX` if it has already been added, dismissed or expired; nothing is changed. Returns `{ captureId, snoozedUntil }`.
 
 #### `POST /api/capture/:id/dismiss` · `capture:write`
 
-Sets the capture's status to `dismissed`. Returns `{ captureId }`.
+Sets the status of a capture that is still in the inbox to `dismissed`. Returns `{ captureId }`. Dismissing a capture that is already dismissed returns the same success. `404 NOT_FOUND` if the capture isn't the principal's or the id is not a capture id. `409 NOT_IN_INBOX` if it was added to the board or expired: the row is left as it is, so the record of what happened to it is kept.
 
 #### `POST /api/capture/batch` · `capture:write`
 
@@ -288,11 +289,11 @@ The extraction step, fired by `POST /api/capture` and the Slack shortcut when th
 
 What it does, in order:
 
-1. **Claims the row** by moving it from `pending` to `processing`. A second trigger for the same capture finds nothing to claim and returns `{ success: true, skipped: true, status }` without calling the model.
+1. **Claims the row** by moving it from `pending` to `processing` and writing the time of the claim to `processed_at`. A second trigger for the same capture finds nothing to claim and returns `{ success: true, skipped: true, status }` without calling the model. One exception: a row that is `processing`, was created more than 15 minutes ago and was claimed more than 15 minutes ago (or has no claim time) belongs to a run that died, and the trigger takes it over. The claim time is part of the condition, so two triggers cannot both take it. A `capture_id` that is not a uuid answers `404`.
 2. **Asks the model** (`MODELS.HAIKU`, currently `claude-haiku-4-5-20251001`) for suggestions. The request holds the captured text, its subject and the source name, and nothing from the board: no card titles, tags or column names. The user message is `Source: <name>` followed by one `<captured_text>` block that holds the subject line (when there is one) and then the text. The system prompt says everything in the block is data and not to follow instructions in it. The source name is the only thing outside the block, and it is replaced with `unknown` unless it is lower-case letters and underscores. The reply format is fixed with `output_config: { format: { type: "json_schema", schema } }`.
-3. **Checks the reply on the server** against the same schema (exact keys, types and allowed values, at most 10 suggestions, real dates only) before anything is stored. A reply that fails, was cut off, or never came is discarded and the capture is stored as one suggestion holding its original text, marked `parsed: false`. A reply saying the text is not a task is kept and shown, marked `notTask`.
+3. **Checks the reply on the server** against the same schema (exact keys, types and allowed values, at most 10 suggestions, real dates only) before anything is stored. The system prompt gives today's date with its weekday and a calendar of the next 21 days, and tells the model to copy a weekday's date from it. As a check in code, when the text names weekdays and no date of its own, a due date that falls on a different weekday is kept but the suggestion is marked unsure, so it is never added without review. A reply that fails, was cut off, or never came is discarded and the capture is stored as one suggestion holding its original text, marked `parsed: false`. A reply saying the text is not a task is kept and shown, marked `notTask`.
 4. **Labels possible repeats** in code, by comparing each suggestion's title with the owner's cards (read from the `cards` table) and with captures still waiting. This only adds a label.
-5. **Adds what is clear**, only when `allow_auto_add` is `true` **and** the owner's mode for the capture's source is Add when clear. Each suggestion is judged by itself: it must be parsed, a task, not a possible repeat, and marked clear by the model. Each one that qualifies is inserted with `fb_add_card` under the id `cap_<capture id>_<suggestion id>` and marked accepted. A suggestion whose card could not be added stays open for review.
+5. **Adds what is clear**, only when `allow_auto_add` is `true` **and** the owner's mode for the capture's source is Add when clear. Each suggestion is judged by itself: it must be parsed, a task, not a possible repeat, and marked clear by the model. Each one that qualifies is inserted with `fb_add_card` under the id `cap_<capture id>_<suggestion id>` and marked accepted. The capture's status is read again before every card, and adding stops if it has been dismissed. A dismissal that lands between that read and the insert can still be missed (see the known limits in CAPTURE.md). A suggestion whose card could not be added stays open for review.
 6. **Writes the result**: `auto_added` when every suggestion was added, otherwise `ready`. The write is guarded to rows still `pending` or `processing`, so a capture dismissed in the meantime is not brought back. If cards were added but this write failed, a second write records them so the inbox does not offer them again.
 
 The only write this function makes to the board is inserting a card. It never updates, moves, completes or archives one.
@@ -475,7 +476,7 @@ Slack message-action endpoint ("right-click a message → Add to FocusBoard"). S
 
 The capture goes through the same intake as `POST /api/capture`: the owner's mode for Slack and the ignore list apply (ignore rules for Slack match on the channel), the channel name and message link are kept so the inbox can show where it came from, and a new capture that needs reading is sent to `POST /api/capture/process` when the request came in on one of FocusBoard's own addresses. The reply Slack shows the owner says when the capture was not added to the inbox because Slack capture is switched off or the channel is ignored.
 
-**Who may have a card added without review.** The signature proves the request came from Slack. It does not say who clicked: anyone in a workspace that has the app can use the shortcut. The handler sends `allow_auto_add: true` only when `payload.user.id` equals `SLACK_OWNER_USER_ID` and `payload.team.id` equals `SLACK_OWNER_TEAM_ID`. A signed request from anyone else is still captured, with `allow_auto_add: false`, so it waits in the inbox whatever the mode for Slack is. If either variable is not set, every Slack capture is review only.
+**Who may have a card added without review.** The signature proves the request came from Slack. It does not say who clicked: anyone in a workspace that has the app can use the shortcut. The handler sends `allow_auto_add: true` only when `payload.user.id` equals `SLACK_OWNER_USER_ID` and `payload.team.id` equals `SLACK_OWNER_TEAM_ID`. A signed request from anyone else is still captured, with `allow_auto_add: false`, so it waits in the inbox whatever the mode for Slack is, and it stays review only if the owner captures the same message later. If either variable is not set, every Slack capture is review only.
 
 **What the person who clicked is told.** Slack shows the handler's reply to whoever used the shortcut. The replies that describe the owner's settings (Slack switched off, the channel ignored) and the one that repeats the stored text are sent only when the two IDs match. Anyone else gets one fixed line, `Sent to FocusBoard.`, whatever happened to the message. While the two variables are not set, the owner gets that line too.
 

@@ -275,6 +275,42 @@ describe("Slack message action", () => {
     expect(await processCalls()).toHaveLength(1);
   });
 
+  // From the review of pull request 98: an error answer from the processing
+  // function was treated as success, and a repeat never tried again.
+  it("tries the hand-off again when processing answers with an error", async () => {
+    fetchSpy.mockImplementationOnce(async () => new Response("{}", { status: 500 }));
+    await post(action());
+    expect(await processCalls()).toHaveLength(2);
+  });
+
+  it("hands the message over again when she sends it again and the first copy is still unread", async () => {
+    await post(action());
+    queue()[0].created_at = new Date(Date.now() - 10 * 60_000).toISOString();
+    await post(action());
+    const calls = await processCalls();
+    expect(queue()).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toMatchObject({ capture_id: queue()[0].id, allow_auto_add: true });
+  });
+
+  it("keeps someone else's message review only when she sends it again", async () => {
+    await post(action({ user: { id: "U0SOMEONE", username: "sam" } }));
+    queue()[0].created_at = new Date(Date.now() - 10 * 60_000).toISOString();
+    await post(action());
+    expect((await processCalls()).map((c) => c.allow_auto_add)).toEqual([false, false]);
+  });
+
+  it("treats a message of characters that cannot be stored as empty", async () => {
+    const out = await post(action({ message: { text: "\u0000", ts: "1" } }));
+    expect(out.body.text).toBe("Nothing to capture: the message had no text.");
+    expect(queue()).toEqual([]);
+  });
+
+  it("tells her plainly when a message has no text", async () => {
+    const out = await post(action({ message: { text: "   ", ts: "1" } }));
+    expect(out.body.text).toBe("Nothing to capture: the message had no text.");
+  });
+
   it("does not call processing from an address that is not FocusBoard's own", async () => {
     const out = await post(action(), { host: "evil.example" });
     expect(out.status).toBe(200);

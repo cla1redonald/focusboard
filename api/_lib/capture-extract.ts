@@ -14,7 +14,7 @@
  */
 import type Anthropic from "@anthropic-ai/sdk";
 import { MODELS, createMessageHealing } from "./models.js";
-import { MAX_SUGGESTIONS, redactSecrets } from "../../src/app/captureRules.js";
+import { MAX_SUGGESTIONS, cutText, redactSecrets, statedDates } from "../../src/app/captureRules.js";
 import type { ParsedCaptureCard } from "../../src/app/captureTypes.js";
 
 const MAX_TITLE = 200;
@@ -53,7 +53,33 @@ export const EXTRACTION_SCHEMA = {
 
 const TASK_KEYS = ["title", "notes", "due_date", "swimlane", "certainty"];
 
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const CALENDAR_DAYS = 21;
+
+/** A date the caller gave, if it is a real YYYY-MM-DD date, else the server's own. Nothing else reaches the prompt. */
+function promptDate(today: string): Date {
+  const valid = typeof today === "string" ? validDate(today) : undefined;
+  if (valid) return new Date(`${valid}T00:00:00Z`);
+  const now = new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+}
+
+/**
+ * The days ahead, each with its weekday, for the model to read a date from.
+ * Given only "Today is 2026-12-26" it worked out "by Friday" as a Thursday.
+ */
+function calendar(start: Date): string[] {
+  const lines: string[] = [];
+  for (let i = 0; i < CALENDAR_DAYS; i++) {
+    const day = new Date(start.getTime() + i * 86_400_000);
+    lines.push(`  ${WEEKDAYS[day.getUTCDay()]} ${day.toISOString().slice(0, 10)}${i === 0 ? " (today)" : ""}`);
+  }
+  return lines;
+}
+
 export function buildSystemPrompt(today: string): string {
+  const start = promptDate(today);
+  const iso = start.toISOString().slice(0, 10);
   return [
     "You read one piece of captured text and list the things its reader would need to do.",
     "",
@@ -64,10 +90,15 @@ export function buildSystemPrompt(today: string): string {
     `- Otherwise return one entry per distinct action, at most ${MAX_SUGGESTIONS}.`,
     "- title: what to do, in the imperative, specific, under 80 characters, using the text's own words where you can.",
     '- notes: one short sentence of context taken from the text, or "" when there is none.',
-    `- due_date: YYYY-MM-DD only when the text states or clearly implies a date, otherwise "". Today is ${today}.`,
+    `- due_date: YYYY-MM-DD only when the text states or clearly implies a date, otherwise "". Today is ${iso}, a ${WEEKDAYS[start.getUTCDay()]}.`,
+    '- When the text names a weekday ("by Friday", "on Monday", "this Thursday"), do not work the date out: find the first day with that name after today in the calendar below and copy its date.',
+    '- "next" before a weekday ("next Tuesday") can mean either of two weeks. Use the first one after today in the calendar and set certainty to unsure.',
     "- swimlane: work, personal, or unknown when the text does not say.",
     "- certainty: clear only when the text plainly asks for this action and nothing in the entry is a guess. Otherwise unsure.",
     "- Never copy a password, key, token, card number or other secret into any field.",
+    "",
+    "Calendar:",
+    ...calendar(start),
   ].join("\n");
 }
 
@@ -97,7 +128,7 @@ function tidy(value: string, max: number): string {
   // Control characters out, whitespace collapsed, secrets removed, then cut.
   const flat = value.replace(/\p{Cc}+/gu, " ").replace(/\s+/g, " ").trim();
   const safe = redactSecrets(flat).text;
-  return safe.length > max ? `${safe.slice(0, max - 1)}\u2026` : safe;
+  return safe.length > max ? `${cutText(safe, max - 1)}\u2026` : safe;
 }
 
 function validDate(value: string): string | undefined {
@@ -165,7 +196,85 @@ export function validateExtraction(value: unknown): ExtractionResult {
     if (task.swimlane === "work" || task.swimlane === "personal") suggestion.swimlane = task.swimlane;
     suggestions.push(suggestion);
   }
-  return { ok: true, isTask: value.is_task && suggestions.length > 0, suggestions, dropped };
+  // "Not a task" with tasks attached is still not a task: the flag wins, and
+  // the tasks are not handed on for a caller to use by mistake.
+  if (!value.is_task) return { ok: true, isTask: false, suggestions: [], dropped: dropped + suggestions.length };
+  return { ok: true, isTask: suggestions.length > 0, suggestions, dropped };
+}
+
+// "sat", "sun" and "wed" are words in their own right, so the short forms count
+// only where they read as a day: after a word that leads to a date ("by Sat"),
+// before a time ("Wed 3pm", "sat morning"), next to another weekday
+// ("sat/sun"), or with a capital inside or heading a line ("Dentist Wed",
+// "Sat: call Sam"). What follows can still rule them out ("next sun cream").
+const OTHER_DAY =
+  "(?:sun(?:day)?|mon(?:day)?|tue(?:s|sday)?|wed(?:s|nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|sat(?:urday)?)";
+const JOIN = String.raw`(?:\s{0,3}[/&\u2013-]\s{0,3}|\s{1,3}(?:and|or|to)\s{1,3})`;
+const TIME = String.raw`\s{1,3}(?:morning|afternoon|evening|night|noon|(?:at\s{1,3})?\d{1,2}(?:[:.]\d{2})?\s?[ap]m\b|(?:at\s{1,3})?\d{1,2}:\d{2})`;
+
+function shortDay(word: string, leads: string, notBefore: string): RegExp[] {
+  const capital = word[0].toUpperCase() + word.slice(1);
+  const end = String.raw`\b(?!${notBefore})`;
+  return [
+    new RegExp(String.raw`\b(?:by|before|until|till|til|next|every|each|coming|following|${leads})\s{1,3}${word}${end}`, "i"),
+    new RegExp(String.raw`\b${word}(?=${TIME})`, "i"),
+    new RegExp(String.raw`\b(?:${OTHER_DAY}${JOIN}${word}${end}|${word}${JOIN}${OTHER_DAY}\b)`, "i"),
+    new RegExp(String.raw`(?<=[\p{L}\p{N},)]\s{1,3})(?<!\b[Tt]he\s{1,3})${capital}${end}`, "u"),
+    new RegExp(String.raw`(?:^|[\n.!?(])\s{0,3}${capital}\s{0,3}(?=[:)\u2013-])`),
+  ];
+}
+const SAT_NOT = String.raw`\s{1,3}(?:down|up|back|beside|around|there|here|through|still|nav|navs|phone|tv)\b`;
+const SUN_NOT = String.raw`[\s,-]{1,3}(?:cream|screen|lotion|tan|block|hat|hats|bed|beds|lounger|loungers|rise|rises|set|sets|light|damage|exposure|protection|care|goes|comes|is|shines|sea|sand|and\s(?:sea|sand|rain))\b`;
+const WED_NOT = String.raw`\s{1,3}(?:in|her|him|his|each)\b`;
+const SHORT_SUN = shortDay("sun", String.raw`on|(?<!\bin\s)this`, SUN_NOT);
+const SHORT_WED = shortDay("wed", "on|this|from|after|for", WED_NOT);
+const SHORT_SAT = [
+  ...shortDay("sat", "on|from|after|for|to", SAT_NOT),
+  // "this sat on my desk" is the verb.
+  new RegExp(String.raw`\bthis\s{1,3}sat\b(?!${SAT_NOT}|\s{1,3}(?:on|in|with|well|at|for|idle|unread|untouched)\b)`, "i"),
+];
+
+const WEEKDAY_WORDS: [RegExp[], number][] = [
+  [[/\bsundays?\b/i, ...SHORT_SUN], 0],
+  [[/\bmon(?:days?)?\b/i], 1],
+  [[/\btue(?:s|sdays?)?\b/i], 2],
+  [[/\bwed(?:s|nesdays?)\b/i, ...SHORT_WED], 3],
+  [[/\bthu(?:r|rs|rsdays?)?\b/i], 4],
+  [[/\bfri(?:days?)?\b/i], 5],
+  [[/\bsaturdays?\b/i, ...SHORT_SAT], 6],
+];
+const RELATIVE_DAY = /\b(?:today|tonight|tomorrow|yesterday)\b/i;
+/** "next Tuesday" can mean either of two weeks, and people do not agree which. */
+const NEXT_WEEKDAY = new RegExp(
+  String.raw`\bnext\s+(?!sat${SAT_NOT}|sun${SUN_NOT}|wed${WED_NOT})${OTHER_DAY}\b`,
+  "i"
+);
+/**
+ * A check in code on dates the model worked out from a weekday name. When the
+ * text names weekdays and gives no date of its own, a due date that falls on a
+ * different weekday is a wrong sum. And "next" before a weekday is unsure
+ * whatever date came back, unless that date is written in the text: the model was asked to say so and, tried live, did
+ * not. Either way the date is kept for her to see, and the suggestion is marked
+ * unsure, so "Add when clear" never puts it on the board.
+ */
+export function doubtWeekdayDates(suggestions: ParsedCaptureCard[], text: string): ParsedCaptureCard[] {
+  const named = WEEKDAY_WORDS.filter(([patterns]) => patterns.some((p) => p.test(text))).map(([, day]) => day);
+  if (named.length === 0) return suggestions;
+  const stated = statedDates(text, Date.now());
+  const eitherWeek = NEXT_WEEKDAY.test(text);
+  // Another date somewhere in the text can explain a day that does not match a
+  // weekday name. It says nothing about which week "next Tuesday" meant.
+  if (!eitherWeek && (RELATIVE_DAY.test(text) || stated.length > 0)) return suggestions;
+  // Month and day only: a date written without a year has none to compare.
+  const written = new Set(stated.map((ms) => new Date(ms).toISOString().slice(5, 10)));
+  return suggestions.map((suggestion) => {
+    if (!suggestion.dueDate) return suggestion;
+    const due = new Date(`${suggestion.dueDate}T00:00:00Z`);
+    if (Number.isNaN(due.getTime()) || (!eitherWeek && named.includes(due.getUTCDay()))) return suggestion;
+    // "next Tuesday, 5 January": the written date settles it.
+    if (written.has(suggestion.dueDate.slice(5, 10))) return suggestion;
+    return { ...suggestion, confidence: Math.min(suggestion.confidence, 0.5) };
+  });
 }
 
 /**
@@ -177,8 +286,8 @@ export async function extractSuggestions(
   client: Anthropic,
   input: { source: string; subject?: string; text: string; today: string }
 ): Promise<ExtractionResult> {
-  const text = redactSecrets(input.text).text.slice(0, MAX_MODEL_INPUT);
-  const subject = input.subject ? redactSecrets(input.subject).text.slice(0, 200) : undefined;
+  const text = cutText(redactSecrets(input.text).text, MAX_MODEL_INPUT);
+  const subject = input.subject ? cutText(redactSecrets(input.subject).text, 200) : undefined;
 
   const response = await createMessageHealing(client, {
     model: MODELS.HAIKU,
@@ -201,5 +310,7 @@ export async function extractSuggestions(
   } catch {
     return { ok: false, reason: "reply is not JSON" };
   }
-  return validateExtraction(parsed);
+  const result = validateExtraction(parsed);
+  if (!result.ok) return result;
+  return { ...result, suggestions: doubtWeekdayDates(result.suggestions, `${subject ?? ""}\n${text}`) };
 }
