@@ -6,7 +6,41 @@ import { DEFAULT_SETTINGS, DEFAULT_COLUMNS, DEFAULT_TAG_CATEGORIES, DEFAULT_TAGS
 let currentUserId: string | null = null;
 
 export function setStorageUserId(userId: string | null): void {
+  if (userId === currentUserId) return;
   currentUserId = userId;
+  if (userId) claimLocalMetrics(userId);
+}
+
+// Metrics are stored by metrics.ts under one key that is not scoped by
+// account. Left alone, a second account signing in on the same browser would
+// read the first one's streaks and history as its own and upload them. The
+// account the stored metrics belong to is recorded here; when a different
+// account signs in, they are put aside under that account's own key and this
+// account's are brought back (or it starts with none). Metrics with no
+// recorded owner were made before signing in, or before this record existed,
+// and go to the first account that signs in, as the local board does.
+const KEY_METRICS = "focusboard:metrics";
+const KEY_METRICS_OWNER = "focusboard:metrics_owner";
+
+function claimLocalMetrics(userId: string): void {
+  try {
+    const owner = localStorage.getItem(KEY_METRICS_OWNER);
+    if (owner === userId) return;
+    if (owner) {
+      const theirs = localStorage.getItem(KEY_METRICS);
+      if (theirs !== null) localStorage.setItem(`${KEY_METRICS}:${owner}`, theirs);
+      const mine = localStorage.getItem(`${KEY_METRICS}:${userId}`);
+      if (mine !== null) {
+        localStorage.setItem(KEY_METRICS, mine);
+        localStorage.removeItem(`${KEY_METRICS}:${userId}`);
+      } else {
+        localStorage.removeItem(KEY_METRICS);
+      }
+    }
+    localStorage.setItem(KEY_METRICS_OWNER, userId);
+  } catch {
+    // Storage unavailable: nothing is stored, so nothing can be mixed up.
+  }
 }
 
 export function getStorageUserId(): string | null {
@@ -230,7 +264,8 @@ function migrateV3ToV4(v3State: V3State): AppState {
   };
 }
 
-function getDefaultState(): AppState {
+/** The board a new account starts from. */
+export function getDefaultState(): AppState {
   return {
     cards: [],
     columns: DEFAULT_COLUMNS,
@@ -442,15 +477,27 @@ export function loadState(): AppState {
 }
 
 export function saveState(state: AppState) {
-  const scopedKey = getStorageKey(KEY_V4);
-  localStorage.setItem(scopedKey, JSON.stringify(state));
+  writeState(state, currentUserId);
+}
+
+function writeState(state: AppState, userId: string | null): void {
+  localStorage.setItem(userId ? `${KEY_V4}:${userId}` : KEY_V4, JSON.stringify(state));
 }
 
 const hasIdleCallback = typeof requestIdleCallback === "function";
 
+// A write waiting to happen: the state, and the account it belongs to. The
+// account is the one signed in when the write was queued, not when it lands a
+// second later: after a switch of account in the same tab, a late write must
+// not put one account's board under the other's key.
+type PendingWrite = { state: AppState; userId: string | null };
+
 let saveTimeout: ReturnType<typeof setTimeout> | null = null;
 let idleHandle: number | null = null;
-let queuedState: AppState | null = null;
+// Waiting for the debounce timer.
+let queued: PendingWrite | null = null;
+// The timer has fired and the write is waiting for an idle moment.
+let waitingForIdle: PendingWrite | null = null;
 const LOCAL_SAVE_DEBOUNCE_MS = 1000;
 
 function cancelPendingIdle(): void {
@@ -465,30 +512,35 @@ function cancelPendingIdle(): void {
 }
 
 export function debouncedSaveState(state: AppState): void {
-  queuedState = state;
+  // A write for another account that is still waiting is made now, under its
+  // own key, before this one replaces it in the queue.
+  const waiting = waitingForIdle ?? queued;
+  if (waiting && waiting.userId !== currentUserId) flushSaveState();
+
+  queued = { state, userId: currentUserId };
   if (saveTimeout) {
     clearTimeout(saveTimeout);
   }
   // Cancel any pending idle callback so we don't pile up blocking writes
   cancelPendingIdle();
+  waitingForIdle = null;
   // After debounce delay, defer the actual write to an idle callback
   // so JSON.stringify + localStorage.setItem never block drag animations
   saveTimeout = setTimeout(() => {
-    const pending = queuedState;
-    queuedState = null;
+    const pending = queued;
+    queued = null;
     saveTimeout = null;
-    if (pending) {
-      if (hasIdleCallback) {
-        idleHandle = requestIdleCallback(() => {
-          idleHandle = null;
-          saveState(pending);
-        });
-      } else {
-        idleHandle = window.setTimeout(() => {
-          idleHandle = null;
-          saveState(pending);
-        }, 0) as unknown as number;
-      }
+    if (!pending) return;
+    waitingForIdle = pending;
+    const write = () => {
+      idleHandle = null;
+      waitingForIdle = null;
+      writeState(pending.state, pending.userId);
+    };
+    if (hasIdleCallback) {
+      idleHandle = requestIdleCallback(write);
+    } else {
+      idleHandle = window.setTimeout(write, 0) as unknown as number;
     }
   }, LOCAL_SAVE_DEBOUNCE_MS);
 }
@@ -499,9 +551,24 @@ export function flushSaveState(): void {
     saveTimeout = null;
   }
   cancelPendingIdle();
-  if (queuedState) {
-    saveState(queuedState);
-    queuedState = null;
+  // Either the timer has not fired yet, or it has and the write was waiting
+  // for an idle moment. Both are written now: a tab being closed gets none.
+  const pending = queued ?? waitingForIdle;
+  queued = null;
+  waitingForIdle = null;
+  if (pending) writeState(pending.state, pending.userId);
+}
+
+/** Drop a write that has not happened yet. */
+function cancelPendingSaveState(userId: string | null): void {
+  if (queued?.userId === userId) {
+    queued = null;
+    if (saveTimeout) clearTimeout(saveTimeout);
+    saveTimeout = null;
+  }
+  if (waitingForIdle?.userId === userId) {
+    cancelPendingIdle();
+    waitingForIdle = null;
   }
 }
 
@@ -523,6 +590,10 @@ export function markOnboardingSeen(): void {
 // Clear user-scoped storage on logout
 export function clearUserStorage(): void {
   if (!currentUserId) return;
+
+  // A board write still waiting would land after the keys are removed and
+  // leave this account's board behind on the device.
+  cancelPendingSaveState(currentUserId);
 
   const userSuffix = `:${currentUserId}`;
   const keysToRemove: string[] = [];

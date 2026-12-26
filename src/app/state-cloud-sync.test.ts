@@ -80,6 +80,7 @@ describe("useAppState ↔ Supabase sync", () => {
       }),
       flushSaveToSupabase: vi.fn(),
       cancelPendingSaveToSupabase: vi.fn(),
+      endCloudSession: vi.fn(),
       subscribeToBoardChanges: vi.fn(() => null),
       debouncedSaveMetricsToSupabase: vi.fn(),
     }));
@@ -123,6 +124,7 @@ describe("useAppState ↔ Supabase sync", () => {
       debouncedSaveToSupabase: vi.fn(),
       flushSaveToSupabase: vi.fn(),
       cancelPendingSaveToSupabase: cancelMock,
+      endCloudSession: vi.fn(),
       subscribeToBoardChanges: vi.fn(() => null),
       debouncedSaveMetricsToSupabase: vi.fn(),
     }));
@@ -162,6 +164,7 @@ describe("useAppState ↔ Supabase sync", () => {
         flushSaveToSupabase: vi.fn(),
         cancelPendingSaveToSupabase: vi.fn(),
         subscribeToBoardChanges: vi.fn(() => null),
+        endCloudSession: vi.fn(),
         debouncedSaveMetricsToSupabase: vi.fn(),
       }));
       return loads;
@@ -316,6 +319,7 @@ describe("useAppState ↔ Supabase sync", () => {
         debouncedSaveToSupabase: debouncedSave,
         flushSaveToSupabase: vi.fn(),
         cancelPendingSaveToSupabase: vi.fn(),
+        endCloudSession: vi.fn(),
         subscribeToBoardChanges: vi.fn((_userId: string, h: Handlers) => {
           handlers = h;
           return () => {};
@@ -966,6 +970,7 @@ describe("useAppState ↔ Supabase sync", () => {
           debouncedSaveToSupabase: vi.fn(),
           flushSaveToSupabase: vi.fn(),
           cancelPendingSaveToSupabase: vi.fn(),
+          endCloudSession: vi.fn(),
           subscribeToBoardChanges: vi.fn(() => null),
           debouncedSaveMetricsToSupabase: vi.fn(),
         }));

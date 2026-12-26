@@ -223,6 +223,12 @@ Data is persisted to localStorage with versioned, user-scoped keys:
 When a user is logged in, storage keys include their user ID to ensure data isolation.
 Local-only mode (no auth) uses global keys without userId suffix.
 
+The debounced write remembers the account that queued it and writes under that
+account's key, so a change of account in the same tab cannot put one board
+under another's key. Metrics are stored under one unscoped key; `storage.ts`
+records whose they are and swaps them when a different account signs in. See
+"Local storage writes" and "Metrics" in `docs/SUPABASE.md`.
+
 ### Migration System
 
 ```typescript
@@ -265,6 +271,23 @@ When Supabase is configured:
 │ (scoped) │     │          │     │  (RLS)   │
 └──────────┘     └──────────┘     └──────────┘
 ```
+
+5. **Not losing work** - A save names the account its state belongs to and is
+   refused for any other. A save that fails is sent again by itself with a
+   growing wait, and at once when the browser is back online. One small status
+   (`SyncStatus.tsx`, bottom left) says saved, saving, offline, or could not
+   save with a Retry button, and shows a standing notice while no load has
+   answered. The browser asks before a tab with unsaved changes closes, and
+   signing out sends what is waiting first (board and metrics) and asks if it
+   could not be sent.
+   When realtime reconnects, the tab comes back after a while, or the command
+   bar finishes a run, the client reads the server again and merges what it
+   missed (`catchUpWithCloud`). A save that follows a failed save or a dropped
+   channel makes that read before it writes, so it does not write over a
+   board saved on another device in the meantime. Metrics are merged with the server's copy and
+   never written over it. The board is keyed by user id, so another account
+   signing in gets a board of its own. Details and known limits: "Undo and
+   server state" in `docs/SUPABASE.md`.
 
 **Multi-User Architecture:**
 - Each user has isolated localStorage (`focusboard:v4:{userId}`)
@@ -356,6 +379,53 @@ filterCards(cards, filter) {
 - Implemented in `useKeyboardNav` hook
 - Tracks focused column and card index
 - Arrow keys navigate, Enter opens, Delete removes
+- The keys act only on the card that is highlighted. The highlight is drawn
+  in the Work lane, so the hook walks that lane's cards only (`highlightedSwimlane`);
+  it used to walk Work then Personal and could delete a Personal card with
+  nothing highlighted.
+- While a dialog or a full-screen panel is open (`role="dialog"`,
+  `aria-modal`, or a `fixed inset-0` layer that takes clicks) the keys do
+  nothing: the highlighted card is underneath and out of sight.
+- Known limit: the hook cannot see that the Work lane is collapsed. That is
+  the Board's knowledge and is left for the redesign.
+
+### Card editor
+
+- `CardModal` keeps a draft of the card. If the card changes underneath it
+  (a save elsewhere, an agent's edit), the draft is merged with the change
+  the way the reducer merges (`mergeRemoteChange`): what was typed here wins,
+  every other field takes the new value, and a notice names the fields where
+  saving will replace the other change.
+- Clicking the backdrop or the X, or pressing Escape, with unsaved changes does
+  not close the editor: a notice asks to save, or to discard with its own
+  button (Cancel in the footer discards too). Archive and Complete do the same
+  check. Escape is left to whatever is inside or on top first (a drag, the
+  command palette).
+- The dialog takes the focus when it opens and gives it back when it closes.
+- If the card is deleted or archived elsewhere while it is open, the editor
+  says so and keeps the draft.
+- Attachments are added with a functional update, so two files uploaded at
+  once are both kept, and typing during an upload is kept too. Removing an
+  attachment deletes the stored file only when the card is saved; Cancel
+  leaves it in place.
+
+### Toast undo
+
+- Every action dispatched through `useAppState` gets a number
+  (`src/app/undoStep.ts`). A toast remembers the number of the step it was
+  shown for, and its Undo button is there only while that step is the one a
+  press of undo would take back. After any other step (or an undo or redo)
+  the button goes, and a stale reference to its action does nothing. Remote
+  changes are not steps and do not take the button away.
+
+### Backup and restore
+
+- A JSON export restores exactly what was exported: every card field
+  (swimlane, links, attachments, background image, checklist, relations and
+  the rest) and every board field (the daily plan included).
+  `exportImport.test.ts` holds one fixture with every field set, typed so
+  that adding a field to `Card` or `AppState` fails the build until the
+  round trip covers it.
 
 ### Timeline View
 
@@ -368,6 +438,10 @@ filterCards(cards, filter) {
 ### Smart Urgency
 
 - Calculated in `urgency.ts` based on due date proximity
+- A completed card is never late. A card that was completed and then moved
+  back out is treated as open again: moving it clears `completedAt`, and for
+  cards moved by an older build or through the API, `wasReopened` reads the
+  column history (any move recorded after the one that completed the card)
 - Levels: `critical` (overdue), `high` (≤3 days), `medium` (≤7 days), `low` (≤14 days)
 - Visual indicators shown on cards via `CardItem.tsx`
 - Optional auto-priority: automatically tags cards based on urgency

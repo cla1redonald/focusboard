@@ -11,7 +11,9 @@ import { isSupabaseConfigured } from "./supabase";
 import { isDemoMode } from "./demoMode";
 import { DemoBanner } from "../components/DemoBanner";
 import { cleanupCardAttachments } from "./attachmentCleanup";
-import { debouncedSaveMetricsToSupabase, appendFocusSessionToSupabase } from "./sync";
+import { debouncedSaveMetricsToSupabase, appendFocusSessionToSupabase, loadMetricsFromSupabase, finishSaving } from "./sync";
+import { mergeMetrics } from "./metricsMerge";
+import { SyncStatus } from "../components/SyncStatus";
 import { useCaptureQueue, type CaptureClient, type DecideExtra } from "./useCaptureQueue";
 import type { CaptureQueueItem, ParsedCaptureCard, PossibleRepeat } from "./captureTypes";
 import { cardFromSuggestion, suggestionsOf } from "./captureRules";
@@ -519,6 +521,22 @@ function AppContent() {
   }, [metrics.completedCards]);
 
   // Memoized check for whether openCard is completed
+  // Signing out ends the cloud session, which drops any save still waiting.
+  // So what is waiting is sent first, and the owner is asked before a change
+  // that could not be sent is left behind.
+  const handleSignOut = React.useCallback(async () => {
+    const saved = await finishSaving();
+    if (
+      !saved &&
+      !window.confirm("Your latest changes have not reached the server yet. If you sign out now they may be lost. Sign out anyway?")
+    ) {
+      return;
+    }
+    if (!(await signOut())) {
+      showToast({ type: "warning", message: "Could not reach the server, so you are still signed in. Try again when you are online." });
+    }
+  }, [signOut, showToast]);
+
   const isOpenCardCompleted = React.useMemo(() => {
     const card = openCard ? state.cards.find((c) => c.id === openCard.id) : null;
     const col = card ? state.columns.find((c) => c.id === card.column) : null;
@@ -622,6 +640,33 @@ function AppContent() {
     }
   }, [metrics]);
 
+  // The server may hold metrics this device has never seen (another device,
+  // or this one after its storage was cleared). They are merged in when the
+  // board opens. Nothing is taken away on either side, and the save above
+  // merges again before it writes.
+  React.useEffect(() => {
+    if (!isSupabaseConfigured() || !user?.id) return;
+    let stale = false;
+    void loadMetricsFromSupabase()
+      .then((cloud) => {
+        if (stale || !cloud) return;
+        // The local write sits in the updater, as in the handlers above, so
+        // it stores exactly the state it produced. React may run an updater
+        // twice in development: the merge and the write both give the same
+        // result the second time.
+        setMetrics((current) => {
+          const merged = mergeMetrics(current, cloud);
+          saveMetrics(merged);
+          return merged;
+        });
+      })
+      // A read that fails leaves this device's metrics as they are.
+      .catch(() => undefined);
+    return () => {
+      stale = true;
+    };
+  }, [user?.id]);
+
   // Apply auto-priorities when enabled
   React.useEffect(() => {
     if (!state.settings.autoPriorityFromDueDate) return;
@@ -689,6 +734,7 @@ function AppContent() {
       <div className="app-shell h-full px-3 py-4 sm:px-6 sm:py-8">
         <div className="mx-auto flex h-full w-full max-w-[1500px] flex-col">
           {isDemoMode() && <DemoBanner supabaseConfigured={isSupabaseConfigured()} />}
+          <SyncStatus />
           <Board
             cards={activeCards}
             columns={state.columns}
@@ -792,7 +838,7 @@ function AppContent() {
               onDeleteColumn={(id: string, migrateCardsTo?: string) => dispatch({ type: "DELETE_COLUMN", id, migrateCardsTo })}
               onReorderColumns={(columns: Column[]) => dispatch({ type: "REORDER_COLUMNS", columns })}
               onImport={(newState: AppState) => dispatch({ type: "IMPORT_STATE", state: newState })}
-              onSignOut={signOut}
+              onSignOut={handleSignOut}
               captureExpiryAvailable={capture.expiryAvailable}
               onAddTag={(tag) => dispatch({ type: "ADD_TAG", tag })}
               onUpdateTag={(tag) => dispatch({ type: "UPDATE_TAG", tag })}
@@ -1115,7 +1161,7 @@ function AppContent() {
 }
 
 function AuthenticatedApp() {
-  const { isAuthenticated, loading } = useRequireAuth();
+  const { isAuthenticated, loading, user } = useRequireAuth();
   const [isRecoveryFlow, setIsRecoveryFlow] = React.useState(false);
 
   // Check for password recovery flow (Supabase adds #type=recovery to URL)
@@ -1145,7 +1191,8 @@ function AuthenticatedApp() {
 
   return (
     <ToastProvider>
-      <AppContent />
+      {/* Keyed by account: another account signing in gets a board of its own, not this one's state. */}
+      <AppContent key={user?.id ?? "local"} />
     </ToastProvider>
   );
 }

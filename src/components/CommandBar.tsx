@@ -2,6 +2,7 @@ import React from "react";
 import { Sparkles, Loader2, ArrowRight, AlertCircle, Undo2, X } from "lucide-react";
 import type { Card, Column, Tag } from "../app/types";
 import { useAI, type AgentCardChange, type AgentCommandResult, type AgentUndoResult } from "../app/useAI";
+import { requestCloudCatchUp } from "../app/sync";
 
 /**
  * Natural-language board command bar.
@@ -169,6 +170,8 @@ export function CommandBar({
       setBusy("run");
       const res = await runBoardCommand(instruction);
       setBusy(null);
+      // The run changed the board on the server: read it now, not when realtime gets round to it.
+      requestCloudCatchUp();
       // The last result is only replaced by a new one. If this command failed or timed
       // out, the last run still happened, and its Undo has to stay within reach.
       if (res) {
@@ -188,6 +191,7 @@ export function CommandBar({
     setBusy("undo");
     const res = await undoBoardCommand(result.runId);
     setBusy(null);
+    requestCloudCatchUp(); // An Undo changes the board on the server too.
     if (res) setUndone(res);
   }, [result, isLoading, undoBoardCommand]);
 

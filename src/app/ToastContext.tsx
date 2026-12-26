@@ -1,4 +1,5 @@
 import React from "react";
+import { getUndoableStep, lastDispatchedStep, subscribeUndoableStep } from "./undoStep";
 
 export type ToastType = "success" | "error" | "info" | "warning";
 
@@ -8,6 +9,11 @@ export type Toast = {
   message: string;
   duration?: number;
   undoAction?: () => void;
+  /**
+   * The board step this toast offers to undo: the action dispatched just
+   * before the toast was shown. Set here, not by callers.
+   */
+  undoStep?: number;
 };
 
 type ToastActions = {
@@ -25,6 +31,20 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   const showToast = React.useCallback((toast: Omit<Toast, "id">) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
     const newToast: Toast = { id, ...toast };
+    // An Undo button names one step ("Moved X to Done"), but the board's undo
+    // takes back whatever happened last. The toast is shown straight after
+    // its step is dispatched, so that step is the latest one now. The button
+    // works, and shows, only while it is still the step Undo would take back.
+    // (With no board step ever dispatched there is nothing to tie it to, and
+    // the action is left as it was given.)
+    const step = lastDispatchedStep();
+    if (toast.undoAction && step > 0) {
+      const undo = toast.undoAction;
+      newToast.undoStep = step;
+      newToast.undoAction = () => {
+        if (getUndoableStep() === step) undo();
+      };
+    }
     setToasts((prev) => [...prev, newToast]);
 
     // Auto-dismiss after duration (default 3000ms)
@@ -46,9 +66,20 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     [showToast, dismissToast]
   );
 
+  // Once something else has happened on the board, a toast's Undo would take
+  // back the wrong step: its button is removed.
+  const undoableStep = React.useSyncExternalStore(subscribeUndoableStep, getUndoableStep, getUndoableStep);
+  const shown = React.useMemo(
+    () =>
+      toasts.map((t) =>
+        t.undoStep !== undefined && t.undoStep !== undoableStep ? { ...t, undoAction: undefined } : t
+      ),
+    [toasts, undoableStep]
+  );
+
   return (
     <ToastActionContext.Provider value={actions}>
-      <ToastDataContext.Provider value={toasts}>
+      <ToastDataContext.Provider value={shown}>
         {children}
       </ToastDataContext.Provider>
     </ToastActionContext.Provider>

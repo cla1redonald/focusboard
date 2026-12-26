@@ -6,9 +6,10 @@ import { DEFAULT_COLUMNS, DEFAULT_SETTINGS, DEFAULT_TAG_CATEGORIES, DEFAULT_TAGS
 import { nowIso, suggestEmojiForTitle, suggestTagsForTitle } from "./utils";
 import { calculateAutoPriority } from "./urgency";
 import { mergeRemoteChange, sameValue } from "./merge";
-import { cancelPendingSaveToSupabase, debouncedSaveToSupabase, flushSaveToSupabase, getSyncSeq, loadCloudState, subscribeToBoardChanges, type NonCardState } from "./sync";
+import { cancelPendingSaveToSupabase, debouncedSaveToSupabase, endCloudSession, flushSaveToSupabase, getSyncSeq, loadCloudState, subscribeToBoardChanges, type NonCardState } from "./sync";
 import { supabase } from "./supabase";
 import { isDemoMode, hasSeededDemo, markDemoSeeded, getDemoCards } from "./demoMode";
+import { nextStep, publishUndoableStep } from "./undoStep";
 
 const MAX_HISTORY = 50;
 
@@ -86,6 +87,19 @@ type HistoryState = {
    * a load has been taken, and when there is no cloud to load from.
    */
   beforeLoad: AppState | null;
+  /**
+   * The number (undoStep.ts) of the action that made the step Undo would take
+   * back now, when that is known: null after an undo, a redo or a cloud load.
+   * A change from the server is not a step and leaves it as it is.
+   */
+  lastStep?: number | null;
+  /**
+   * How many times this session has made a change of its own (an action, an
+   * undo or a redo, or a load that carried the user's work across). A change
+   * from the server leaves it as it is, which is how the save effect tells
+   * the two apart.
+   */
+  localEdits: number;
 };
 
 function appReducer(state: AppState, action: Action): AppState {
@@ -234,7 +248,9 @@ function appReducer(state: AppState, action: Action): AppState {
             ...action.patch,
             updatedAt: now,
             columnHistory: [...(c.columnHistory ?? []), transition],
-            completedAt: isTerminal ? now : c.completedAt,
+            // Moved out of a finishing column, the card is open again: a
+            // completion date left on it would hide its due date for good.
+            completedAt: isTerminal ? now : undefined,
           };
         }
         return c; // Unchanged — preserves reference for React.memo
@@ -821,6 +837,8 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
       past: newPast,
       present: previous,
       future: [present, ...future],
+      lastStep: null,
+      localEdits: historyState.localEdits + 1,
     };
   }
 
@@ -833,6 +851,8 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
       past: [...past, present],
       present: next,
       future: newFuture,
+      lastStep: null,
+      localEdits: historyState.localEdits + 1,
     };
   }
 
@@ -848,10 +868,12 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
   // is no step.
   if (action.type === "LOAD_CLOUD_STATE") {
     const carried = carryLocalEdits(historyState.beforeLoad, present, action.state);
+    const nothingCarried = carried === action.state || sameValue(carried, action.state);
     return {
-      past: carried === action.state || sameValue(carried, action.state) ? [] : [action.state],
+      past: nothingCarried ? [] : [action.state],
       present: carried,
       future: [],
+      localEdits: historyState.localEdits + (nothingCarried ? 0 : 1),
       syncSeq: seenSeq(historyState, action.seq),
       beforeLoad: null,
     };
@@ -866,10 +888,12 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
     // The same single undo step: the local board as it was before the user
     // touched it, with the server's cards.
     const asLoaded = { ...(historyState.beforeLoad ?? present), cards: action.cards };
+    const nothingCarried = sameValue(carried, asLoaded);
     return {
-      past: sameValue(carried, asLoaded) ? [] : [asLoaded],
+      past: nothingCarried ? [] : [asLoaded],
       present: carried,
       future: [],
+      localEdits: historyState.localEdits + (nothingCarried ? 0 : 1),
       syncSeq: seenSeq(historyState, action.seq),
       beforeLoad: null,
     };
@@ -879,7 +903,13 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
   // takes a new number, so syncSeq changes here and the save effect runs
   // again: that is what saves edits made while the load was in progress.
   if (action.type === "CLOUD_LOAD_DONE") {
-    return { ...historyState, syncSeq: seenSeq(historyState, action.seq), beforeLoad: null };
+    const edited = historyState.beforeLoad !== null && historyState.beforeLoad !== present;
+    return {
+      ...historyState,
+      syncSeq: seenSeq(historyState, action.seq),
+      beforeLoad: null,
+      localEdits: historyState.localEdits + (edited ? 1 : 0),
+    };
   }
 
   // Undo and redo keep syncSeq: every state in the history has had every
@@ -902,6 +932,8 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
     past: [...past, present].slice(-MAX_HISTORY),
     present: newPresent,
     future: [], // Clear future on new action
+    lastStep: (action as { step?: number }).step ?? null,
+    localEdits: historyState.localEdits + 1,
     // The app's own housekeeping is not the user's work: before a load it is
     // applied to the comparison copy as well, so the load does not carry it
     // across (it ran on a cache that may be out of date).
@@ -994,6 +1026,7 @@ function initHistory(initialState: AppState): HistoryState {
     present: initialState,
     future: [],
     syncSeq: 0,
+    localEdits: 0,
     beforeLoad: supabase ? initialState : null,
   };
 }
@@ -1041,13 +1074,25 @@ export function useAppState(userId?: string | null) {
     }
   );
 
-  const { present: state, past, future, syncSeq } = historyState;
+  const { present: state, past, future, syncSeq, localEdits } = historyState;
   // True once a cloud load has been taken (a full board, cards with no board
   // row, or an empty account), or when there is no cloud. From then on the
   // settings in `state` are the stored ones, or the server holds none to
   // differ from. A load that failed leaves this false until a retry answers.
   // Read from the reducer, so it turns true in the same render as the load.
   const cloudLoaded = historyState.beforeLoad === null;
+  const lastSavedEdits = React.useRef(0);
+
+  // What callers get: each action is numbered on its way in, so a toast can
+  // tell whether the step it offers to undo is still the last one.
+  const stepDispatch = React.useCallback((action: Action) => {
+    dispatch({ ...action, step: nextStep() } as unknown as Action);
+  }, []);
+  const undoableStep = past.length > 0 ? historyState.lastStep ?? null : null;
+  React.useLayoutEffect(() => {
+    publishUndoableStep(undoableStep);
+  }, [undoableStep]);
+  React.useEffect(() => () => publishUndoableStep(null), []);
 
   // Track if we've loaded from cloud to avoid overwriting
   const hasLoadedFromCloud = React.useRef(false);
@@ -1117,6 +1162,11 @@ export function useAppState(userId?: string | null) {
     return () => {
       isMounted = false;
       if (retryTimer) clearTimeout(retryTimer);
+      // Sign-out, or another account taking over the tab (the board is keyed
+      // by account, so that unmounts this hook). A save still queued for
+      // this account must not run once it is gone, and nothing known about
+      // its server state may be left for the next one.
+      endCloudSession();
     };
     // Runs once: the account does not change while this hook is mounted.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1163,12 +1213,21 @@ export function useAppState(userId?: string | null) {
     // save is a diff against the last-seen server state, and syncSeq tells it
     // which server changes this state includes, so anything newer than the
     // state is left for the next save.
-    if (supabase) {
-      debouncedSaveToSupabase(state, syncSeq);
+    // The save carries the account this board belongs to. With nobody signed
+    // in there is no account to save it under.
+    if (supabase && userId) {
+      // Only a change made here is something the owner has yet to save. What
+      // the server sent is queued too (see above), without a word about it.
+      const changedHere = localEdits !== lastSavedEdits.current;
+      lastSavedEdits.current = localEdits;
+      debouncedSaveToSupabase(state, syncSeq, userId, changedHere);
     }
     // syncSeq is watched as well as state: a server change that leaves this
     // state as it is can still have made a queued save skip a card, and the
     // save has to be queued again with the new number to pick it up.
+    // userId does not change while this hook is mounted (the board is keyed
+    // by account).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state, syncSeq]);
 
   // Flush pending saves on tab close or backgrounding
@@ -1214,10 +1273,13 @@ export function useAppState(userId?: string | null) {
         if (holdsText) return;
       }
 
-      if (e.key === "z" && !e.shiftKey) {
+      // With Shift held (and with Caps Lock on) the browser reports "Z", so
+      // the key is compared without its case.
+      const key = e.key.toLowerCase();
+      if (key === "z" && !e.shiftKey) {
         e.preventDefault();
         dispatch({ type: "UNDO" });
-      } else if ((e.key === "z" && e.shiftKey) || e.key === "y") {
+      } else if ((key === "z" && e.shiftKey) || key === "y") {
         e.preventDefault();
         dispatch({ type: "REDO" });
       }
@@ -1229,7 +1291,7 @@ export function useAppState(userId?: string | null) {
 
   return {
     state,
-    dispatch,
+    dispatch: stepDispatch,
     canUndo: past.length > 0,
     canRedo: future.length > 0,
     cloudLoaded,

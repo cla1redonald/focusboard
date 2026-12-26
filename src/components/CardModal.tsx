@@ -7,6 +7,7 @@ import { TAG_COLOR_PALETTE, DEFAULT_SWIMLANES, NOTES_MAX_LENGTH } from "../app/c
 import { UnsplashPicker } from "./UnsplashPicker";
 import { useAI } from "../app/useAI";
 import { useAttachments, isImageType, formatFileSize } from "../app/useAttachments";
+import { mergeRemoteChange, sameValue } from "../app/merge";
 import {
   DndContext,
   closestCenter,
@@ -24,6 +25,15 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
+
+// Whether another full-screen layer lies over this one: Escape is for that one.
+function isCovered(overlay: HTMLElement | null): boolean {
+  if (!overlay) return false;
+  const level = (el: Element) => Number(getComputedStyle(el).zIndex) || 0;
+  return [...document.querySelectorAll(".fixed.inset-0:not(.pointer-events-none)")].some(
+    (el) => el !== overlay && level(el) >= level(overlay)
+  );
+}
 
 // Checklist types and components
 type ChecklistItem = { id: string; text: string; done: boolean };
@@ -281,6 +291,42 @@ function trimNotesEdit(previous: string, box: HTMLTextAreaElement, inputType?: s
   box.setSelectionRange(cut, cut);
 }
 
+// Names for the notice shown when the same field was edited here and
+// somewhere else while the editor was open.
+const FIELD_LABELS: Partial<Record<keyof Card, string>> = {
+  title: "title",
+  icon: "icon",
+  notes: "notes",
+  links: "links",
+  dueDate: "due date",
+  swimlane: "lane",
+  backgroundImage: "background",
+  tags: "tags",
+  checklist: "checklist",
+  attachments: "attachments",
+};
+
+/**
+ * The fields changed both in the editor (base to draft) and underneath it
+ * (base to card), to different values. Lists of items with ids are merged item
+ * by item, so they only count when the merge could not keep both sides.
+ */
+function conflictingFields(draft: Card, base: Card, card: Card): string[] {
+  const out: string[] = [];
+  for (const key of Object.keys(FIELD_LABELS) as (keyof Card)[]) {
+    const changedHere = !sameValue(draft[key], base[key]);
+    const changedThere = !sameValue(card[key], base[key]);
+    if (!changedHere || !changedThere || sameValue(draft[key], card[key])) continue;
+    // What the editor will hold: the card's value with the edit made here on
+    // top. If the other side's change is all still in it (a tick here, a new
+    // item there), nothing is overwritten.
+    const merged = mergeRemoteChange(card[key], base[key], draft[key]);
+    if (sameValue(mergeRemoteChange(merged, base[key], card[key]), merged)) continue;
+    out.push(FIELD_LABELS[key]!);
+  }
+  return out;
+}
+
 type Props = {
   open: boolean;
   card: Card | null;
@@ -318,6 +364,28 @@ export function CardModal({
   onAddTag,
 }: Props) {
   const [draft, setDraft] = React.useState<Card | null>(card);
+  // The version of the card the draft was last brought up to date with.
+  // The effect below reads it from the ref; rendering reads the copy in state.
+  const baseRef = React.useRef<Card | null>(card);
+  const [baseCard, setBaseCard] = React.useState<Card | null>(card);
+  const draftRef = React.useRef<Card | null>(draft);
+  // Declared before the effect that reads it, so it runs first.
+  React.useEffect(() => {
+    draftRef.current = draft;
+  });
+  // Fields edited both here and elsewhere since the editor opened.
+  const [overwrites, setOverwrites] = React.useState<string[]>([]);
+  // Set when a close was refused because of unsaved changes.
+  const [unsavedNotice, setUnsavedNotice] = React.useState(false);
+  // Stored files of attachments removed in the editor. They are deleted when
+  // the card is saved, not before: until then the card still lists them.
+  const removedFilesRef = React.useRef<string[]>([]);
+  // Whether the card has been on the board while this dialog was open. If it
+  // then goes missing, it was deleted or archived somewhere else.
+  const listed = Boolean(card && allCards?.some((c) => c.id === card.id));
+  const [seenOnBoard, setSeenOnBoard] = React.useState<string | null>(null);
+  if (listed && card && seenOnBoard !== card.id) setSeenOnBoard(card.id);
+  const goneFromBoard = Boolean(card && allCards && !listed && seenOnBoard === card.id);
   const [showRelationPicker, setShowRelationPicker] = React.useState(false);
   const [showAddTag, setShowAddTag] = React.useState(false);
   const [newTagName, setNewTagName] = React.useState("");
@@ -355,7 +423,28 @@ export function CardModal({
   };
 
   React.useEffect(() => {
+    const base = baseRef.current;
+    baseRef.current = card;
+    setBaseCard(card);
+    if (card !== null && base !== null && card.id === base.id) {
+      // The same card changed underneath the editor (a save from another
+      // device, an agent, a relation added from this dialog). What was typed
+      // here stays: the card's new version is taken, and the edits made here
+      // are put back on top of it. Nothing else in the dialog is reset.
+      const current = draftRef.current;
+      if (card === base || !current) return;
+      const conflicts = conflictingFields(current, base, card);
+      if (conflicts.length > 0) {
+        setOverwrites((prev) => [...new Set([...prev, ...conflicts])]);
+      }
+      setDraft(mergeRemoteChange(card, base, current));
+      return;
+    }
+    // A different card, or the dialog opened afresh.
     setDraft(card);
+    setOverwrites([]);
+    setUnsavedNotice(false);
+    removedFilesRef.current = [];
     setShowRelationPicker(false);
     setShowAddTag(false);
     setNewTagName("");
@@ -403,9 +492,10 @@ export function CardModal({
       try {
         const attachment = await uploadFile(file);
         if (attachment) {
-          update({
-            attachments: [...(draft.attachments ?? []), attachment]
-          });
+          // Added to the draft as it is now, not as it was when the upload
+          // began: several files upload one after another, and each must
+          // keep the ones before it (and anything typed meanwhile).
+          setDraft((d) => (d ? { ...d, attachments: [...(d.attachments ?? []), attachment] } : d));
           // Get signed URL for the new attachment
           const url = await getSignedUrl(attachment.storagePath);
           if (url) {
@@ -424,12 +514,10 @@ export function CardModal({
     void handleFiles(e.dataTransfer.files);
   };
 
-  const handleDeleteAttachment = async (attachment: Attachment) => {
+  const handleDeleteAttachment = (attachment: Attachment) => {
     if (!draft) return;
-    await deleteFile(attachment.storagePath);
-    update({
-      attachments: draft.attachments?.filter((a) => a.id !== attachment.id) ?? []
-    });
+    removedFilesRef.current.push(attachment.storagePath);
+    setDraft((d) => (d ? { ...d, attachments: d.attachments?.filter((a) => a.id !== attachment.id) ?? [] } : d));
     setSignedUrls((prev) => {
       const updated = { ...prev };
       delete updated[attachment.id];
@@ -437,9 +525,82 @@ export function CardModal({
     });
   };
 
+  const hasUnsavedChanges = draft !== null && baseCard !== null && !sameValue(draft, baseCard);
+
+  const shown = open && draft !== null;
+  const overlayRef = React.useRef<HTMLDivElement>(null);
+  const dialogRef = React.useRef<HTMLDivElement>(null);
+  const noticeRef = React.useRef<HTMLDivElement>(null);
+
+  // The dialog takes the focus when it opens, so the keyboard and a screen
+  // reader start inside it, and gives it back when it closes. The dialog
+  // itself and not its first field: focusing a field opens the keyboard on a
+  // phone.
+  React.useEffect(() => {
+    if (!shown) return;
+    const before = document.activeElement;
+    dialogRef.current?.focus({ preventScroll: true });
+    return () => {
+      const held = document.activeElement;
+      if (held && held !== document.body) return; // Something else took it.
+      if (before instanceof HTMLElement && before.isConnected) before.focus({ preventScroll: true });
+    };
+  }, [shown]);
+
+  React.useEffect(() => {
+    if (unsavedNotice) noticeRef.current?.focus();
+  }, [unsavedNotice]);
+
+  // Closing by the backdrop, the X or Escape is easy to do by accident. With
+  // unsaved changes it is refused and says why; discarding them is a choice of
+  // its own.
+  const closeUnlessUnsaved = React.useCallback(() => {
+    if (hasUnsavedChanges) {
+      setUnsavedNotice(true);
+      noticeRef.current?.focus();
+      return;
+    }
+    onClose();
+  }, [hasUnsavedChanges, onClose]);
+
+  React.useEffect(() => {
+    if (!shown) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Already used by something inside (cancelling a drag, closing the
+      // command palette), or part of typing with an input method.
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (isCovered(overlayRef.current)) return;
+      closeUnlessUnsaved();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [shown, closeUnlessUnsaved]);
+
   if (!open || !draft) return null;
 
-  const update = (patch: Partial<Card>) => setDraft({ ...draft, ...patch });
+  // Applied to the draft as it is when the update runs, so a change made in
+  // the same moment as another (an upload finishing while a key is pressed)
+  // does not put back an older copy of the fields it did not touch.
+  const update = (patch: Partial<Card>) => setDraft((d) => (d ? { ...d, ...patch } : d));
+
+  // Archive and Complete close the dialog and act on the saved card, which
+  // would drop what was typed. They wait for a Save or a Cancel too.
+  const unlessUnsaved = (action: () => void) => () => {
+    if (hasUnsavedChanges) {
+      setUnsavedNotice(true);
+      return;
+    }
+    action();
+  };
+
+  const handleSave = () => {
+    const removed = removedFilesRef.current.filter(
+      (path) => !(draft.attachments ?? []).some((a) => a.storagePath === path)
+    );
+    removedFilesRef.current = [];
+    onSave(draft);
+    for (const path of removed) void deleteFile(path);
+  };
 
   const handleAddRelation = (targetCardId: string, relationType: RelationType) => {
     if (onAddRelation) {
@@ -455,13 +616,20 @@ export function CardModal({
   };
 
   return (
-    <div className="fixed inset-0 z-[1100] flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-gray-900/30 dark:bg-gray-900/50 backdrop-blur-sm" onClick={onClose} />
-      <div className="relative flex max-h-[90vh] w-full max-w-[720px] flex-col rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shadow-xl">
+    <div ref={overlayRef} className="fixed inset-0 z-[1100] flex items-center justify-center p-4">
+      <div className="absolute inset-0 bg-gray-900/30 dark:bg-gray-900/50 backdrop-blur-sm" onClick={closeUnlessUnsaved} />
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Edit card"
+        className="outline-none relative flex max-h-[90vh] w-full max-w-[720px] flex-col rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shadow-xl"
+      >
         {/* Fixed Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-gray-100 dark:border-gray-700 px-4 py-3 sm:px-6 sm:py-4">
           <div className="text-lg font-semibold text-gray-900 dark:text-white sm:text-xl">Edit card</div>
-          <button onClick={onClose} className="rounded-md p-1 text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700 hover:text-gray-600 dark:hover:text-gray-300" aria-label="Close">
+          <button onClick={closeUnlessUnsaved} className="rounded-md p-1 text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700 hover:text-gray-600 dark:hover:text-gray-300" aria-label="Close">
             <X size={20} />
           </button>
         </div>
@@ -1261,6 +1429,35 @@ export function CardModal({
         </div>
         </div>
 
+        {(overwrites.length > 0 || (unsavedNotice && hasUnsavedChanges) || goneFromBoard) && (
+          <div ref={noticeRef} tabIndex={-1} role="status" data-testid="card-modal-notice" className="shrink-0 outline-none border-t border-gray-100 dark:border-gray-700 px-4 py-2 text-sm text-amber-700 dark:text-amber-400 sm:px-6">
+            {goneFromBoard && (
+              <div>
+                This card was deleted or archived somewhere else while you had it open. Saving may not keep your changes,
+                so copy anything you need first.
+              </div>
+            )}
+            {overwrites.length > 0 && (
+              <div>
+                This card was changed somewhere else while you were editing. Your version of the {overwrites.join(", ")} is
+                kept here, and saving will replace the other one.
+              </div>
+            )}
+            {unsavedNotice && hasUnsavedChanges && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>You have unsaved changes. Save them, or discard them to close this card.</span>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="shrink-0 rounded-md border border-amber-500/40 px-2 py-0.5 font-medium transition hover:bg-amber-50 dark:hover:bg-amber-900/30"
+                >
+                  Discard changes
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Fixed Footer */}
         <div className="flex shrink-0 flex-col gap-3 border-t border-gray-100 dark:border-gray-700 px-4 py-3 sm:flex-row sm:justify-between sm:px-6 sm:py-4">
           <div className="order-2 flex gap-2 sm:order-1">
@@ -1273,7 +1470,7 @@ export function CardModal({
             </button>
             {onArchive && (
               <button
-                onClick={() => onArchive(draft.id)}
+                onClick={unlessUnsaved(() => onArchive(draft.id))}
                 className="flex items-center justify-center gap-2 rounded-md border border-gray-200 dark:border-gray-600 bg-gray-50 dark:bg-gray-700 px-4 py-2 text-sm text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-600"
               >
                 <Archive size={16} />
@@ -1282,7 +1479,7 @@ export function CardModal({
             )}
             {onMarkComplete && !isCompleted && (
               <button
-                onClick={() => onMarkComplete(draft.id)}
+                onClick={unlessUnsaved(() => onMarkComplete(draft.id))}
                 className="flex items-center justify-center gap-2 rounded-md border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-900/30 px-4 py-2 text-sm text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
               >
                 <CheckCircle size={16} />
@@ -1299,7 +1496,7 @@ export function CardModal({
               Cancel
             </button>
             <button
-              onClick={() => onSave(draft)}
+              onClick={handleSave}
               className="flex-1 rounded-md bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700 sm:flex-none"
             >
               Save
