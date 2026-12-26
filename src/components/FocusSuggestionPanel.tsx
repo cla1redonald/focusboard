@@ -207,16 +207,22 @@ export function FocusSuggestionPanel({
                         </div>
                       </div>
                       <div className="mt-3 flex gap-2">
-                        <button
-                          onClick={() => {
-                            onStartTask(card.id);
-                            setDismissed((prev) => new Set([...prev, card.id]));
-                          }}
-                          className="flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-700"
-                        >
-                          <Play size={14} />
-                          Start Task
-                        </button>
+                        {card.column === "doing" ? (
+                          <span className="flex items-center px-3 py-1.5 text-sm font-medium text-emerald-700 dark:text-emerald-400">
+                            In progress
+                          </span>
+                        ) : (
+                          <button
+                            onClick={() => {
+                              onStartTask(card.id);
+                              setDismissed((prev) => new Set([...prev, card.id]));
+                            }}
+                            className="flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-700"
+                          >
+                            <Play size={14} />
+                            Start Task
+                          </button>
+                        )}
                         <button
                           onClick={() => setDismissed((prev) => new Set([...prev, card.id]))}
                           className="flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-gray-600 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
