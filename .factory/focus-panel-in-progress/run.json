@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "run": "focus-panel-in-progress",
+  "base": "1fbfca85bee2e3fb38a91377bff02b16ae0b9a4e",
+  "criteria": [
+    {
+      "id": "AC1",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC2",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC3",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC4",
+      "verifier": "unit",
+      "route": null
+    }
+  ],
+  "docs": [],
+  "threads": [
+    {
+      "id": "T1",
+      "files": [
+        "src/components/FocusSuggestionPanel.tsx",
+        "README.md"
+      ],
+      "tests": [
+        "src/components/FocusSuggestionPanel.test.tsx"
+      ],
+      "red": "0e867a55e8b9e388ac62ef1629c2a3fc05508508",
+      "proves": [
+        {
+          "criterion": "AC1",
+          "file": "src/components/FocusSuggestionPanel.test.tsx"
+        },
+        {
+          "criterion": "AC1",
+          "file": "src/components/FocusSuggestionPanel.test.tsx"
+        },
+        {
+          "criterion": "AC2",
+          "file": "src/components/FocusSuggestionPanel.test.tsx"
+        },
+        {
+          "criterion": "AC3",
+          "file": "src/components/FocusSuggestionPanel.test.tsx"
+        },
+        {
+          "criterion": "AC4",
+          "file": "src/components/FocusSuggestionPanel.test.tsx"
+        },
+        {
+          "criterion": "AC4",
+          "file": "src/components/FocusSuggestionPanel.test.tsx"
+        }
+      ]
+    }
+  ]
+}
