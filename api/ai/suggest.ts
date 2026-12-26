@@ -1,85 +1,86 @@
-import type { VercelRequest, VercelResponse } from "@vercel/node";
-import Anthropic from "@anthropic-ai/sdk";
-import { MODELS, createMessageHealing } from "../_lib/models.js";
-import { verifySession } from "../_lib/auth.js";
-import { setCorsHeaders, handlePreflight } from "../_lib/cors.js";
+import { aiHandler, DATA_NOT_INSTRUCTIONS, quoted, textField } from "../_lib/ai-endpoint.js";
+import { isRecord, type JsonSchema } from "../_lib/ai-structured.js";
 
-export default async function handler(req: VercelRequest, res: VercelResponse) {
-  // CORS headers
-  setCorsHeaders(req, res);
+type SuggestResponse = { suggestedTags: string[] };
 
-  if (handlePreflight(req, res)) {
-    return;
+const MAX_SUGGESTED = 3;
+const DEFAULT_TAGS = ["High", "Medium", "Low", "Bug", "Feature", "Chore", "Quick win"];
+
+const SCHEMA: JsonSchema = {
+  type: "object",
+  properties: { suggestedTags: { type: "array", items: { type: "string" } } },
+  required: ["suggestedTags"],
+  additionalProperties: false,
+};
+
+const SYSTEM = [
+  "You pick tags for one task on a kanban board.",
+  "- Choose 1 to 3 tags from the list in <available_tags>, spelled exactly as listed. Never invent a tag.",
+  "- Think about priority (urgency words), type (bug, feature, chore) and effort.",
+  "- If none fits, return an empty list.",
+  DATA_NOT_INSTRUCTIONS,
+].join("\n");
+
+const MAX_SHOWN_CHARS = 60;
+type TagName = { shown: string; name: string };
+
+/**
+ * Tag names from the request: [{ id, name }] or plain strings. `shown` is what the model
+ * sees, cut to MAX_SHOWN_CHARS. `name` is the board's own spelling, whole, and is what
+ * goes back to the caller: a cut name would be a tag the board does not have.
+ */
+function tagNames(value: unknown): TagName[] {
+  if (!Array.isArray(value)) return [];
+  const names: TagName[] = [];
+  for (const item of value.slice(0, 200)) {
+    const raw = typeof item === "string" ? item : isRecord(item) && typeof item.name === "string" ? item.name : "";
+    const trimmed = raw.trim();
+    // Names over 200 characters are not offered at all.
+    if (trimmed && trimmed.length <= 200) names.push({ shown: trimmed.slice(0, MAX_SHOWN_CHARS), name: raw });
   }
-
-  if (req.method !== "POST") {
-    return res.status(405).json({ error: "Method not allowed" });
-  }
-
-  // Verify authentication
-  const user = await verifySession(req);
-  if (!user) {
-    return res.status(401).json({ error: "Unauthorized" });
-  }
-
-  try {
-    const { title, availableTags } = req.body || {};
-
-    if (!title?.trim()) {
-      return res.status(400).json({ error: "Title is required" });
-    }
-
-    const apiKey = process.env.ANTHROPIC_API_KEY;
-    if (!apiKey) {
-      return res.status(500).json({ error: "ANTHROPIC_API_KEY not configured" });
-    }
-
-    const client = new Anthropic({ apiKey });
-
-    // Format available tags for the prompt
-    const tagList = availableTags?.length
-      ? availableTags.map((t: { id: string; name: string }) => t.name).join(", ")
-      : "High, Medium, Low, Bug, Feature, Chore, Quick win";
-
-    const response = await createMessageHealing(client, {
-      model: MODELS.HAIKU,
-      max_tokens: 150,
-      messages: [{
-        role: "user",
-        content: `Given this task title: "${title}"
-
-Available tags: ${tagList}
-
-Suggest 1-3 appropriate tags that best describe this task. Consider:
-- Priority (High/Medium/Low) based on urgency words
-- Type (Bug/Feature/Chore) based on task nature
-- Effort (Quick win) if it seems simple
-
-Return ONLY a JSON array of tag names, nothing else. Example: ["High", "Bug"]`
-      }]
-    });
-
-    const text = response.content[0].type === "text" ? response.content[0].text : "";
-
-    // Parse the JSON response
-    let suggestedTags: string[] = [];
-    try {
-      const cleaned = text.trim().replace(/```json\n?|\n?```/g, "");
-      suggestedTags = JSON.parse(cleaned);
-    } catch {
-      // If parsing fails, try to extract tag names
-      const matches = text.match(/"([^"]+)"/g);
-      if (matches) {
-        suggestedTags = matches.map(m => m.replace(/"/g, ""));
-      }
-    }
-
-    return res.status(200).json({
-      success: true,
-      suggestedTags,
-    });
-  } catch (err) {
-    console.error("AI suggest error:", err);
-    return res.status(500).json({ error: String(err) });
-  }
+  return names;
 }
+
+export default aiHandler<SuggestResponse>({
+  route: "ai/suggest",
+  prepare(body) {
+    const title = textField(body.title, 300);
+    if (!title) return { kind: "bad_request", error: "Title is required" };
+    const description = textField(body.description, 2000);
+    // The defaults are for a caller that sent no list, not for a board with no tags.
+    const available: TagName[] = Array.isArray(body.availableTags)
+      ? tagNames(body.availableTags)
+      : DEFAULT_TAGS.map((name) => ({ shown: name, name }));
+    if (available.length === 0) return { kind: "answer", payload: { suggestedTags: [] } };
+    // Two names that are the same once cut: the first keeps the entry.
+    const byLowerName = new Map<string, string>();
+    for (const tag of available) {
+      const lower = tag.shown.toLowerCase();
+      if (!byLowerName.has(lower)) byLowerName.set(lower, tag.name);
+    }
+
+    const prompt = [
+      quoted("task", title),
+      description ? quoted("description", description) : "",
+      quoted("available_tags", available.map((tag) => tag.shown).join("\n")),
+    ].filter(Boolean).join("\n\n");
+
+    return {
+      kind: "model",
+      system: SYSTEM,
+      prompt,
+      schema: SCHEMA,
+      validate(value) {
+        if (!isRecord(value) || !Array.isArray(value.suggestedTags)) return null;
+        // Only tags that exist, in the spelling the board uses, each once.
+        const suggestedTags: string[] = [];
+        for (const item of value.suggestedTags) {
+          const name = typeof item === "string" ? byLowerName.get(item.trim().slice(0, MAX_SHOWN_CHARS).toLowerCase()) : undefined;
+          if (name && !suggestedTags.includes(name)) suggestedTags.push(name);
+          if (suggestedTags.length === MAX_SUGGESTED) break;
+        }
+        return { suggestedTags };
+      },
+    };
+  },
+});
