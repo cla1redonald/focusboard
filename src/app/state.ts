@@ -29,7 +29,7 @@ function getReciprocalType(type: RelationType): RelationType {
 
 type Action =
   | { type: "ADD_CARD"; column: ColumnId; title: string; swimlane?: SwimlaneId }
-  | { type: "ADD_CARD_WITH_DATA"; column: ColumnId; title: string; swimlane: SwimlaneId; data: { tags?: string[]; dueDate?: string; notes?: string } }
+  | { type: "ADD_CARD_WITH_DATA"; column: ColumnId; title: string; swimlane: SwimlaneId; data: { tags?: string[]; dueDate?: string; notes?: string; id?: string } }
   | { type: "ADD_CARD_FROM_TEMPLATE"; templateId: string; swimlane?: SwimlaneId }
   | { type: "UPDATE_CARD"; card: Card }
   | { type: "DELETE_CARD"; id: string }
@@ -129,6 +129,10 @@ function appReducer(state: AppState, action: Action): AppState {
     case "ADD_CARD_WITH_DATA": {
       const now = nowIso();
       const { column, title, swimlane, data } = action;
+      // A capture passes the id its card must have, so accepting the same suggestion twice adds one card.
+      // An empty id is no id: two cards must never share "".
+      const givenId = data.id === "" ? undefined : data.id;
+      if (givenId && state.cards.some((c) => c.id === givenId)) return state;
       const initialTransition: ColumnTransition = {
         from: null,
         to: column,
@@ -150,7 +154,7 @@ function appReducer(state: AppState, action: Action): AppState {
         : suggestTagsForTitle(title, availableTagIds);
 
       const newCard: Card = {
-        id: nanoid(),
+        id: givenId ?? nanoid(),
         column,
         swimlane,
         title: title.trim(),
@@ -1038,6 +1042,12 @@ export function useAppState(userId?: string | null) {
   );
 
   const { present: state, past, future, syncSeq } = historyState;
+  // True once a cloud load has been taken (a full board, cards with no board
+  // row, or an empty account), or when there is no cloud. From then on the
+  // settings in `state` are the stored ones, or the server holds none to
+  // differ from. A load that failed leaves this false until a retry answers.
+  // Read from the reducer, so it turns true in the same render as the load.
+  const cloudLoaded = historyState.beforeLoad === null;
 
   // Track if we've loaded from cloud to avoid overwriting
   const hasLoadedFromCloud = React.useRef(false);
@@ -1222,5 +1232,6 @@ export function useAppState(userId?: string | null) {
     dispatch,
     canUndo: past.length > 0,
     canRedo: future.length > 0,
+    cloudLoaded,
   };
 }

@@ -6,6 +6,7 @@ import {
   downloadFile,
   validateImportData,
   mergeImportData,
+  replaceImportData,
   type ImportMode,
   type ImportValidationResult,
 } from "../app/exportImport";
@@ -50,7 +51,7 @@ export function ExportImportPanel({
     if (!validation?.valid || !validation.data) return;
 
     if (importMode === "replace") {
-      onImport(validation.data, "replace");
+      onImport(replaceImportData(state, validation.data), "replace");
     } else {
       const merged = mergeImportData(state, validation.data);
       onImport(merged, "merge");
@@ -268,7 +269,7 @@ export function ExportImportPanel({
                   </div>
                   <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
                     {importMode === "replace"
-                      ? "Replace will overwrite all existing data with the imported data."
+                      ? "Replace will overwrite all existing data with the imported data. Capture settings are kept if the file has none."
                       : "Merge will add new cards, columns, and templates without affecting existing ones."}
                   </p>
                 </div>

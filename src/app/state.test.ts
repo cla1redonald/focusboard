@@ -54,6 +54,56 @@ describe("state reducer", () => {
     });
   });
 
+  describe("ADD_CARD_WITH_DATA with a given id (capture inbox)", () => {
+    const add = (title: string) =>
+      ({
+        type: "ADD_CARD_WITH_DATA",
+        column: "backlog",
+        title,
+        swimlane: "work",
+        data: { id: "cap_c1_s1", notes: "From a capture" },
+      }) as const;
+
+    it("uses the id it is given", () => {
+      const { result } = renderHook(() => useAppState());
+      act(() => result.current.dispatch(add("Send the agenda")));
+      expect(result.current.state.cards).toHaveLength(1);
+      expect(result.current.state.cards[0]).toMatchObject({ id: "cap_c1_s1", title: "Send the agenda", notes: "From a capture" });
+    });
+
+    it("adds nothing, and changes nothing, when a card with that id already exists", () => {
+      const { result } = renderHook(() => useAppState());
+      act(() => result.current.dispatch(add("Send the agenda")));
+      act(() => result.current.dispatch({ type: "ADD_CARD", column: "backlog", title: "Another card" }));
+      const before = result.current.state.cards;
+      act(() => result.current.dispatch(add("Send the agenda again")));
+      expect(result.current.state.cards).toEqual(before);
+      expect(result.current.state.cards.filter((c) => c.id === "cap_c1_s1")).toHaveLength(1);
+      expect(result.current.state.cards.find((c) => c.id === "cap_c1_s1")?.title).toBe("Send the agenda");
+    });
+
+    // From the review of pull request 98: an empty id was kept, so every such
+    // card shared the id "" and the second one could never be told apart.
+    it("makes its own id when the id it is given is empty", () => {
+      const { result } = renderHook(() => useAppState());
+      const blank = { type: "ADD_CARD_WITH_DATA", column: "backlog", title: "Blank", swimlane: "work", data: { id: "" } } as const;
+      act(() => result.current.dispatch(blank));
+      act(() => result.current.dispatch(blank));
+      const idsNow = result.current.state.cards.map((c) => c.id);
+      expect(idsNow).toHaveLength(2);
+      expect(idsNow.every((id) => id.startsWith("mock-id-"))).toBe(true);
+      expect(new Set(idsNow).size).toBe(2);
+    });
+
+    it("still makes its own id when none is given", () => {
+      const { result } = renderHook(() => useAppState());
+      act(() =>
+        result.current.dispatch({ type: "ADD_CARD_WITH_DATA", column: "backlog", title: "Plain", swimlane: "work", data: {} })
+      );
+      expect(result.current.state.cards[0].id).toMatch(/^mock-id-/);
+    });
+  });
+
   describe("ADD_CARD action", () => {
     it("adds a new card to the beginning of the cards array", () => {
       const { result } = renderHook(() => useAppState());

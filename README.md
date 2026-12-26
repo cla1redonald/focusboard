@@ -16,7 +16,7 @@ A kanban board built for actually getting things done — not just tracking them
 Most kanban tools assume you have a team and a backlog. Focusboard assumes you have a working memory limit and twenty browser tabs of things you meant to do. It's built around three ideas:
 
 1. **WIP limits aren't optional.** Each column caps active work — when you exceed it, the board warns you.
-2. **Capture beats organisation.** Send tasks in from anywhere; let an LLM parse them; review what's uncertain in the inbox.
+2. **Capture beats organisation.** Send tasks in from anywhere; let an LLM parse them; review them in the inbox before they reach the board.
 3. **The work itself is the source of truth.** Cycle time, lead time, and stale-backlog warnings come from card movement, not self-reported status.
 
 ## Highlights
@@ -30,7 +30,7 @@ Most kanban tools assume you have a team and a backlog. Focusboard assumes you h
 - Card archive + "Won't Do" terminal column for declined work
 
 ### Capture & AI
-- **Capture Hub** — Slack reactions, forwarded emails, browser extension, iOS/Mac Shortcuts, or in-app `Cmd+Shift+C`. AI parses raw text into title, tags, and due date.
+- **Capture Hub**: Slack, forwarded emails, browser extension, iOS/Mac Shortcuts, or in-app `Cmd+Shift+C`. Everything waits in the Capture Inbox for review: each suggestion is added or dismissed by itself and shows where it came from. Per source you choose Off, Review, Digest or Add when clear. See [docs/CAPTURE.md](docs/CAPTURE.md).
 - **Natural-language cards** — type "urgent bug fix login page by friday" and the card is created with structure.
 - **Daily Focus** — AI surfaces your top 3-5 tasks for the day. A suggested card that is already in Doing is shown as in progress.
 - **Weekly Plan** — 7-day calendar view with AI scheduling suggestions.

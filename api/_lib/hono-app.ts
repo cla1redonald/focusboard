@@ -21,7 +21,7 @@
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { waitUntil } from "@vercel/functions";
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import {
   enforceRouteScopes,
   authenticateWebhook,
@@ -51,6 +51,28 @@ import { CONFIRMATION_TOOL_ALLOWLIST, executeConfirmedOp } from "./confirm-execu
 import { handleMcpRpc } from "./mcp-server.js";
 import { registerAgentRoutes } from "./agent-route.js";
 import { captureProcessUrl } from "./own-address.js";
+import { stuckCapture, triggerProcessing } from "./capture-trigger.js";
+import {
+  expireDue,
+  isMissingColumn,
+  loadCaptureSettings,
+  readCaptureSettings,
+  loadRepeatContext,
+  markRepeats,
+  prepareCapture,
+  safeSource,
+  sourceIdFrom,
+  sourceKey,
+  type RepeatContext,
+} from "./capture-intake.js";
+import {
+  isDigestItem,
+  normalizeTitle,
+  openSuggestions,
+  provenanceOf,
+  storableText,
+} from "../../src/app/captureRules.js";
+import type { CaptureQueueItem } from "../../src/app/captureTypes.js";
 
 // ── Allowed origins ────────────────────────────────────────────────────────────
 
@@ -142,29 +164,103 @@ app.get("/me", (c: Context<AuthEnv>) => {
 
 // ── GET /api/capture — inbox listing ──────────────────────────────────────────
 
+// Paged with ?limit= (1-100, default 50) and ?offset=. `total` is the number of
+// captures awaiting triage, counted by the database, not the length of the page.
+const INBOX_COLUMNS =
+  "id, raw_content, source, status, created_at, snoozed_until, confidence, parsed_cards, processed_at, raw_metadata";
+
+function pageParam(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const n = Number.parseInt(raw ?? "", 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+/** 22P02: the id in the address is not a uuid, so no capture has it. */
+const NOT_AN_ID = "22P02";
+
+/**
+ * Why a snooze or dismiss changed nothing: the capture is not hers (or does
+ * not exist), or it has already left the inbox. Dismissing one that was added
+ * to the board, or that expired, would wipe the record of what happened to it.
+ */
+async function captureStatus(supabase: SupabaseClient, userId: string, captureId: string): Promise<string | null> {
+  const { data } = await supabase
+    .from("capture_queue")
+    .select("status")
+    .eq("id", captureId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  return (data as { status?: string } | null)?.status ?? null;
+}
+
 app.get("/capture", async (c: Context<AuthEnv>) => {
   const principal = c.get("principal");
   try {
     const supabase = getServiceClient();
-    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const limit = pageParam(c.req.query("limit"), 50, 1, 100);
+    const offset = pageParam(c.req.query("offset"), 0, 0, 1_000_000);
 
-    const { data, error } = await supabase
-      .from("capture_queue")
-      .select(
-        "id, raw_content, source, status, created_at, snoozed_until, confidence, parsed_cards, processed_at"
-      )
-      .eq("user_id", principal.userId)
-      .in("status", [...TRIAGE_STATUSES])
-      .or(`snoozed_until.is.null,snoozed_until.lte.${now}`)
-      .order("created_at", { ascending: false })
-      .limit(50);
+    // Apply her retention setting before listing, so the list and the total
+    // agree with the web inbox. Expired items are kept, not deleted. A failure
+    // here must not take the listing down with it.
+    try {
+      // Null means her settings could not be read. The default period could be
+      // shorter than the one she chose (or she chose to keep everything), so
+      // nothing expires until a read works.
+      const settings = await readCaptureSettings(supabase, principal.userId);
+      if (settings) await expireDue(supabase, principal.userId, settings, nowMs);
+    } catch (sweepErr) {
+      console.error("Inbox expiry sweep failed:", sweepErr);
+    }
+
+    const page = (columns: string) =>
+      supabase
+        .from("capture_queue")
+        .select(columns, { count: "exact" })
+        .eq("user_id", principal.userId)
+        .in("status", [...TRIAGE_STATUSES])
+        .or(`snoozed_until.is.null,snoozed_until.lte.${now}`)
+        .order("created_at", { ascending: false })
+        .range(offset, offset + limit - 1);
+
+    // first_shown_at comes from the capture migration. Ask for it, and fall
+    // back to the columns that have always existed if it is not there yet.
+    let result = await page(`${INBOX_COLUMNS}, first_shown_at`);
+    if (result.error && isMissingColumn(result.error)) result = await page(INBOX_COLUMNS);
+    let { data, error, count } = result;
+
+    // PGRST103: the offset is past the last row. That is an empty page, not a
+    // failure. Count again without a range so the total is still the real one.
+    if (error && error.code === "PGRST103") {
+      const counted = await supabase
+        .from("capture_queue")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", principal.userId)
+        .in("status", [...TRIAGE_STATUSES])
+        .or(`snoozed_until.is.null,snoozed_until.lte.${now}`);
+      data = [] as never;
+      error = counted.error;
+      count = counted.count;
+    }
 
     if (error) {
       console.error("Inbox fetch error:", error.message);
       return fail(c, 500, "INTERNAL", "Failed to fetch inbox");
     }
 
-    return ok(c, { items: data ?? [], total: (data ?? []).length });
+    const rows = (data ?? []) as unknown as CaptureQueueItem[];
+    const items = rows.map(({ raw_metadata, ...row }) => ({
+      ...row,
+      // Where it came from, without handing the whole metadata object to callers.
+      origin: provenanceOf(raw_metadata),
+      digest: isDigestItem({ raw_metadata }),
+      open: openSuggestions({ ...row, raw_metadata }, nowMs).length,
+    }));
+    const total = typeof count === "number" ? count : items.length > 0 ? offset + items.length : 0;
+
+    return ok(c, { items, total, limit, offset, has_more: offset + items.length < total });
   } catch (err) {
     console.error("Inbox unexpected error:", err);
     return fail(c, 500, "INTERNAL", "Internal server error");
@@ -180,7 +276,7 @@ app.on(["PUT", "PATCH", "HEAD"], "/capture", (c: Context<AuthEnv>) =>
 
 app.post("/capture/:id/snooze", async (c: Context<AuthEnv>) => {
   const principal = c.get("principal");
-  const captureId = c.req.param("id");
+  const captureId = c.req.param("id") ?? "";
 
   let body: { minutes?: unknown };
   try {
@@ -202,14 +298,21 @@ app.post("/capture/:id/snooze", async (c: Context<AuthEnv>) => {
       .update({ snoozed_until: snoozedUntil })
       .eq("id", captureId)
       .eq("user_id", principal.userId)
+      .in("status", [...TRIAGE_STATUSES])
       .select("id")
       .maybeSingle();
 
     if (error) {
+      if (error.code === NOT_AN_ID) return fail(c, 404, "NOT_FOUND", "Capture not found");
       console.error("Snooze update error:", error.message);
       return fail(c, 500, "INTERNAL", "Failed to snooze capture");
     }
-    if (!data) return fail(c, 404, "NOT_FOUND", "Capture not found");
+    if (!data) {
+      const status = await captureStatus(supabase, principal.userId, captureId);
+      if (!status) return fail(c, 404, "NOT_FOUND", "Capture not found");
+      return fail(c, 409, "NOT_IN_INBOX", `Capture is no longer in the inbox (${status})`,
+        "Only a capture still waiting for review can be snoozed");
+    }
 
     return ok(c, { captureId, snoozedUntil });
   } catch (err) {
@@ -222,7 +325,7 @@ app.post("/capture/:id/snooze", async (c: Context<AuthEnv>) => {
 
 app.post("/capture/:id/dismiss", async (c: Context<AuthEnv>) => {
   const principal = c.get("principal");
-  const captureId = c.req.param("id");
+  const captureId = c.req.param("id") ?? "";
 
   try {
     const supabase = getServiceClient();
@@ -231,14 +334,24 @@ app.post("/capture/:id/dismiss", async (c: Context<AuthEnv>) => {
       .update({ status: "dismissed" })
       .eq("id", captureId)
       .eq("user_id", principal.userId)
+      .in("status", [...TRIAGE_STATUSES])
       .select("id")
       .maybeSingle();
 
     if (error) {
+      if (error.code === NOT_AN_ID) return fail(c, 404, "NOT_FOUND", "Capture not found");
       console.error("Dismiss update error:", error.message);
       return fail(c, 500, "INTERNAL", "Failed to dismiss capture");
     }
-    if (!data) return fail(c, 404, "NOT_FOUND", "Capture not found");
+    if (!data) {
+      const status = await captureStatus(supabase, principal.userId, captureId);
+      if (!status) return fail(c, 404, "NOT_FOUND", "Capture not found");
+      // Dismissing twice is the same as dismissing once.
+      if (status !== "dismissed") {
+        return fail(c, 409, "NOT_IN_INBOX", `Capture is no longer in the inbox (${status})`,
+          "Only a capture still waiting for review can be dismissed");
+      }
+    }
 
     return ok(c, { captureId });
   } catch (err) {
@@ -335,7 +448,7 @@ app.post("/capture", async (c: Context<AuthEnv>) => {
 
   if (!userId) return fail(c, 400, "VALIDATION", "User ID required");
 
-  if (typeof content !== "string" || !content.trim()) {
+  if (typeof content !== "string" || !storableText(content).trim()) {
     return fail(c, 400, "VALIDATION", "Content is required");
   }
 
@@ -353,51 +466,88 @@ app.post("/capture", async (c: Context<AuthEnv>) => {
     if ((count ?? 0) >= RATE_LIMIT_MAX) {
       return fail(c, 429, "RATE_LIMITED", "Rate limit exceeded", "Retry in 60 seconds");
     }
-
-    // Idempotency pre-check
-    const idempotencyKey = c.req.header("idempotency-key");
-    if (idempotencyKey) {
-      const { data: existing } = await supabase
-        .from("capture_queue")
-        .select("id")
-        .eq("user_id", userId)
-        .eq("idempotency_key", idempotencyKey)
-        .maybeSingle();
-
-      if (existing) {
-        return ok(c, {
-          captureId: (existing as { id: string }).id,
-          duplicate: true,
-        });
-      }
-    }
   }
 
-  const validSources = ["email", "slack", "shortcut", "browser", "whatsapp", "in_app"];
-  const safeSource = validSources.includes(source as string) ? (source as string) : "in_app";
-
+  const captureSource = safeSource(source);
   const metadataObj = (metadata && typeof metadata === "object" && !Array.isArray(metadata))
     ? (metadata as Record<string, unknown>)
     : {};
 
-  const insertPayload: Record<string, unknown> = {
-    user_id: userId,
-    status: "pending",
-    source: safeSource,
-    raw_content: (content as string).trim().substring(0, 10000),
-    raw_metadata: (() => {
-      const serialized = JSON.stringify(metadataObj);
-      if (serialized.length > 5120) return {};
-      return metadataObj;
-    })(),
+  // Two kinds of key share the one unique index on (user_id, idempotency_key):
+  //   - a client's own retry key (agent tokens only, as before), and
+  //   - the source's id for the message, which marks an exact repeat. That is
+  //     the only kind of repeat dropped without showing it, and because the
+  //     index enforces it, two requests racing each other still insert once.
+  const clientKey = isPatCapture ? c.req.header("idempotency-key") : undefined;
+  const sourceId = sourceIdFrom(body, metadataObj);
+  const storedKey = sourceId ? sourceKey(captureSource, sourceId) : clientKey;
+
+  const findByKey = async (key: string) => {
+    const { data: found } = await supabase
+      .from("capture_queue")
+      .select("id")
+      .eq("user_id", userId)
+      .eq("idempotency_key", key)
+      .maybeSingle();
+    return (found as { id: string } | null)?.id ?? null;
   };
 
-  if (isPatCapture) {
-    const idempotencyKey = c.req.header("idempotency-key");
-    if (idempotencyKey) {
-      insertPayload.idempotency_key = idempotencyKey;
+  // Agent tokens can never add a card by themselves, whatever the source is
+  // set to. For everyone else the source's mode decides, and the default mode
+  // is Review.
+  const mayAdd = !isPatCapture;
+
+  const handOver = (captureId: string, allowAutoAdd: boolean) => {
+    const processUrl = captureProcessUrl(c.req.header("host"));
+    if (!processUrl) {
+      console.error("Capture saved but not processed, not a FocusBoard address:", captureId);
+      return;
     }
+    waitUntil(
+      triggerProcessing(processUrl, {
+        capture_id: captureId,
+        user_id: userId,
+        internal_secret: process.env.CAPTURE_INTERNAL_SECRET,
+        allow_auto_add: allowAutoAdd,
+      })
+    );
+  };
+
+  // The same message again. If the first copy is still unread long after it
+  // was stored, its hand-off to processing was lost: make it again now. Both
+  // callers must be allowed to add: the one who stored it, and this one.
+  const repeatOf = async (existingId: string | null) => {
+    const stuck = existingId ? await stuckCapture(supabase, userId, existingId) : null;
+    if (existingId && stuck) handOver(existingId, mayAdd && stuck.mayAdd);
+    return ok(c, { captureId: existingId, duplicate: true });
+  };
+
+  for (const key of new Set([clientKey, storedKey])) {
+    if (!key) continue;
+    const existingId = await findByKey(key);
+    if (existingId) return repeatOf(existingId);
   }
+
+  // Her settings decide what this capture becomes: off, ignored, digest, or
+  // queued for the model. Nothing on this route creates a card.
+  const settings = await loadCaptureSettings(supabase, userId);
+  const prepared = prepareCapture({
+    settings,
+    source: captureSource,
+    content: content as string,
+    metadata: metadataObj,
+    mayAdd,
+    now: new Date().toISOString(),
+  });
+
+  // A capture stored out of sight (source off, or ignored) does not hold the
+  // source's id for the message. If it did, the same message sent again after
+  // she turns the source back on would be dropped as a repeat of something she
+  // never saw. A client's own retry key is still kept, so its retry gets the
+  // same answer.
+  const insertKey = prepared.outcome === "skipped" ? clientKey : storedKey;
+  const insertPayload: Record<string, unknown> = { user_id: userId, ...prepared.row };
+  if (insertKey) insertPayload.idempotency_key = insertKey;
 
   try {
     const { data, error: insertError } = await supabase
@@ -407,52 +557,23 @@ app.post("/capture", async (c: Context<AuthEnv>) => {
       .single();
 
     if (insertError) {
-      if (insertError.code === "23505") {
-        const idempotencyKey = c.req.header("idempotency-key");
-        if (idempotencyKey) {
-          const { data: raced } = await supabase
-            .from("capture_queue")
-            .select("id")
-            .eq("user_id", userId)
-            .eq("idempotency_key", idempotencyKey)
-            .maybeSingle();
-
-          return ok(c, {
-            captureId: (raced as { id: string } | null)?.id ?? null,
-            duplicate: true,
-          });
-        }
+      if (insertError.code === "23505" && insertKey) {
+        return repeatOf(await findByKey(insertKey));
       }
 
       console.error("Capture insert error:", insertError.message);
       return fail(c, 500, "INTERNAL", "Failed to save capture");
     }
 
-    const processUrl = captureProcessUrl(c.req.header("host"));
-    if (processUrl) {
-      const internalSecret = process.env.CAPTURE_INTERNAL_SECRET;
-      waitUntil(
-        fetch(processUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            capture_id: (data as { id: string }).id,
-            user_id: userId,
-            internal_secret: internalSecret,
-            auto_add: isPatCapture ? false : true,
-          }),
-        }).catch((err) => console.error("Process trigger failed:", err))
-      );
-    } else {
-      console.error(
-        "Capture saved but not processed, not a FocusBoard address:",
-        (data as { id: string }).id
-      );
-    }
+    const captureId = (data as { id: string }).id;
+
+    if (prepared.needsProcessing) handOver(captureId, mayAdd);
 
     return ok(c, {
-      captureId: (data as { id: string }).id,
-      source: safeSource,
+      captureId,
+      source: captureSource,
+      status: prepared.outcome,
+      ...(prepared.skipped ? { skipped: prepared.skipped } : {}),
     });
   } catch (err) {
     console.error("Capture unexpected error:", err);
@@ -1313,8 +1434,10 @@ app.get("/review/weekly", async (c: Context<AuthEnv>) => {
 // Batch capture — a SEPARATE route from POST /api/capture (the INLINE_AUTH
 // exception with hand-rolled webhook-body auth); this one gets normal
 // route→scope enforcement. The agent does the language work (splitting
-// meeting notes); the server takes ready items. No AI processing is
-// triggered — PAT captures keep auto-add disabled, batches doubly so.
+// meeting notes); the server takes the items as written and puts each in the
+// inbox for her, marked as not parsed. No model call, and never a card: the
+// source's mode can only turn an item away (off, ignore list) or roll it into
+// a digest.
 const BATCH_MAX_ITEMS = 25;
 
 app.post("/capture/batch", async (c: Context<AuthEnv>) => {
@@ -1335,16 +1458,16 @@ app.post("/capture/batch", async (c: Context<AuthEnv>) => {
       `Max ${BATCH_MAX_ITEMS} per batch — split into multiple calls`);
   }
 
-  const items: { content: string; source: string }[] = [];
+  const items: { content: string; source: CaptureQueueItem["source"] }[] = [];
   for (const [i, raw] of body.items.entries()) {
     const item = raw as { content?: unknown; source?: unknown };
-    if (typeof item?.content !== "string" || !item.content.trim()) {
+    if (typeof item?.content !== "string" || !storableText(item.content).trim()) {
       return fail(c, 400, "VALIDATION", `items[${i}].content is required (non-empty string)`);
     }
-    const validSources = ["email", "slack", "shortcut", "browser", "whatsapp", "in_app"];
     items.push({
-      content: item.content.trim().substring(0, 10000),
-      source: validSources.includes(item.source as string) ? (item.source as string) : "in_app",
+      // prepareCapture cuts it to the stored limit, between characters.
+      content: item.content.trim(),
+      source: safeSource(item.source),
     });
   }
 
@@ -1393,7 +1516,14 @@ app.post("/capture/batch", async (c: Context<AuthEnv>) => {
       }
     }
 
-    const results: { index: number; ok: boolean; captureId?: string; duplicate?: boolean; error?: string }[] = [];
+    const settings = await loadCaptureSettings(supabase, principal.userId);
+    const now = new Date().toISOString();
+    // Loaded once, on the first item that needs it. Each stored item is then
+    // added to it, so two items in one batch that say the same thing are
+    // labelled as well.
+    let repeats: RepeatContext | null = null;
+
+    const results: { index: number; ok: boolean; captureId?: string; duplicate?: boolean; skipped?: string; error?: string }[] = [];
     for (const [i, item] of items.entries()) {
       const key = itemKeys?.[i];
       const dupId = key ? existingByKey.get(key) : undefined;
@@ -1401,14 +1531,24 @@ app.post("/capture/batch", async (c: Context<AuthEnv>) => {
         results.push({ index: i, ok: true, captureId: dupId, duplicate: true });
         continue;
       }
+      const prepared = prepareCapture({
+        settings,
+        source: item.source,
+        content: item.content,
+        metadata: {},
+        asWritten: true,
+        now,
+      });
+      const labelled = prepared.outcome === "ready" && !isDigestItem(prepared.row) && prepared.row.parsed_cards;
+      if (labelled) {
+        repeats ??= await loadRepeatContext(supabase, principal.userId);
+        prepared.row.parsed_cards = markRepeats(repeats, null, prepared.row.raw_content, prepared.row.parsed_cards ?? []);
+      }
       const { data, error } = await supabase
         .from("capture_queue")
         .insert({
           user_id: principal.userId,
-          status: "pending",
-          source: item.source,
-          raw_content: item.content,
-          raw_metadata: {},
+          ...prepared.row,
           ...(key ? { idempotency_key: key } : {}),
         })
         .select("id")
@@ -1436,7 +1576,20 @@ app.post("/capture/batch", async (c: Context<AuthEnv>) => {
         results.push({ index: i, ok: false, error: "INSERT_FAILED" });
         continue;
       }
-      results.push({ index: i, ok: true, captureId: (data as { id: string }).id });
+      const captureId = (data as { id: string }).id;
+      if (labelled && repeats) {
+        repeats.captures.push({
+          id: captureId,
+          text: normalizeTitle(prepared.row.raw_content),
+          titles: (prepared.row.parsed_cards ?? []).map((s) => s.title),
+        });
+      }
+      results.push({
+        index: i,
+        ok: true,
+        captureId,
+        ...(prepared.skipped ? { skipped: prepared.skipped } : {}),
+      });
     }
 
     const landed = results.filter((r) => r.ok).length;

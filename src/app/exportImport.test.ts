@@ -4,7 +4,9 @@ import {
   exportToCsv,
   validateImportData,
   mergeImportData,
+  replaceImportData,
 } from "./exportImport";
+import type { CaptureSettings } from "./captureRules";
 import { DEFAULT_SETTINGS, DEFAULT_COLUMNS, DEFAULT_TAG_CATEGORIES, DEFAULT_TAGS } from "./constants";
 import type { AppState, Card } from "./types";
 
@@ -469,6 +471,97 @@ describe("exportImport", () => {
           expect(result.data?.cards[0].archivedAt).toBe(date);
         });
       });
+    });
+  });
+
+  describe("capture settings", () => {
+    const capture: CaptureSettings = {
+      modes: { browser: "off", slack: "digest", shortcut: "add" },
+      ignore: [
+        { id: "r1", source: "email", kind: "sender", value: "news@shop.example", createdAt: "2026-12-20T09:00:00.000Z" },
+        { id: "r2", source: "slack", kind: "channel", value: "deploys", createdAt: "2026-12-21T09:00:00.000Z" },
+      ],
+      retentionDays: 0,
+    };
+    const withCapture = (value: unknown) =>
+      JSON.stringify({ ...makeState(), settings: { ...DEFAULT_SETTINGS, capture: value } });
+
+    it("survive an export followed by an import", () => {
+      const exported = exportToJson(makeState({ settings: { ...DEFAULT_SETTINGS, capture } }));
+      const result = validateImportData(exported);
+      expect(result.valid).toBe(true);
+      expect(result.errors).toEqual([]);
+      expect(result.data?.settings.capture).toEqual(capture);
+      expect(result.warnings.some((w) => /capture settings/i.test(w))).toBe(false);
+    });
+
+    it("come through the same whatever order the file has its keys in", () => {
+      const reordered = {
+        retentionDays: 0,
+        ignore: capture.ignore.map((r) => ({ createdAt: r.createdAt, value: r.value, kind: r.kind, source: r.source, id: r.id })),
+        modes: { shortcut: "add", slack: "digest", browser: "off" },
+      };
+      expect(validateImportData(withCapture(reordered)).data?.settings.capture).toEqual(capture);
+    });
+
+    it("are read as untrusted: an unknown mode or a broken rule is dropped, the rest kept", () => {
+      const result = validateImportData(
+        withCapture({
+          modes: { email: "delete-everything", slack: "digest" },
+          ignore: [{ source: "email", kind: "sender", value: "News@Shop.example " }, { source: "fax", kind: "sender", value: "x" }, 7],
+          retentionDays: 90,
+        })
+      );
+      expect(result.valid).toBe(true);
+      expect(result.data?.settings.capture?.modes).toEqual({ slack: "digest" });
+      expect(result.data?.settings.capture?.ignore.map((r) => r.value)).toEqual(["news@shop.example"]);
+      expect(result.data?.settings.capture?.retentionDays).toBe(90);
+    });
+
+    it("are left unset, with a warning, when the file has none", () => {
+      const result = validateImportData(JSON.stringify(makeState()));
+      expect(result.valid).toBe(true);
+      expect(result.data?.settings).not.toHaveProperty("capture");
+      expect(result.warnings).toContain("No capture settings in this file. Your current capture settings are kept.");
+    });
+
+    it("are left unset, with a warning, when they are not an object", () => {
+      for (const broken of ["all", 7, ["review"], null]) {
+        const result = validateImportData(withCapture(broken));
+        expect(result.valid).toBe(true);
+        expect(result.data?.settings).not.toHaveProperty("capture");
+        expect(result.warnings.some((w) => /capture settings/i.test(w))).toBe(true);
+      }
+    });
+
+    describe("replaceImportData", () => {
+      const mine = makeState({ settings: { ...DEFAULT_SETTINGS, capture } });
+
+      it("takes everything from the file when the file has capture settings", () => {
+        const theirs: CaptureSettings = { modes: { email: "digest" }, ignore: [], retentionDays: 14 };
+        const imported = makeState({ cards: [makeCard({ id: "c1" })], settings: { ...DEFAULT_SETTINGS, theme: "dark", capture: theirs } });
+        expect(replaceImportData(mine, imported)).toEqual(imported);
+      });
+
+      it("keeps her capture settings when the file has none, and replaces the rest", () => {
+        // A backup made before capture settings existed says nothing about them.
+        const imported = makeState({ cards: [makeCard({ id: "c1" })], settings: { ...DEFAULT_SETTINGS, theme: "dark" } });
+        const result = replaceImportData(mine, imported);
+        expect(result.cards.map((c) => c.id)).toEqual(["c1"]);
+        expect(result.settings.theme).toBe("dark");
+        expect(result.settings.capture).toEqual(capture);
+      });
+
+      it("adds no capture key when neither side has one", () => {
+        const result = replaceImportData(makeState(), makeState({ cards: [makeCard({ id: "c1" })] }));
+        expect(result.settings).not.toHaveProperty("capture");
+      });
+    });
+
+    it("stay as they are in a merge", () => {
+      const mine = makeState({ settings: { ...DEFAULT_SETTINGS, capture } });
+      const imported = makeState({ settings: { ...DEFAULT_SETTINGS, capture: { modes: {}, ignore: [], retentionDays: 7 } } });
+      expect(mergeImportData(mine, imported).settings.capture).toEqual(capture);
     });
   });
 

@@ -453,6 +453,52 @@ The fixed part of the agent's request (tool definitions and system prompt) is ma
 - Compact view in TopStrip, expands on click
 - Stats persisted to localStorage
 
+### Capture
+
+Text arriving from outside the app (email, the Slack shortcut, Shortcuts, the
+browser, WhatsApp, the CLI and MCP) goes into the `capture_queue` table and is
+reviewed in the Capture Inbox. Nothing becomes a card unless she adds it, or
+she has set that source to Add when clear.
+
+```
+ POST /api/capture ─┐
+ Slack shortcut ────┼─▶ intake ──▶ capture_queue ──▶ process ──▶ Capture Inbox ──▶ card
+ add-card webhook ──┘   (mode,       (one row per     (model,      (one decision     (only when
+ batch (CLI / MCP)       ignore       capture)         schema       per suggestion)    accepted)
+                         list,                         check,
+                         exact                         repeat
+                         repeat)                       labels)
+```
+
+| File | Role |
+|------|------|
+| `src/app/captureRules.ts` | Pure rules shared by the API and the web app: modes, the ignore list, suggestion ids and decisions, possible repeats, what is protected, expiry, digest grouping, the inbox count |
+| `src/app/captureTypes.ts` | Types and the list of sources and statuses |
+| `api/_lib/capture-intake.ts` | The one place that decides what a new capture becomes (`prepareCapture`), plus settings load, exact-repeat keys, the metadata size limit (checked on what was sent, before secrets are removed, and again after), repeat labels and the expiry sweep |
+| `api/_lib/capture-extract.ts` | The model request (no board content, captured text and subject fenced as data, structured output), the calendar of dated weekdays in the prompt, the server-side schema check and the weekday check on due dates |
+| `api/_lib/capture-trigger.ts` | The hand-off of a stored capture to `api/capture/process`: one retry when the call fails or answers with an error, and the test for a capture left unread long enough that a repeat should hand it over again |
+| `api/capture/process.ts` | Claims a capture, asks the model, labels repeats, and adds clear suggestions when both the caller and her setting allow it |
+| `src/app/useCaptureQueue.ts` | Loads the inbox, keeps the true count, writes each decision with a revision guard, marks items shown, expires and restores |
+| `src/components/CaptureInbox.tsx` | The inbox: per-suggestion Add, Edit and Dismiss, origin, possible-repeat labels, digest entries, Added for you, Expired |
+| `src/components/CaptureSettingsSection.tsx` | Settings: mode per source, the ignore list, the retention period |
+| `src/app/captureIgnore.ts` | "Ignore things like this": adds the rule, dismisses what is waiting from that sender or channel, and offers an Undo that reverses both |
+| `src/app/memoryDb.ts`, `src/app/demoCaptures.ts` | An in-memory stand-in for the database, used by the tests and by demo mode, and the sample captures demo mode shows. Tests can hold or interleave one operation (`hold`, `beforeNext`) to reproduce races |
+
+**Design points:**
+
+1. **Review by default.** Her settings (`settings.capture` in the board settings) hold a mode per source: Off, Review, Digest or Add when clear. A missing or unreadable setting means Review. The server reads the setting itself; a caller cannot ask for a mode.
+2. **Two keys for adding.** A card is added without her only when her mode for the source is Add when clear and the caller is allowed to (`allow_auto_add`, never true for PAT or OAuth callers, and true for the Slack shortcut only when the request carries the owner's Slack member and workspace IDs). Each suggestion is judged by itself.
+3. **One decision per suggestion.** `parsed_cards` holds the suggestions; each gets a `decision` when she accepts or dismisses it. The capture closes when all are decided.
+4. **Accepting cannot double-add.** The card id is `cap_<capture id>_<suggestion id>`, in the processor and in the web app, and the reducer ignores an `ADD_CARD_WITH_DATA` whose id already exists.
+5. **Two devices.** Every inbox write carries the row's `rev`; a write against a stale `rev` matches nothing, and the hook re-reads and tries again. An accept wins over a dismiss made at the same time on another device, because the card already exists.
+6. **Expiry is recoverable and starts when she saw it.** `first_shown_at` is set by the web inbox when an item is on screen. Expired rows stay in the table with the status `expired`.
+7. **Nothing expires on a guess.** The web app expires nothing until a cloud load has been taken (`cloudLoaded` from `useAppState`, passed to `useCaptureQueue` as `settingsReady`). That is a full board, cards with no board row, or an empty account: in the last two the server holds no settings, so this device's are the ones that get saved. A load that fails does not count, and the flag stays false until a retry is answered. The server sweep is skipped when her settings could not be read (`readCaptureSettings` returns `null`). A stored retention value that cannot be read means keep. Intake still falls back to Review when settings cannot be read, which is the safe side there.
+8. **Skipped captures do not block a re-send.** A capture stored out of sight (source Off, or ignored) does not hold the source's message id, so the same message sent after the setting changes is taken.
+9. **Capture only ever adds.** No capture path updates, moves, completes or archives an existing card.
+10. **Works before its migration.** Missing `first_shown_at`, `expired_at` or `rev` columns switch off expiry and the revision guard and nothing else.
+
+See [docs/CAPTURE.md](docs/CAPTURE.md) for how it behaves and [docs/API.md](docs/API.md) for the routes.
+
 ## Performance
 
 ### General Strategies
@@ -579,7 +625,7 @@ For boards with hundreds of cards, this eliminates a meaningful amount of per-re
 
 ## Webhook API
 
-The `/api/webhook/add-card` endpoint allows external tools to add cards.
+The `/api/webhook/add-card` endpoint lets external tools send a line of text to FocusBoard. It follows her capture mode for the Shortcut source: by default the text goes to the Capture Inbox for review, and it is added to the board directly only when that source is set to Add when clear (the flow drawn below).
 
 ```
 ┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐
