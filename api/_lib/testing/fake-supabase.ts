@@ -312,7 +312,8 @@ class Query implements PromiseLike<Result> {
   }
 
   not(column: string, op: string, value: unknown): this {
-    this.filters.push((row) => !test(op, row[column], value));
+    // NOT (null = x) is unknown in SQL, so a null row matches only "not is".
+    this.filters.push((row) => (op === "is" || row[column] != null) && !test(op, row[column], value));
     return this;
   }
 
@@ -421,10 +422,9 @@ class Query implements PromiseLike<Result> {
 
     if (this.op === "delete") {
       const rows = db.table(tableName);
-      const keep = rows.filter((row) => !matches(row));
-      const removed = rows.length - keep.length;
-      db.tables[tableName] = keep;
-      return { data: null, error: null, count: removed };
+      const removed = rows.filter(matches);
+      db.tables[tableName] = rows.filter((row) => !removed.includes(row));
+      return { data: this.returning ? removed.map((r) => this.project(r)) : null, error: null, count: removed.length };
     }
 
     let rows = db.table(tableName).filter(matches);

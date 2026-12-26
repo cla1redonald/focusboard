@@ -254,6 +254,30 @@ describe("POST /api/mcp: every tool checks its own scope", () => {
     focusboard_confirm: { confirm_token: "fbc_nope" },
   };
 
+  // Written out by hand, so a tool given a weaker scope by mistake fails here.
+  const EXPECTED_SCOPES: Record<string, string[]> = {
+    "capture:read": ["focusboard_inbox"],
+    "capture:write": ["focusboard_capture", "focusboard_capture_actions", "focusboard_snooze_capture"],
+    "board:read": [
+      "focusboard_cards", "focusboard_get_card", "focusboard_search", "focusboard_shutdown", "focusboard_today",
+      "focusboard_week", "focusboard_wip",
+    ],
+    "focus:read": ["focusboard_focus_history", "focusboard_focus_status"],
+    "focus:write": ["focusboard_start_focus_session", "focusboard_stop_focus_session"],
+    "card:write": [
+      "focusboard_add_card", "focusboard_archive_cards", "focusboard_checklist", "focusboard_complete_card",
+      "focusboard_confirm", "focusboard_move_card", "focusboard_move_cards", "focusboard_restore_cards",
+      "focusboard_undo", "focusboard_update_card",
+    ],
+  };
+
+  it("each tool asks for the scope written down for it", () => {
+    const actual: Record<string, string[]> = {};
+    for (const t of HOSTED_TOOLS) (actual[t.requiredScope] ??= []).push(t.name);
+    for (const names of Object.values(actual)) names.sort();
+    expect(actual).toEqual(EXPECTED_SCOPES);
+  });
+
   it.each(HOSTED_TOOLS.map((t) => [t.name, t.requiredScope] as const))(
     "%s is refused without %s and changes nothing",
     async (name, scope) => {
@@ -318,10 +342,16 @@ describe("POST /api/mcp: argument checks", () => {
   });
 
   it("a number out of range is clamped, as the API routes have always done", async () => {
-    fakeDb.seedBoard(USER_A, boardState(), [makeCard("a"), makeCard("b")]);
-    const reply = await callTool(app, signIn(), "focusboard_cards", { limit: 5000 });
-    expect(reply.isError).toBe(false);
-    expect(reply.body.data.returned).toBe(2);
+    // More than the inbox's 50, with text short enough that the byte budget does not end the page first.
+    fakeDb.seed("capture_queue", Array.from({ length: 60 }, (_, i) => ({
+      id: `c${i}`, user_id: USER_A, status: "pending", source: "in_app", raw_content: "x",
+      created_at: new Date(Date.UTC(2027, 0, 1, 0, i)).toISOString(), snoozed_until: null,
+    })));
+    const most = await callTool(app, signIn(), "focusboard_inbox", { limit: 5000 });
+    expect(most.isError).toBe(false);
+    expect(most.body.data).toMatchObject({ total: 60, returned: 50 });
+    const least = await callTool(app, signIn(), "focusboard_inbox", { limit: 0 });
+    expect(least.body.data.returned).toBe(1);
   });
 
   it("an unknown argument is reported, not silently dropped", async () => {

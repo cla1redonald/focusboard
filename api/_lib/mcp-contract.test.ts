@@ -149,26 +149,37 @@ describe("MCP reply sizes on a board with 221 cards in play", () => {
     expect(body.data.completedThisWeek.length).toBeLessThan(body.data.completedCount);
   });
 
-  const LIST_CALLS: [string, string, Record<string, unknown>][] = [
-    ["cards, default", "focusboard_cards", {}],
-    ["cards, largest limit", "focusboard_cards", { limit: 200 }],
-    ["cards, full detail", "focusboard_cards", { detail: "full" }],
-    ["cards, full detail, largest limit", "focusboard_cards", { detail: "full", limit: 200 }],
-    ["cards in one column", "focusboard_cards", { column: "backlog", limit: 200 }],
-    ["search, everything", "focusboard_search", { status: "all", limit: 200 }],
-    ["search, everything, full detail", "focusboard_search", { status: "all", detail: "full", limit: 200 }],
-    ["search, text", "focusboard_search", { q: "report", status: "all", limit: 200 }],
-    ["search, late", "focusboard_search", { late: true, limit: 200 }],
-    ["search, undated", "focusboard_search", { undated: true, limit: 200 }],
-    ["search, by tag", "focusboard_search", { tag: "ops", status: "all", limit: 200 }],
-    ["search, done", "focusboard_search", { status: "done", sort: "touched", limit: 200 }],
-    ["search, archived", "focusboard_search", { status: "archived", limit: 200 }],
-    ["inbox, default", "focusboard_inbox", {}],
-    ["inbox, largest limit", "focusboard_inbox", { limit: 200 }],
-    ["inbox, full detail", "focusboard_inbox", { detail: "full", limit: 200 }],
+  // What each call should match, worked out from the fixture rows and not by the
+  // code under test, so a reply that leaves rows out and counts what is left fails.
+  type Fixture = Record<string, unknown>;
+  const onBoard = (c: Fixture) => !c.archivedAt;
+  const inPlay = (c: Fixture) => onBoard(c) && c.column !== "done";
+  const due = (c: Fixture) => (typeof c.dueDate === "string" ? c.dueDate : null);
+  const everyCapture = () => fakeDb.table("capture_queue").map((r) => r.id as string);
+  const cardsWhere = (keep: (c: Fixture) => boolean) => () => fakeDb.cardsOf(USER_A).filter(keep).map((c) => c.id as string);
+
+  const LIST_CALLS: [string, string, Record<string, unknown>, () => string[]][] = [
+    ["cards, default", "focusboard_cards", {}, cardsWhere(inPlay)],
+    ["cards, largest limit", "focusboard_cards", { limit: 200 }, cardsWhere(inPlay)],
+    ["cards, full detail", "focusboard_cards", { detail: "full" }, cardsWhere(inPlay)],
+    ["cards, full detail, largest limit", "focusboard_cards", { detail: "full", limit: 200 }, cardsWhere(inPlay)],
+    ["cards in one column", "focusboard_cards", { column: "backlog", limit: 200 }, cardsWhere((c) => inPlay(c) && c.column === "backlog")],
+    ["search, everything", "focusboard_search", { status: "all", limit: 200 }, cardsWhere(() => true)],
+    ["search, everything, full detail", "focusboard_search", { status: "all", detail: "full", limit: 200 }, cardsWhere(() => true)],
+    ["search, text", "focusboard_search", { q: "report", status: "all", limit: 200 }, cardsWhere((c) => /report/i.test(`${String(c.title)} ${String(c.notes ?? "")}`))],
+    ["search, late", "focusboard_search", { late: true, limit: 200 }, cardsWhere((c) => inPlay(c) && due(c) !== null && due(c)! < "2027-03-10")],
+    ["search, undated", "focusboard_search", { undated: true, limit: 200 }, cardsWhere((c) => inPlay(c) && due(c) === null)],
+    ["search, by tag", "focusboard_search", { tag: "ops", status: "all", limit: 200 }, cardsWhere((c) => ((c.tags as string[] | undefined) ?? []).includes("tag-ops"))],
+    ["search, done", "focusboard_search", { status: "done", sort: "touched", limit: 200 }, cardsWhere((c) => onBoard(c) && c.column === "done")],
+    ["search, archived", "focusboard_search", { status: "archived", limit: 200 }, cardsWhere((c) => !onBoard(c))],
+    ["inbox, default", "focusboard_inbox", {}, everyCapture],
+    ["inbox, largest limit", "focusboard_inbox", { limit: 200 }, everyCapture],
+    ["inbox, full detail", "focusboard_inbox", { detail: "full", limit: 200 }, everyCapture],
   ];
 
-  it.each(LIST_CALLS)("%s: every page fits in 10 KB and paging reaches every row once", async (_label, name, args) => {
+  it.each(LIST_CALLS)("%s: every page fits in 10 KB and paging reaches every row once", async (_label, name, args, matching) => {
+    const expected = matching();
+    expect(expected.length).toBeGreaterThan(0);
     const seen: string[] = [];
     let cursor: string | undefined;
     let total = -1;
@@ -189,8 +200,8 @@ describe("MCP reply sizes on a board with 221 cards in play", () => {
     } while (cursor && pages < 100);
 
     expect(cursor).toBeUndefined();
-    expect(seen).toHaveLength(total);
-    expect(new Set(seen).size).toBe(total);
+    expect(total).toBe(expected.length);
+    expect([...seen].sort()).toEqual([...expected].sort());
   });
 
   it("list totals are the real counts", async () => {

@@ -266,11 +266,11 @@ Token mint/list/revoke go through the Hono API (`SESSION_ONLY` routes) with the 
 Holds two kinds of row, told apart by `token_hash` and `tool`:
 
 1. **Pending proposals** from `POST /api/confirmations` (used by the `fb mcp` stdio server). `token_hash` is the SHA-256 hex of the token, `tool` is the operation to run, `args` its arguments. Five-minute expiry, claimed once by `POST /api/confirmations/confirm`.
-2. **Applied-write records** from the hosted MCP server, one per card write, kept so the write can be undone. `token_hash` is `w:` followed by the SHA-256 hex of the token's secret, `tool` is `applied:<operation>`, and `args` holds each changed card as it was before the write, the version the write left, and the reply that was sent. 24-hour expiry. `used_at` is set when the write is undone.
+2. **Applied-write records** from the hosted MCP server, one per card write, saved before an existing card is changed (after the insert, for a new card) and kept so the write can be undone. `token_hash` is `w:` followed by the SHA-256 hex of the token's secret, `tool` is `applied:<operation>` (with a short key on the end when the write appended notes or added checklist items, which is how a retry is recognised), and `args` holds each changed card as it was before the write, the version the write left, and the reply that was sent. 24-hour expiry. `used_at` is set when the write is undone.
 
 No SHA-256 hex string starts with `w:`, so the confirm route can never claim an applied-write record and run it as a proposal.
 
-No new table or migration was needed for undo. Each hosted write also deletes that user's rows that expired more than 24 hours ago, so the table does not grow without limit.
+No new table or migration was needed for undo. Each hosted write also deletes that user's rows that expired more than 24 hours ago, so the undo records of a user who keeps writing do not pile up. Rows of a user who makes no more hosted writes stay until the account is deleted.
 
 ```sql
 CREATE TABLE mcp_confirmations (
@@ -291,7 +291,7 @@ CREATE TABLE mcp_confirmations (
 | `id` | UUID | Primary key |
 | `user_id` | UUID | Confirming principal; references auth.users |
 | `token_hash` | TEXT | Hash of the token (never plaintext), `UNIQUE`. Prefixed `w:` on applied-write records |
-| `tool` | TEXT | Operation to run on confirm, or `applied:<operation>` on an applied-write record |
+| `tool` | TEXT | Operation to run on confirm, or `applied:<operation>`, sometimes with `:<key>` after it, on an applied-write record |
 | `args` | JSONB | Proposal arguments, or the undo record (cards as they were before the write) |
 | `preview` | TEXT | One-line description of the change |
 | `created_at` | TIMESTAMPTZ | Creation timestamp |

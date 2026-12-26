@@ -1403,7 +1403,8 @@ describe("write records", () => {
       args: { v: 1, op: "move_card", cards: [], reply: {}, undone: first },
       preview: "p", expires_at: new Date(Date.now() + 60_000).toISOString(), used_at: "2027-01-01T00:00:00.000Z",
     }]);
-    await markRecordUndone(USER_A, "rec-1", { v: 1, op: "move_card", cards: [], reply: {} }, { summary: "second outcome" });
+    const marked = await markRecordUndone(USER_A, "rec-1", { v: 1, op: "move_card", cards: [], reply: {} }, { summary: "second outcome" });
+    expect(marked).toBe(false);
     const row = records().find((r) => r.id === "rec-1")!;
     expect((row.args as Row).undone).toEqual(first);
     expect(row.used_at).toBe("2027-01-01T00:00:00.000Z");

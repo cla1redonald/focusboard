@@ -15,7 +15,7 @@
  */
 
 import { createClient } from "@supabase/supabase-js";
-import { createHash, randomBytes } from "crypto";
+import { createHash, randomBytes, randomUUID } from "crypto";
 import type { Card } from "../../src/app/types.js";
 import { TRIAGE_STATUSES } from "../../src/app/captureTypes.js";
 
@@ -168,22 +168,26 @@ export function recordSecret(token: string): string | null {
   return null;
 }
 
+export type SavedRecord = { rowId: string; undoToken: string; confirmToken: string };
+
 /**
- * Store a write record. Returns its tokens, or null if it could not be stored:
- * the write has already happened by then, so the caller reports that undo is
- * not available instead of failing the write.
+ * Store a write record. Returns its id and tokens, or null if it could not be
+ * stored. A write that changes an existing card saves its record first, so the
+ * card as it was is safe before anything replaces it.
  */
 export async function saveWriteRecord(
   userId: string,
   record: WriteRecord,
   summary: string
-): Promise<{ undoToken: string; confirmToken: string } | null> {
+): Promise<SavedRecord | null> {
   const secret = randomBytes(32).toString("base64url");
+  const rowId = randomUUID();
   const now = Date.now();
   try {
     const supabase = client();
     const [inserted] = await Promise.all([
       supabase.from("mcp_confirmations").insert({
+        id: rowId,
         user_id: userId,
         token_hash: recordHash(secret),
         tool: `applied:${record.op}`,
@@ -207,11 +211,65 @@ export async function saveWriteRecord(
       console.error("Write record insert error:", inserted.error.message);
       return null;
     }
-    return { undoToken: UNDO_TOKEN_PREFIX + secret, confirmToken: CONFIRM_TOKEN_PREFIX + secret };
+    return { rowId, undoToken: UNDO_TOKEN_PREFIX + secret, confirmToken: CONFIRM_TOKEN_PREFIX + secret };
   } catch (err) {
     console.error("Write record unexpected error:", err);
     return null;
   }
+}
+
+/**
+ * Rewrite a record saved before its write: with the card as it now stands when
+ * the write has to be planned again, and with the reply once it has landed.
+ * `retryKey` goes on the end of the tool name, only after the write landed, so
+ * additionSavedSince never matches a write that failed.
+ */
+export async function updateWriteRecord(
+  userId: string,
+  rowId: string,
+  record: WriteRecord,
+  summary: string,
+  retryKey?: string
+): Promise<boolean> {
+  const { error } = await client()
+    .from("mcp_confirmations")
+    .update({
+      tool: `applied:${record.op}${retryKey ? `:${retryKey}` : ""}`,
+      args: record,
+      preview: summary.slice(0, 2000) || record.op,
+    })
+    .eq("id", rowId)
+    .eq("user_id", userId);
+  if (error) console.error("Write record rewrite error:", error.message);
+  return !error;
+}
+
+/** Remove the record of a write that changed nothing. Failure is harmless: no one holds its token, and it expires. */
+export async function dropWriteRecord(userId: string, rowId: string): Promise<void> {
+  const { error } = await client().from("mcp_confirmations").delete().eq("id", rowId).eq("user_id", userId);
+  if (error) console.error("Write record delete error:", error.message);
+}
+
+/** True when this user made the same addition at or after `sinceIso` and has not undone it. */
+export async function additionSavedSince(
+  userId: string,
+  op: string,
+  retryKey: string,
+  sinceIso: string
+): Promise<boolean> {
+  const { data, error } = await client()
+    .from("mcp_confirmations")
+    .select("id")
+    .eq("user_id", userId)
+    .eq("tool", `applied:${op}:${retryKey}`)
+    .is("used_at", null)
+    .gte("created_at", sinceIso)
+    .limit(1);
+  if (error) {
+    console.error("Write record look-up error:", error.message);
+    throw new Error("Failed to look up earlier writes");
+  }
+  return ((data as unknown[] | null) ?? []).length > 0;
 }
 
 export type StoredRecord = {
@@ -248,7 +306,8 @@ export async function findWriteRecord(userId: string, secret: string): Promise<S
 /**
  * Mark a record as undone and keep what the undo did, for a repeated call.
  * Only an open record is written, so when two undos of one token finish
- * together the first outcome stays and the second does not replace it.
+ * together the first outcome stays and the second does not replace it. Returns
+ * true only when this call is the one that marked it.
  */
 export async function markRecordUndone(
   userId: string,
@@ -256,17 +315,18 @@ export async function markRecordUndone(
   record: WriteRecord,
   undone: Record<string, unknown>
 ): Promise<boolean> {
-  const { error } = await client()
+  const { data, error } = await client()
     .from("mcp_confirmations")
     .update({ used_at: new Date().toISOString(), args: { ...record, undone } })
     .eq("id", rowId)
     .eq("user_id", userId)
-    .is("used_at", null);
+    .is("used_at", null)
+    .select("id");
   if (error) {
     console.error("Write record update error:", error.message);
     return false;
   }
-  return true;
+  return ((data as unknown[] | null) ?? []).length > 0;
 }
 
 // ── Capture inbox ──────────────────────────────────────────────────────────────

@@ -142,10 +142,12 @@ describe("paging through a list while changing the cards just listed", () => {
       const all = inPlay();
       const seen = await walk("focusboard_search", { sort, limit: 25 }, async (rows, pageNumber) => {
         if (pageNumber > 2) return;
-        await tool("focusboard_archive_cards", { card_ids: [rows[0]!.id, rows.at(-1)!.id] });
+        const archived = await tool("focusboard_archive_cards", { card_ids: [rows[0]!.id, rows.at(-1)!.id] });
+        expect(archived.body.archived, sort).toBe(2);
       });
       expect(new Set(seen).size, sort).toBe(seen.length);
       expect(seen, sort).toHaveLength(all.length);
+      expect(new Set(seen), sort).toEqual(new Set(all));
     }
   });
 });
@@ -412,6 +414,13 @@ describe("focusboard_checklist on a very long checklist", () => {
     expect((stored("a").card.checklist as unknown[]).length).toBe(200);
   });
 
+  it("a remove reports how many items went, not that nothing changed", async () => {
+    const reply = await tool("focusboard_checklist", { card_id: "a", action: "remove", item_ids: ["item-001", "item-002"] });
+    expect(reply.body.changed).toBe(true);
+    expect(reply.body.checklistRemoved).toBe(2);
+    expect(reply.body.checklistTotal).toBe(198);
+  });
+
   it("an unknown item id gets a short hint that points at focusboard_get_card", async () => {
     const reply = await tool("focusboard_checklist", { card_id: "a", action: "tick", item_id: "nope" });
     expect(reply.isError).toBe(true);
@@ -599,5 +608,188 @@ describe("POST /api/mcp with a body that is not one request", () => {
       expect(res.status).toBe(400);
       expect(((await res.json()) as { error: { code: number } }).error.code).toBe(-32600);
     }
+  });
+});
+
+// ── The undo record is saved before the card changes ───────────────────────────
+
+describe("when the undo record cannot be saved", () => {
+  const LIST = [{ id: "i1", text: "One", done: false }];
+  const card = () => makeCard("a", { notes: "The only copy of these notes.", checklist: LIST });
+  const old = () => makeCard("z", { archivedAt: new Date(Date.now() - 86_400_000).toISOString() });
+
+  it.each([
+    ["focusboard_update_card", { card_id: "a", notes: "Replaced." }],
+    ["focusboard_checklist", { card_id: "a", action: "remove", item_id: "i1" }],
+    ["focusboard_move_card", { card_id: "a", column: "doing" }],
+    ["focusboard_move_cards", { moves: [{ card_id: "a", column: "doing" }] }],
+    ["focusboard_archive_cards", { card_ids: ["a"] }],
+    ["focusboard_restore_cards", { card_ids: ["z"] }],
+  ])("%s changes nothing, says so, and works when sent again", async (name, args) => {
+    fakeDb.seedBoard(USER_A, boardState(), [card(), old()]);
+    const before = [stored("a"), stored("z")];
+    fakeDb.failNext.add("mcp_confirmations:insert");
+    const failed = await tool(name, args);
+    expect(failed.isError).toBe(true);
+    expect(failed.body.error.code).toBe("INTERNAL");
+    expect(failed.body.error.hint).toContain("Nothing was changed");
+    expect([stored("a"), stored("z")]).toEqual(before);
+
+    const again = await tool(name, args);
+    expect(again.body.changed).toBe(true);
+    expect(again.body.undo_token).toBeTruthy();
+  });
+
+  it("the card as it was is stored before the write reaches the card", async () => {
+    fakeDb.seedBoard(USER_A, boardState(), [card()]);
+    const saved: unknown[] = [];
+    fakeDb.beforeRpc = () => {
+      saved.push(...fakeDb.table("mcp_confirmations").map((r) => (r.args as { cards: { before: Row }[] }).cards[0]!.before.notes));
+    };
+    await tool("focusboard_update_card", { card_id: "a", notes: "Replaced." });
+    expect(saved).toEqual(["The only copy of these notes."]);
+  });
+
+  it("a write whose record cannot be completed afterwards can still be undone", async () => {
+    fakeDb.seedBoard(USER_A, boardState(), [card()]);
+    fakeDb.failNext.add("mcp_confirmations:update");
+    const { body } = await tool("focusboard_update_card", { card_id: "a", notes: "Replaced." });
+    expect(body.changed).toBe(true);
+    const confirmed = await tool("focusboard_confirm", { confirm_token: body.confirm_token });
+    expect(confirmed.body.data.status).toBe("already_applied");
+    const undone = await tool("focusboard_undo", { undo_token: body.undo_token });
+    expect(undone.body.status).toBe("undone");
+    expect(stored("a").card.notes).toBe("The only copy of these notes.");
+  });
+
+  it("a bulk write with a stale card never hands out a token that would overwrite the other device's edit", async () => {
+    fakeDb.seedBoard(USER_A, boardState(), [makeCard("a"), makeCard("b")]);
+    fakeDb.beforeRpc = (_name, params) => {
+      if (params.p_card_id === "b") fakeDb.touchCard(USER_A, "b", { title: "Edited elsewhere" });
+    };
+    fakeDb.failNext.add("mcp_confirmations:update");
+    const { body } = await tool("focusboard_archive_cards", { card_ids: ["a", "b"] });
+    expect(body.archived).toBe(1);
+    expect(body.undo_token).toBeNull();
+    expect(body.undo_unavailable).toBeTruthy();
+    expect(stored("b").card.title).toBe("Edited elsewhere");
+  });
+});
+
+// ── A retry that arrives after another write ───────────────────────────────────
+
+describe("an addition sent again after another write to the same card", () => {
+  const append = (text: string, more: Row = {}) => tool("focusboard_update_card", { card_id: "a", append_notes: text, ...more });
+  const add = (text: string, more: Row = {}) => tool("focusboard_checklist", { card_id: "a", action: "add", text, ...more });
+  const texts = () => (stored("a").card.checklist as { text: string }[]).map((i) => i.text);
+
+  beforeEach(() => {
+    fakeDb.seedBoard(USER_A, boardState(), [makeCard("a", { notes: "Start." })]);
+  });
+
+  it("append A, append B, A again: A is not added a second time", async () => {
+    await append("A");
+    await append("B");
+    const retry = await append("A");
+    expect(retry.isError).toBe(false);
+    expect(retry.body).toMatchObject({ changed: false, deduplicated: true });
+    expect(stored("a").card.notes).toBe("Start.\n\nA\n\nB");
+    // On purpose still works.
+    expect((await append("A", { allow_repeat: true })).body.changed).toBe(true);
+    expect(stored("a").card.notes).toBe("Start.\n\nA\n\nB\n\nA");
+  });
+
+  it("checklist add A, add B, A again: A is not added a second time", async () => {
+    await add("A");
+    await add("B");
+    const retry = await add("A");
+    expect(retry.body).toMatchObject({ changed: false, deduplicated: true });
+    expect(texts()).toEqual(["A", "B"]);
+    await add("A", { allow_repeat: true });
+    expect(texts()).toEqual(["A", "B", "A"]);
+  });
+
+  it("text that was undone, or that was only there before, is added", async () => {
+    const first = await append("A");
+    await tool("focusboard_undo", { undo_token: first.body.undo_token });
+    await append("B");
+    expect((await append("A")).body.changed).toBe(true);
+    expect(stored("a").card.notes).toBe("Start.\n\nB\n\nA");
+    // "Start." is in the notes, but no recent call put it there.
+    expect((await append("Start.")).body.changed).toBe(true);
+  });
+
+  it("text that was undone is added again, even when the same words were there all along", async () => {
+    await tool("focusboard_update_card", { card_id: "a", notes: "A\n\nX" });
+    const first = await append("A");
+    await tool("focusboard_undo", { undo_token: first.body.undo_token });
+    expect(stored("a").card.notes).toBe("A\n\nX");
+    expect((await append("A")).body.changed).toBe(true);
+    expect(stored("a").card.notes).toBe("A\n\nX\n\nA");
+  });
+
+  it("text that has since been taken out is added again", async () => {
+    await append("A");
+    await tool("focusboard_update_card", { card_id: "a", notes: "Fresh." });
+    expect((await append("A")).body.changed).toBe(true);
+    expect(stored("a").card.notes).toBe("Fresh.\n\nA");
+
+    await add("A");
+    const id = (stored("a").card.checklist as { id: string }[])[0].id;
+    await tool("focusboard_checklist", { card_id: "a", action: "remove", item_id: id });
+    await add("B");
+    expect((await add("A")).body.changed).toBeTruthy();
+    expect(texts()).toEqual(["B", "A"]);
+  });
+
+  it("when earlier writes cannot be looked up, the call fails and adds nothing", async () => {
+    await append("A");
+    await append("B");
+    fakeDb.failNext.add("mcp_confirmations:select");
+    expect((await append("A")).isError).toBe(true);
+    expect(stored("a").card.notes).toBe("Start.\n\nA\n\nB");
+  });
+
+  it("after the retry window the same text is added again", async () => {
+    await append("A");
+    await append("B");
+    const early = new Date(Date.now() - RETRY_WINDOW_MS - 1000).toISOString();
+    for (const row of fakeDb.table("mcp_confirmations")) row.created_at = early;
+    expect((await append("A")).body.changed).toBe(true);
+  });
+
+  it("a call that failed is not taken for a first attempt that worked", async () => {
+    await append("A");
+    await tool("focusboard_update_card", { card_id: "a", notes: "Start.\n\nX\n\nB" });
+    fakeDb.failNext.add("rpc:fb_mutate_card");
+    expect((await append("X")).isError).toBe(true);
+    expect((await append("X")).body.changed).toBe(true);
+    expect(stored("a").card.notes).toBe("Start.\n\nX\n\nB\n\nX");
+  });
+});
+
+// ── Restoring into a done column ───────────────────────────────────────────────
+
+describe("focusboard_restore_cards into a done column", () => {
+  const longAgo = "2026-01-05T09:00:00.000Z";
+  it("a card that was not done is completed now, even if it carries an old completion date", async () => {
+    fakeDb.seedBoard(USER_A, boardState(), [
+      makeCard("a", { column: "doing", archivedAt: longAgo }),
+      makeCard("b", { column: "doing", archivedAt: longAgo, completedAt: longAgo }),
+    ]);
+    const start = Date.now();
+    await tool("focusboard_restore_cards", { card_ids: ["a", "b"], column: "done" });
+    for (const id of ["a", "b"]) expect(Date.parse(stored(id).card.completedAt as string)).toBeGreaterThanOrEqual(start);
+    expect((await tool("focusboard_week")).body.data.completedCount).toBe(2);
+  });
+
+  it("a card that was already done keeps its date, and is given none if it had none", async () => {
+    fakeDb.seedBoard(USER_A, boardState(), [
+      makeCard("a", { column: "done", archivedAt: longAgo, completedAt: longAgo }),
+      makeCard("b", { column: "done", archivedAt: longAgo }),
+    ]);
+    await tool("focusboard_restore_cards", { card_ids: ["a", "b"] });
+    expect(stored("a").card.completedAt).toBe(longAgo);
+    expect(stored("b").card.completedAt).toBeUndefined();
   });
 });

@@ -237,7 +237,7 @@ describe("pageOf", () => {
       seen.push(...p.items.map((r) => r.id));
       cursor = p.nextCursor ?? undefined;
       calls += 1;
-    } while (cursor);
+    } while (cursor && calls < 10);
     expect(calls).toBe(3);
     expect(seen).toEqual(rows.map((r) => r.id));
   });

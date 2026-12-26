@@ -168,8 +168,8 @@ Writes that add something cannot work that way, since adding twice is a valid th
 | Write | Taken for a retry when | To do it again on purpose |
 |-------|------------------------|---------------------------|
 | `focusboard_add_card` | The same details arrive within two minutes and the first card is still on the board, in the same column, with the same title, swimlane, due date, tags and notes | Pass a new `idempotency_key` |
-| `focusboard_update_card` with `append_notes` | The notes already end with exactly that text and the card last changed within two minutes | Pass `allow_repeat: true` |
-| `focusboard_checklist` with `action: "add"` | The checklist already ends with exactly those items, in that order, and the card last changed within two minutes | Pass `allow_repeat: true` |
+| `focusboard_update_card` with `append_notes` | The notes already end with exactly that text and the card last changed within two minutes, or the same call added it further up within two minutes | Pass `allow_repeat: true` |
+| `focusboard_checklist` with `action: "add"` | The checklist already ends with exactly those items, in that order, and the card last changed within two minutes, or the same call added them further up within two minutes | Pass `allow_repeat: true` |
 | `focusboard_capture`, `focusboard_capture_actions` | The same text arrives within ten minutes of the first capture | Pass a new `idempotency_key` |
 
 A card write taken for a retry returns `changed: false` and `deduplicated: true`, and a note saying how to repeat it on purpose. For an add it also returns the first card, with a fresh `undo_token` as long as nothing has written to that card since. For `append_notes` and a checklist add it returns `undo_token: null`: the token from the first reply is the one that undoes the change. A capture taken for a retry returns the first capture's id with `duplicate: true`.
@@ -184,7 +184,7 @@ Removing a checklist item twice is not applied twice either. The second call fin
 
 A capture is refused with `INTERNAL` and "Nothing was saved" when the server cannot check for an earlier copy of the same text. Sending it again is safe.
 
-The retry checks look at the end of the notes and the end of the checklist only. If another paragraph or item was added after the first attempt, a late retry of the first is not recognised and adds again.
+A retry is still recognised when another write to the card came after the first attempt. If the text is on the card but no longer at the end, the server looks in its write records for the same addition within the last two minutes. An addition that has been undone does not count, and neither does one that failed, so adding it again works.
 
 ### Two devices at once
 
@@ -210,7 +210,7 @@ Moving a card into a done column with `focusboard_move_card` or `focusboard_move
 
 ### Checklist replies
 
-`focusboard_checklist` returns the card's checklist after the change, with `progress`. A checklist can hold 200 items of 500 characters, about 100 KB, so a list over about 6 KB is not returned whole: `checklist` then holds only the items this call added or changed, `checklistTotal` and `checklistChanged` give the counts, and `more` points at `focusboard_get_card` for the rest. The list of items in an error hint is cut the same way.
+`focusboard_checklist` returns the card's checklist after the change, with `progress`. A checklist can hold 200 items of 500 characters, about 100 KB, so a list over about 6 KB is not returned whole: `checklist` then holds only the items this call added or changed, `checklistTotal` and `checklistChanged` give the counts (`checklistRemoved` too, after a remove), and `more` points at `focusboard_get_card` for the rest. The list of items in an error hint is cut the same way.
 
 The undo record for a checklist write holds the card as it was, checklist included, so on such a card it is about as large as the card.
 
@@ -224,7 +224,7 @@ The undo record for a checklist write holds the card as it was, checklist includ
 
 ### Archive
 
-`focusboard_archive_cards` sets `archivedAt` on the card, which is what the web app's archive does. The card leaves the board and stays in the archive until `focusboard_restore_cards`, `focusboard_undo` or the web app brings it back. The tool takes at most 20 cards a call and is marked destructive so that a client can prompt for it. No tool on this server deletes a card.
+`focusboard_archive_cards` sets `archivedAt` on the card, which is what the web app's archive does. The card leaves the board and stays in the archive until `focusboard_restore_cards`, `focusboard_undo` or the web app brings it back. A card that was not done and is restored into a done column is stamped as completed at that moment, as a move into that column would be. The tool takes at most 20 cards a call and is marked destructive so that a client can prompt for it. No tool on this server deletes a card.
 
 ## Undo
 
@@ -240,7 +240,14 @@ Several undo calls sent at once with one token all report success and the card i
 
 Undo reverses one write, the latest one on a card. It is not a stack. After write A and then write B on the same card, B's token works and A's does not, because B changed the card after A. Undoing B does not bring A's token back either: the undo is itself a change to the card, so A's token is still refused. To go back two steps, change the card by hand.
 
-The record behind a token holds each card as it was. It is stored in `mcp_confirmations` (see [SUPABASE.md](SUPABASE.md)) under a hash of the token, and only the user who made the write can use it. If the record cannot be stored, the write still applies, and the reply has `undo_token: null` and an `undo_unavailable` message.
+The record behind a token holds each card as it was. It is stored in `mcp_confirmations` (see [SUPABASE.md](SUPABASE.md)) under a hash of the token, and only the user who made the write can use it.
+
+The record is saved before the card is changed. If it cannot be saved, the write is refused with `INTERNAL` and "Nothing was changed", because undo is the only way back. After the write, the record is completed with the reply.
+
+In two cases a write applies without an undo token, and the reply has `undo_token: null` and an `undo_unavailable` message:
+
+- `focusboard_add_card`, when its record cannot be stored. An add replaces nothing, and the card can be archived.
+- A bulk write where some cards failed and the record could not then be completed. A token would also cover the cards that failed, and undoing those could replace another device's edit.
 
 ## Why the confirm step changed
 
