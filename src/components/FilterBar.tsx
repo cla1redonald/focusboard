@@ -2,6 +2,7 @@ import React from "react";
 import { Search, X, Filter } from "lucide-react";
 import type { Column, DueDateFilter, FilterState, Tag } from "../app/types";
 import { isFilterActive } from "../app/filters";
+import { ICON_MAP } from "../app/constants";
 
 export function FilterBar({
   filter,
@@ -141,19 +142,32 @@ export function FilterBar({
             <div>
               <div className="mb-2 text-xs font-medium text-gray-500 dark:text-gray-400">Columns</div>
               <div className="flex flex-wrap gap-1">
-                {columns.map((col) => (
-                  <button
-                    key={col.id}
-                    onClick={() => toggleColumn(col.id)}
-                    className={`rounded-lg px-2 py-1 text-xs transition ${
-                      filter.columns.includes(col.id)
-                        ? "bg-emerald-500 text-white"
-                        : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
-                    }`}
-                  >
-                    {col.icon} {col.title}
-                  </button>
-                ))}
+                {columns.map((col) => {
+                  const IconComponent = ICON_MAP[col.icon];
+                  return (
+                    <button
+                      key={col.id}
+                      onClick={() => toggleColumn(col.id)}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs transition ${
+                        filter.columns.includes(col.id)
+                          ? "bg-emerald-500 text-white"
+                          : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+                      }`}
+                    >
+                      {IconComponent ? (
+                        <>
+                          <IconComponent size={12} className="shrink-0" />
+                          {col.title}
+                        </>
+                      ) : (
+                        // Fallback to emoji for backwards compatibility
+                        <>
+                          {col.icon} {col.title}
+                        </>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
