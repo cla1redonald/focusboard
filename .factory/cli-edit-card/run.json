@@ -1,0 +1,201 @@
+{
+  "version": 1,
+  "run": "cli-edit-card",
+  "base": "63cacaf850faec4c41d4fffd18e22beb50d625c3",
+  "criteria": [
+    {
+      "id": "AC1",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC2",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC3",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC4",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC5",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC6",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC7",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC8",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC9",
+      "verifier": "unit",
+      "route": null
+    }
+  ],
+  "docs": [],
+  "threads": [
+    {
+      "id": "T1",
+      "files": [
+        "cli/src/commands/cards.ts",
+        "cli/src/index.ts",
+        "README.md"
+      ],
+      "tests": [
+        "cli/src/commands/edit.test.ts"
+      ],
+      "red": "1476717198cfec9cc7929ac837ab35748ef4b45d",
+      "proves": [
+        {
+          "criterion": "AC1",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC1",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC2",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC2",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC3",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC4",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC4",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC4",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC5",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC6",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC7",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC7",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC7",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC8",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC8",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC9",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC9",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC9",
+          "file": "cli/src/commands/edit.test.ts"
+        },
+        {
+          "criterion": "AC9",
+          "file": "cli/src/commands/edit.test.ts"
+        }
+      ]
+    }
+  ]
+}
