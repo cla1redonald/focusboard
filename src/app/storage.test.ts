@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { loadState, saveState, setStorageUserId } from "./storage";
+import { clearUserStorage, debouncedSaveState, flushSaveState, loadState, saveState, setStorageUserId } from "./storage";
 import { DEFAULT_SETTINGS, DEFAULT_COLUMNS, DEFAULT_TAG_CATEGORIES, DEFAULT_TAGS } from "./constants";
 import type { AppState, Card } from "./types";
 
@@ -421,6 +421,105 @@ describe("storage", () => {
       expect(loadedState.cards[1].icon).toBe("🔥");
       expect(loadedState.settings.celebrations).toBe(false);
       expect(loadedState.columns.find((c) => c.id === "backlog")?.color).toBe("#123456");
+    });
+  });
+  describe("the debounced write belongs to the account that queued it", () => {
+    const board = (title: string): AppState => ({
+      cards: [{ id: "card-1", title, column: "backlog", order: 0, createdAt: "2026-11-01", updatedAt: "2026-11-01" }],
+      columns: DEFAULT_COLUMNS,
+      templates: [],
+      settings: DEFAULT_SETTINGS,
+      tagCategories: DEFAULT_TAG_CATEGORIES,
+      tags: DEFAULT_TAGS,
+    });
+    const stored = (key: string) => {
+      const raw = localStorage.getItem(key);
+      return raw ? (JSON.parse(raw) as AppState).cards[0].title : null;
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      setStorageUserId(null);
+    });
+    afterEach(() => {
+      flushSaveState();
+      vi.useRealTimers();
+      setStorageUserId(null);
+    });
+
+    it("writes under the first account's key when another account has signed in before the write lands", () => {
+      setStorageUserId("user-a");
+      debouncedSaveState(board("A's board"));
+      // The account changes in the same tab before the debounce fires.
+      setStorageUserId("user-b");
+      vi.advanceTimersByTime(5000);
+
+      expect(stored("focusboard:v4:user-a")).toBe("A's board");
+      expect(localStorage.getItem("focusboard:v4:user-b")).toBeNull();
+    });
+
+    it("the same when the second account queues a write of its own first", () => {
+      setStorageUserId("user-a");
+      debouncedSaveState(board("A's board"));
+      setStorageUserId("user-b");
+      debouncedSaveState(board("B's board"));
+      vi.advanceTimersByTime(5000);
+
+      expect(stored("focusboard:v4:user-a")).toBe("A's board");
+      expect(stored("focusboard:v4:user-b")).toBe("B's board");
+    });
+
+    it("a flush after the debounce has fired, but before the idle write, still writes", () => {
+      setStorageUserId("user-a");
+      debouncedSaveState(board("Closing the tab"));
+      // The debounce fires; the write itself now waits for an idle moment.
+      vi.advanceTimersByTime(1000);
+      expect(localStorage.getItem("focusboard:v4:user-a")).toBeNull();
+
+      // The tab is hidden or closed.
+      flushSaveState();
+      expect(stored("focusboard:v4:user-a")).toBe("Closing the tab");
+    });
+
+    it("clearing an account's storage drops its waiting write", () => {
+      setStorageUserId("user-a");
+      debouncedSaveState(board("Signed out"));
+      clearUserStorage();
+      vi.advanceTimersByTime(5000);
+      flushSaveState();
+      expect(localStorage.getItem("focusboard:v4:user-a")).toBeNull();
+    });
+  });
+
+  describe("stored metrics belong to one account", () => {
+    afterEach(() => {
+      setStorageUserId(null);
+    });
+    const metricsOf = (streak: number) => JSON.stringify({ completedCards: [], dailySnapshots: [], currentStreak: streak });
+
+    it("go to the first account that signs in, and are put aside when another does", () => {
+      localStorage.setItem("focusboard:metrics", metricsOf(7));
+
+      setStorageUserId("user-a");
+      expect(localStorage.getItem("focusboard:metrics")).toBe(metricsOf(7));
+
+      // A second account on the same browser starts with none of them.
+      setStorageUserId("user-b");
+      expect(localStorage.getItem("focusboard:metrics")).toBeNull();
+      localStorage.setItem("focusboard:metrics", metricsOf(1));
+
+      // And the first account gets its own back.
+      setStorageUserId("user-a");
+      expect(localStorage.getItem("focusboard:metrics")).toBe(metricsOf(7));
+      setStorageUserId("user-b");
+      expect(localStorage.getItem("focusboard:metrics")).toBe(metricsOf(1));
+    });
+
+    it("are left alone while nobody is signed in", () => {
+      localStorage.setItem("focusboard:metrics", metricsOf(3));
+      setStorageUserId(null);
+      expect(localStorage.getItem("focusboard:metrics")).toBe(metricsOf(3));
+      expect(localStorage.getItem("focusboard:metrics_owner")).toBeNull();
     });
   });
 });

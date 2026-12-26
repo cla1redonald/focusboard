@@ -472,6 +472,143 @@ describe("exportImport", () => {
     });
   });
 
+  describe("a JSON backup restores exactly what was exported", () => {
+    // Required<> makes this fixture fail to compile when a field is added to
+    // Card or AppState, so a new field cannot be left out of the round trip
+    // unnoticed.
+    const fullCard: Required<Card> = {
+      id: "card-full",
+      column: "doing",
+      swimlane: "personal",
+      title: "Book the venue",
+      order: 3,
+      icon: "calendar",
+      notes: "Ask about parking.",
+      link: "https://example.com/old-link",
+      links: [
+        { id: "link-1", url: "https://example.com/venue", label: "Venue" },
+        { id: "link-2", url: "https://example.com/map" },
+      ],
+      dueDate: "2027-02-01",
+      tags: ["tag-a", "tag-b"],
+      checklist: [
+        { id: "item-1", text: "Call", done: true },
+        { id: "item-2", text: "Confirm", done: false },
+      ],
+      createdAt: "2026-11-01T09:00:00.000Z",
+      updatedAt: "2026-11-03T09:00:00.000Z",
+      completedAt: "2026-11-02T09:00:00.000Z",
+      archivedAt: "2026-11-04T09:00:00.000Z",
+      blockedReason: "Waiting for a quote",
+      lastOverrideReason: "Urgent",
+      lastOverrideAt: "2026-11-02T08:00:00.000Z",
+      columnHistory: [
+        { from: null, to: "todo", at: "2026-11-01T09:00:00.000Z" },
+        { from: "todo", to: "doing", at: "2026-11-02T09:00:00.000Z" },
+      ],
+      relations: [{ id: "rel-1", type: "blocks", targetCardId: "card-plain" }],
+      backgroundImage: "https://example.com/picture.jpg",
+      attachments: [
+        {
+          id: "att-1",
+          name: "quote.pdf",
+          size: 2048,
+          type: "application/pdf",
+          storagePath: "user-1/card-full/att-1_quote.pdf",
+          createdAt: "2026-11-02T10:00:00.000Z",
+        },
+      ],
+    };
+    const plainCard = makeCard({ id: "card-plain" });
+
+    const fullState: Required<AppState> = {
+      cards: [fullCard, plainCard],
+      columns: DEFAULT_COLUMNS,
+      templates: [
+        {
+          id: "tmpl-1",
+          name: "Weekly",
+          icon: "repeat",
+          defaultColumn: "todo",
+          title: "Weekly review",
+          notes: "Every Friday",
+          tags: ["tag-a"],
+          checklist: [{ text: "Inbox", done: false }],
+        },
+      ],
+      settings: {
+        ...DEFAULT_SETTINGS,
+        celebrations: !DEFAULT_SETTINGS.celebrations,
+        backgroundImage: "https://example.com/board.jpg",
+        collapsedSwimlanes: ["personal"],
+        theme: "dark",
+      },
+      tagCategories: DEFAULT_TAG_CATEGORIES,
+      tags: DEFAULT_TAGS,
+      dailyPlan: {
+        date: "2026-11-03",
+        mainCardId: "card-full",
+        supportCardIds: ["card-plain"],
+        createdAt: "2026-11-03T07:00:00.000Z",
+        updatedAt: "2026-11-03T07:30:00.000Z",
+      },
+    };
+
+    const roundTrip = (state: AppState) => {
+      const result = validateImportData(exportToJson(state));
+      expect(result.valid).toBe(true);
+      expect(result.warnings).toEqual([]);
+      return result.data!;
+    };
+
+    it.each(Object.keys(fullCard) as (keyof Card)[])("card field %s", (field) => {
+      const restored = roundTrip(fullState).cards.find((c) => c.id === fullCard.id)!;
+      expect(restored[field]).toEqual(fullCard[field]);
+    });
+
+    it.each(Object.keys(fullState) as (keyof AppState)[])("board field %s", (field) => {
+      expect(roundTrip(fullState)[field]).toEqual(fullState[field]);
+    });
+
+    it("the whole board, and nothing added to a card that had only the required fields", () => {
+      const restored = roundTrip(fullState);
+      expect(restored).toEqual(fullState);
+      expect(Object.keys(restored.cards[1]).sort()).toEqual(Object.keys(plainCard).sort());
+    });
+
+    it("a board with no plan for today restores without one", () => {
+      const { dailyPlan: _plan, ...noPlan } = fullState;
+      void _plan;
+      expect("dailyPlan" in roundTrip(noPlan)).toBe(false);
+    });
+
+    it("drops malformed links, attachments, lanes and plans instead of importing them", () => {
+      const result = validateImportData(
+        JSON.stringify({
+          cards: [
+            {
+              ...plainCard,
+              swimlane: "elsewhere",
+              backgroundImage: 7,
+              links: [{ id: "ok", url: "https://example.com" }, { url: "https://example.com/no-id" }, "text", null],
+              attachments: [fullCard.attachments[0], { id: "broken", name: "no-path.pdf" }, null],
+            },
+          ],
+          columns: DEFAULT_COLUMNS,
+          settings: DEFAULT_SETTINGS,
+          dailyPlan: { date: "2026-11-03" },
+        })
+      );
+      expect(result.valid).toBe(true);
+      const card = result.data!.cards[0];
+      expect(card.swimlane).toBeUndefined();
+      expect(card.backgroundImage).toBeUndefined();
+      expect(card.links).toEqual([{ id: "ok", url: "https://example.com" }]);
+      expect(card.attachments).toEqual([fullCard.attachments[0]]);
+      expect(result.data!.dailyPlan).toBeUndefined();
+    });
+  });
+
   describe("mergeImportData", () => {
     it("adds new cards without duplicates", () => {
       const existing = makeState({
@@ -523,6 +660,21 @@ describe("exportImport", () => {
       expect(merged.templates).toHaveLength(2);
       expect(merged.templates[0].name).toBe("Bug");
       expect(merged.templates[1].name).toBe("Feature");
+    });
+
+    it("keeps the board's own plan for today, and takes the backup's only when it has none", () => {
+      const plan = (mainCardId: string) => ({
+        date: "2026-11-03",
+        mainCardId,
+        supportCardIds: [],
+        createdAt: "2026-11-03T07:00:00.000Z",
+        updatedAt: "2026-11-03T07:00:00.000Z",
+      });
+      const mine = makeState({ dailyPlan: plan("mine") });
+      const backup = makeState({ dailyPlan: plan("from-backup") });
+      expect(mergeImportData(mine, backup).dailyPlan?.mainCardId).toBe("mine");
+      expect(mergeImportData(makeState(), backup).dailyPlan?.mainCardId).toBe("from-backup");
+      expect("dailyPlan" in mergeImportData(makeState(), makeState())).toBe(false);
     });
 
     it("keeps existing settings in merge mode", () => {

@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   getUrgencyLevel,
+  isCompleted,
   getDaysUntilDue,
   getUrgencyColor,
   getUrgencyLabel,
@@ -68,6 +69,70 @@ describe("urgency", () => {
 
     it("returns 'none' when due date is more than 14 days away", () => {
       const card = createCard({ dueDate: daysFromNow(20) });
+      expect(getUrgencyLevel(card)).toBe("none");
+    });
+
+    it("a completed card is not late", () => {
+      const done = "2026-11-02T10:00:00.000Z";
+      const card = createCard({
+        dueDate: daysAgo(3),
+        completedAt: done,
+        columnHistory: [
+          { from: "todo", to: "doing", at: "2026-11-01T10:00:00.000Z" },
+          { from: "doing", to: "done", at: done },
+        ],
+      });
+      expect(getUrgencyLevel(card)).toBe("none");
+      // With no history at all the completion date is taken at its word.
+      expect(getUrgencyLevel(createCard({ dueDate: daysAgo(3), completedAt: done }))).toBe("none");
+    });
+
+    it("a card completed and then reopened is late again, even if it still carries the completion date", () => {
+      // What the API leaves behind: it stamps completedAt with its own clock,
+      // a little off the database's, and does not clear it on the way back.
+      const card = createCard({
+        dueDate: daysAgo(3),
+        completedAt: "2026-11-02T10:00:00.412Z",
+        columnHistory: [
+          { from: "todo", to: "done", at: "2026-11-02T10:00:00.050Z" },
+          { from: "done", to: "doing", at: "2026-11-02T10:05:00.000Z" },
+        ],
+      });
+      expect(isCompleted(card)).toBe(false);
+      expect(getUrgencyLevel(card)).toBe("critical");
+    });
+
+    it("a card completed, reopened and completed again is done", () => {
+      const card = createCard({
+        dueDate: daysAgo(3),
+        completedAt: "2026-11-04T09:00:00.000Z",
+        columnHistory: [
+          { from: "todo", to: "done", at: "2026-11-02T10:00:00.000Z" },
+          { from: "done", to: "doing", at: "2026-11-03T10:00:00.000Z" },
+          { from: "doing", to: "done", at: "2026-11-04T09:00:00.100Z" },
+        ],
+      });
+      expect(getUrgencyLevel(card)).toBe("none");
+    });
+
+    it("a completed card restored from the archive is still done", () => {
+      const card = createCard({
+        dueDate: daysAgo(3),
+        completedAt: "2026-11-02T10:00:00.000Z",
+        columnHistory: [
+          { from: "doing", to: "done", at: "2026-11-02T10:00:00.000Z" },
+          { from: null, to: "done", at: "2026-12-01T10:00:00.000Z" },
+        ],
+      });
+      expect(getUrgencyLevel(card)).toBe("none");
+    });
+
+    it("a history with unreadable dates leaves the card completed", () => {
+      const card = createCard({
+        dueDate: daysAgo(3),
+        completedAt: "2026-11-02T10:00:00.000Z",
+        columnHistory: [{ from: "todo", to: "done", at: "not a date" }],
+      });
       expect(getUrgencyLevel(card)).toBe("none");
     });
 

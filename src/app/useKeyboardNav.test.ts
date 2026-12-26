@@ -376,4 +376,78 @@ describe("useKeyboardNav", () => {
       expect(result.current.getFocusedColumnId()).toBe("todo");
     });
   });
+  describe("keys only reach the card that is highlighted", () => {
+    const press = (key: string) =>
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key }));
+      });
+
+    // What the board passes: each column's Work cards, then its Personal ones.
+    // It draws the highlight in the Work lane only.
+    const work = makeCard({ id: "work-1", column: "backlog" });
+    const personal = makeCard({ id: "personal-1", column: "backlog", swimlane: "personal" });
+    const cards = { backlog: [work, personal] };
+
+    it("does not walk on from the last Work card to a Personal card, so Delete cannot remove one", () => {
+      const { result } = renderNavHook(makeColumns(), cards);
+      press("ArrowDown"); // start navigating, on the column header
+      press("ArrowDown"); // first Work card
+      press("ArrowDown"); // nothing further in the highlighted lane
+      expect(result.current.getFocusedCard()?.id).toBe("work-1");
+
+      press("Delete");
+      expect(mockOnDeleteCard).toHaveBeenCalledTimes(1);
+      expect(mockOnDeleteCard).toHaveBeenCalledWith("work-1");
+    });
+
+    it("a column with only Personal cards has nothing to select", () => {
+      const { result } = renderNavHook(makeColumns(), { backlog: [personal] });
+      press("ArrowDown");
+      press("ArrowDown");
+      expect(result.current.getFocusedCard()).toBeNull();
+      press("Delete");
+      press("Enter");
+      expect(mockOnDeleteCard).not.toHaveBeenCalled();
+      expect(mockOnOpenCard).not.toHaveBeenCalled();
+    });
+
+    it("ignores every key while a dialog or panel is open over the board", () => {
+      const { result } = renderNavHook(makeColumns(), cards);
+      press("ArrowDown");
+      press("ArrowDown");
+      expect(result.current.getFocusedCard()?.id).toBe("work-1");
+
+      for (const build of [
+        () => {
+          const el = document.createElement("div");
+          el.setAttribute("role", "dialog");
+          return el;
+        },
+        () => {
+          // The older panels: a full-screen backdrop and no role.
+          const el = document.createElement("div");
+          el.className = "fixed inset-0 z-50 grid place-items-center";
+          return el;
+        },
+      ]) {
+        const overlay = build();
+        document.body.appendChild(overlay);
+        press("Delete");
+        press("Backspace");
+        press("d");
+        press("Enter");
+        overlay.remove();
+      }
+      expect(mockOnDeleteCard).not.toHaveBeenCalled();
+      expect(mockOnOpenCard).not.toHaveBeenCalled();
+
+      // A layer that lets clicks through (the confetti) is not in the way.
+      const confetti = document.createElement("div");
+      confetti.className = "pointer-events-none fixed inset-0";
+      document.body.appendChild(confetti);
+      press("Delete");
+      confetti.remove();
+      expect(mockOnDeleteCard).toHaveBeenCalledWith("work-1");
+    });
+  });
 });

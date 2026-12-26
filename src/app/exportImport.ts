@@ -1,4 +1,4 @@
-import type { AppState, Card, Column, CardTemplate, Settings, Tag, TagCategory } from "./types";
+import type { AppState, Card, Column, CardTemplate, DailyPlan, Settings, Tag, TagCategory } from "./types";
 import { DEFAULT_SETTINGS, DEFAULT_COLUMNS, DEFAULT_TAG_CATEGORIES, DEFAULT_TAGS } from "./constants";
 
 export type ExportFormat = "json" | "csv";
@@ -230,17 +230,42 @@ function validateAppState(obj: Record<string, unknown>): ImportValidationResult 
     }
   }
 
+  const data: AppState = { cards, columns, templates, settings, tagCategories, tags };
+  const dailyPlan = validateDailyPlan(obj.dailyPlan);
+  if (dailyPlan) data.dailyPlan = dailyPlan;
+
   return {
     valid: true,
     errors: [],
     warnings,
-    data: { cards, columns, templates, settings, tagCategories, tags },
+    data,
     stats: {
       cardCount: cards.length,
       columnCount: columns.length,
       templateCount: templates.length,
     },
   };
+}
+
+function validateDailyPlan(value: unknown): DailyPlan | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const plan = value as Record<string, unknown>;
+  if (
+    typeof plan.date !== "string" ||
+    !Array.isArray(plan.supportCardIds) ||
+    typeof plan.createdAt !== "string" ||
+    typeof plan.updatedAt !== "string"
+  ) {
+    return undefined;
+  }
+  const out: DailyPlan = {
+    date: plan.date,
+    supportCardIds: plan.supportCardIds.filter((id): id is string => typeof id === "string"),
+    createdAt: plan.createdAt,
+    updatedAt: plan.updatedAt,
+  };
+  if (typeof plan.mainCardId === "string") out.mainCardId = plan.mainCardId;
+  return out;
 }
 
 function validateCards(arr: unknown[]): { cards: Card[]; errors: string[]; warnings: string[] } {
@@ -301,6 +326,8 @@ function validateCards(arr: unknown[]): { cards: Card[]; errors: string[]; warni
     };
 
     // Optional fields
+    if (card.swimlane === "work" || card.swimlane === "personal") validCard.swimlane = card.swimlane;
+    if (typeof card.backgroundImage === "string") validCard.backgroundImage = card.backgroundImage;
     if (typeof card.icon === "string") validCard.icon = card.icon;
     if (typeof card.notes === "string") validCard.notes = card.notes;
     if (typeof card.link === "string") validCard.link = card.link;
@@ -326,6 +353,45 @@ function validateCards(arr: unknown[]): { cards: Card[]; errors: string[]; warni
             typeof (item as Record<string, unknown>).done === "boolean"
         )
         .map((item) => ({ id: item.id, text: item.text, done: item.done }));
+    }
+
+    if (Array.isArray(card.links)) {
+      validCard.links = card.links
+        .filter(
+          (item): item is { id: string; url: string; label?: unknown } =>
+            typeof item === "object" &&
+            item !== null &&
+            typeof (item as Record<string, unknown>).id === "string" &&
+            typeof (item as Record<string, unknown>).url === "string"
+        )
+        .map((item) =>
+          typeof item.label === "string" ? { id: item.id, url: item.url, label: item.label } : { id: item.id, url: item.url }
+        );
+    }
+
+    // An attachment here is the record of a stored file, not the file: the
+    // backup holds no file contents. Restored into the account that made the
+    // backup, the records point at its files again.
+    if (Array.isArray(card.attachments)) {
+      validCard.attachments = card.attachments
+        .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+        .filter(
+          (item) =>
+            typeof item.id === "string" &&
+            typeof item.name === "string" &&
+            typeof item.size === "number" &&
+            typeof item.type === "string" &&
+            typeof item.storagePath === "string" &&
+            typeof item.createdAt === "string"
+        )
+        .map((item) => ({
+          id: item.id as string,
+          name: item.name as string,
+          size: item.size as number,
+          type: item.type as string,
+          storagePath: item.storagePath as string,
+          createdAt: item.createdAt as string,
+        }));
     }
 
     if (Array.isArray(card.columnHistory)) {
@@ -576,7 +642,7 @@ export function mergeImportData(existing: AppState, imported: AppState): AppStat
   // Add new tags (skip duplicates)
   const newTags = imported.tags.filter((t) => !existingTagIds.has(t.id));
 
-  return {
+  const merged: AppState = {
     cards: [...existing.cards, ...newCards],
     columns: [...existing.columns, ...reorderedNewColumns],
     templates: [...existing.templates, ...newTemplates],
@@ -584,4 +650,9 @@ export function mergeImportData(existing: AppState, imported: AppState): AppStat
     tagCategories: [...existing.tagCategories, ...reorderedNewCategories],
     tags: [...existing.tags, ...newTags],
   };
+  // Today's plan is kept like the settings are: the board's own wins, and the
+  // backup's is used only when the board has none.
+  const dailyPlan = existing.dailyPlan ?? imported.dailyPlan;
+  if (dailyPlan) merged.dailyPlan = dailyPlan;
+  return merged;
 }

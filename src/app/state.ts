@@ -6,9 +6,10 @@ import { DEFAULT_COLUMNS, DEFAULT_SETTINGS, DEFAULT_TAG_CATEGORIES, DEFAULT_TAGS
 import { nowIso, suggestEmojiForTitle, suggestTagsForTitle } from "./utils";
 import { calculateAutoPriority } from "./urgency";
 import { mergeRemoteChange, sameValue } from "./merge";
-import { cancelPendingSaveToSupabase, debouncedSaveToSupabase, flushSaveToSupabase, getSyncSeq, loadCloudState, subscribeToBoardChanges, type NonCardState } from "./sync";
+import { cancelPendingSaveToSupabase, debouncedSaveToSupabase, endCloudSession, flushSaveToSupabase, getSyncSeq, loadCloudState, subscribeToBoardChanges, type NonCardState } from "./sync";
 import { supabase } from "./supabase";
 import { isDemoMode, hasSeededDemo, markDemoSeeded, getDemoCards } from "./demoMode";
+import { nextStep, publishUndoableStep } from "./undoStep";
 
 const MAX_HISTORY = 50;
 
@@ -86,6 +87,12 @@ type HistoryState = {
    * a load has been taken, and when there is no cloud to load from.
    */
   beforeLoad: AppState | null;
+  /**
+   * The number (undoStep.ts) of the action that made the step Undo would take
+   * back now, when that is known: null after an undo, a redo or a cloud load.
+   * A change from the server is not a step and leaves it as it is.
+   */
+  lastStep?: number | null;
 };
 
 function appReducer(state: AppState, action: Action): AppState {
@@ -230,7 +237,9 @@ function appReducer(state: AppState, action: Action): AppState {
             ...action.patch,
             updatedAt: now,
             columnHistory: [...(c.columnHistory ?? []), transition],
-            completedAt: isTerminal ? now : c.completedAt,
+            // Moved out of a finishing column, the card is open again: a
+            // completion date left on it would hide its due date for good.
+            completedAt: isTerminal ? now : undefined,
           };
         }
         return c; // Unchanged — preserves reference for React.memo
@@ -817,6 +826,7 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
       past: newPast,
       present: previous,
       future: [present, ...future],
+      lastStep: null,
     };
   }
 
@@ -829,6 +839,7 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
       past: [...past, present],
       present: next,
       future: newFuture,
+      lastStep: null,
     };
   }
 
@@ -898,6 +909,7 @@ function historyReducer(historyState: HistoryState, action: Action): HistoryStat
     past: [...past, present].slice(-MAX_HISTORY),
     present: newPresent,
     future: [], // Clear future on new action
+    lastStep: (action as { step?: number }).step ?? null,
     // The app's own housekeeping is not the user's work: before a load it is
     // applied to the comparison copy as well, so the load does not carry it
     // across (it ran on a cache that may be out of date).
@@ -1039,6 +1051,17 @@ export function useAppState(userId?: string | null) {
 
   const { present: state, past, future, syncSeq } = historyState;
 
+  // What callers get: each action is numbered on its way in, so a toast can
+  // tell whether the step it offers to undo is still the last one.
+  const stepDispatch = React.useCallback((action: Action) => {
+    dispatch({ ...action, step: nextStep() } as unknown as Action);
+  }, []);
+  const undoableStep = past.length > 0 ? historyState.lastStep ?? null : null;
+  React.useLayoutEffect(() => {
+    publishUndoableStep(undoableStep);
+  }, [undoableStep]);
+  React.useEffect(() => () => publishUndoableStep(null), []);
+
   // Track if we've loaded from cloud to avoid overwriting
   const hasLoadedFromCloud = React.useRef(false);
   // Cloud saves are gated on this — see the comment in the save effect.
@@ -1107,6 +1130,11 @@ export function useAppState(userId?: string | null) {
     return () => {
       isMounted = false;
       if (retryTimer) clearTimeout(retryTimer);
+      // Sign-out, or another account taking over the tab (the board is keyed
+      // by account, so that unmounts this hook). A save still queued for
+      // this account must not run once it is gone, and nothing known about
+      // its server state may be left for the next one.
+      endCloudSession();
     };
     // Runs once: the account does not change while this hook is mounted.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1153,12 +1181,17 @@ export function useAppState(userId?: string | null) {
     // save is a diff against the last-seen server state, and syncSeq tells it
     // which server changes this state includes, so anything newer than the
     // state is left for the next save.
-    if (supabase) {
-      debouncedSaveToSupabase(state, syncSeq);
+    // The save carries the account this board belongs to. With nobody signed
+    // in there is no account to save it under.
+    if (supabase && userId) {
+      debouncedSaveToSupabase(state, syncSeq, userId);
     }
     // syncSeq is watched as well as state: a server change that leaves this
     // state as it is can still have made a queued save skip a card, and the
     // save has to be queued again with the new number to pick it up.
+    // userId does not change while this hook is mounted (the board is keyed
+    // by account).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state, syncSeq]);
 
   // Flush pending saves on tab close or backgrounding
@@ -1204,10 +1237,13 @@ export function useAppState(userId?: string | null) {
         if (holdsText) return;
       }
 
-      if (e.key === "z" && !e.shiftKey) {
+      // With Shift held (and with Caps Lock on) the browser reports "Z", so
+      // the key is compared without its case.
+      const key = e.key.toLowerCase();
+      if (key === "z" && !e.shiftKey) {
         e.preventDefault();
         dispatch({ type: "UNDO" });
-      } else if ((e.key === "z" && e.shiftKey) || e.key === "y") {
+      } else if ((key === "z" && e.shiftKey) || key === "y") {
         e.preventDefault();
         dispatch({ type: "REDO" });
       }
@@ -1219,7 +1255,7 @@ export function useAppState(userId?: string | null) {
 
   return {
     state,
-    dispatch,
+    dispatch: stepDispatch,
     canUndo: past.length > 0,
     canRedo: future.length > 0,
   };

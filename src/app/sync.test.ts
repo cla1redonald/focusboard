@@ -71,6 +71,8 @@ type DbRow = { id: string; card_json: Card; version: number; updated_at?: string
 function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbRow[]; blobError?: boolean } = {}) {
   const rows = new Map<string, DbRow>((opts.rows ?? []).map((r) => [r.id, { ...r }]));
   let blob = opts.blob ?? null;
+  // The time the board row was last written with, as the real row keeps it.
+  let blobUpdatedAt: string | undefined;
 
   // Called inside a write, after the server has applied it and before the
   // write's own response resolves: where a realtime event can overtake it.
@@ -239,12 +241,13 @@ function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbRow[]; b
               maybeSingle: async () =>
                 opts.blobError
                   ? { data: null, error: { code: "BOOM", message: "query failed" } }
-                  : { data: blob ? { state: blob } : null, error: null },
+                  : { data: blob ? { state: blob, updated_at: blobUpdatedAt } : null, error: null },
             }),
           }),
           upsert: async (row: Record<string, unknown>) => {
             calls.blobUpserts.push(row);
             blob = row.state as Record<string, unknown>;
+            blobUpdatedAt = row.updated_at as string;
             hooks.blobWrite?.();
             if (hooks.throwBoard?.()) throw new Error("connection reset");
             if (hooks.loseResponse?.("board")) return { error: lost.error };
@@ -267,15 +270,27 @@ function makeDb(opts: { blob?: Record<string, unknown> | null; rows?: DbRow[]; b
     currentBlob: () => blob,
     setBlob: (next: Record<string, unknown>) => {
       blob = next;
+      blobUpdatedAt = undefined;
     },
     mockChannel,
     fire: (event: string, table: string, payload: unknown) => channelHandlers[`${event}:${table}`]?.(payload),
   };
 }
 
+// Every save names the account its state belongs to. In this file that is
+// always the account the fake signs in ("user-123"), so it is filled in here
+// and the tests stay about what they were written for. The account checks
+// have their own tests in sync-safety.test.ts.
 async function importSyncWith(db: ReturnType<typeof makeDb>) {
   vi.doMock("./supabase", () => ({ supabase: db.supabase }));
-  return await import("./sync");
+  const sync = await import("./sync");
+  return {
+    ...sync,
+    saveStateToSupabase: (state: AppState, stateSeq: number, ownerId = "user-123") =>
+      sync.saveStateToSupabase(state, stateSeq, ownerId),
+    debouncedSaveToSupabase: (state: AppState, stateSeq: number, ownerId = "user-123") =>
+      sync.debouncedSaveToSupabase(state, stateSeq, ownerId),
+  };
 }
 
 describe("sync.ts without Supabase", () => {
@@ -291,7 +306,7 @@ describe("sync.ts without Supabase", () => {
 
   it("saveStateToSupabase returns false", async () => {
     const { saveStateToSupabase } = await import("./sync");
-    expect(await saveStateToSupabase(baseState, Infinity)).toBe(false);
+    expect(await saveStateToSupabase(baseState, Infinity, "user-123")).toBe(false);
   });
 
   it("loadMetricsFromSupabase returns null", async () => {
@@ -498,7 +513,7 @@ describe("the snapshot belongs to one account", () => {
 
     // B can still save: the snapshot is still B's.
     const edited = { ...baseState, cards: [makeCard("b-card")], settings: { ...baseState.settings, celebrations: !baseState.settings.celebrations } };
-    expect(await sync.saveStateToSupabase(edited, Infinity)).toBe(true);
+    expect(await sync.saveStateToSupabase(edited, Infinity, "user-b")).toBe(true);
     expect(db.calls.blobUpserts).toHaveLength(1);
     expect(db.calls.blobUpserts[0]).toMatchObject({ user_id: "user-b" });
   });
@@ -1881,8 +1896,13 @@ describe("subscribeToBoardChanges (realtime)", () => {
     consoleSpy.mockRestore();
   });
 
-  it("a board save whose request throws fails the save without throwing, and the board is written again", async () => {
-    const { db, sync } = await subscribed();
+  // The request threw after the server had applied the write. The next save
+  // reads the board row before it writes (a save that failed may mean the
+  // connection was down, so the server is read first), finds its own write
+  // there and does not send it a second time. A write that did not land is
+  // sent again: see sync-safety.test.ts, "a board write that got no answer".
+  it("a board save whose request throws fails the save without throwing, and the next save finds that it landed", async () => {
+    const { db, sync, onBoard } = await subscribed();
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const card = makeCard("card-new");
     const toggled = {
@@ -1898,7 +1918,10 @@ describe("subscribeToBoardChanges (realtime)", () => {
     expect(db.rows.has("card-new")).toBe(true);
 
     expect(await sync.saveStateToSupabase(toggled, Infinity)).toBe(true);
-    expect(db.calls.blobUpserts).toHaveLength(2);
+    expect(db.calls.blobUpserts).toHaveLength(1);
+    expect(db.currentBlob()).toMatchObject({ settings: { celebrations: toggled.settings.celebrations } });
+    // Its own board is not handed back to the app as someone else's.
+    expect(onBoard).not.toHaveBeenCalled();
     consoleSpy.mockRestore();
   });
 
@@ -2594,7 +2617,14 @@ describe("metrics sync (unchanged blob)", () => {
   });
 
   it("saveMetricsToSupabase upserts the metrics row", async () => {
+    // A save reads the server's metrics before it writes (so it can merge
+    // and never replace them). Here there is no row yet.
     const mockFrom = vi.fn().mockReturnValue({
+      select: vi.fn().mockReturnValue({
+        eq: vi.fn().mockReturnValue({
+          single: vi.fn().mockResolvedValue({ data: null, error: { code: "PGRST116" } }),
+        }),
+      }),
       upsert: vi.fn().mockResolvedValue({ error: null }),
     });
     vi.doMock("./supabase", () => ({
@@ -2681,7 +2711,11 @@ describe("debounced sync functions", () => {
     const origFrom = db.supabase.from.getMockImplementation()!;
     db.supabase.from.mockImplementation((table: string) => {
       if (table === "metrics") {
-        return { upsert: async (row: unknown) => { metricsUpserts.push(row); return { error: null }; } };
+        return {
+          // The save reads the row first; there is none yet.
+          select: () => ({ eq: () => ({ single: async () => ({ data: null, error: { code: "PGRST116" } }) }) }),
+          upsert: async (row: unknown) => { metricsUpserts.push(row); return { error: null }; },
+        };
       }
       return origFrom(table);
     });

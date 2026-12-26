@@ -2,6 +2,7 @@ import React from "react";
 import { Sparkles, Loader2, ArrowRight, Check, AlertCircle } from "lucide-react";
 import type { Column, Tag } from "../app/types";
 import { useAI, type AgentCommandResult } from "../app/useAI";
+import { requestCloudCatchUp } from "../app/sync";
 
 /**
  * Natural-language board command bar.
@@ -35,6 +36,8 @@ export function CommandBar({
       if (!instruction.trim() || isLoading) return;
       setResult(null);
       const res = await runBoardCommand(instruction);
+      // The run changed the board on the server: read it now, not when realtime gets round to it.
+      requestCloudCatchUp();
       if (res) {
         setResult(res);
         setInstruction("");

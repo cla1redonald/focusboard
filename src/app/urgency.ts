@@ -9,9 +9,57 @@ import { parseLocalDate } from "./utils";
  * - low: due within 14 days
  * - none: no due date, completed, or due > 14 days
  */
+/**
+ * Whether a card that carries a completion date has been moved on since.
+ *
+ * The board clears the date itself when a card leaves a finishing column, but
+ * a card reopened through the API or the MCP server keeps it, and so do cards
+ * reopened before the board cleared it. The column history tells the two
+ * apart: the move made nearest the completion date is the completion, and any
+ * move recorded after it reopened the card. A restore from the archive
+ * (`from: null`) is not a move between columns and does not count.
+ *
+ * With no usable history the card is taken at its word: completed.
+ *
+ * The two timestamps can come from different clocks: the completion date is
+ * written by whichever writer completed the card (this browser, or the API
+ * server), a move's time by whichever recorded the move (this browser, or the
+ * database). "Nearest" allows for a difference between them, but only up to
+ * half the time between two moves: a card moved twice within a few seconds by
+ * writers whose clocks disagree by more than that could be read the wrong
+ * way round, and would then show as late when it is done, or the reverse.
+ */
+export function wasReopened(card: Card): boolean {
+  if (!card.completedAt) return false;
+  const history = card.columnHistory;
+  if (!Array.isArray(history) || history.length === 0) return false;
+  const completed = Date.parse(card.completedAt);
+  if (Number.isNaN(completed)) return false;
+
+  let nearest = -1;
+  let nearestGap = Infinity;
+  history.forEach((move, i) => {
+    const at = Date.parse(move?.at);
+    if (Number.isNaN(at)) return;
+    const gap = Math.abs(at - completed);
+    // On a tie the later move is the completion, which leaves the card done.
+    if (gap <= nearestGap) {
+      nearest = i;
+      nearestGap = gap;
+    }
+  });
+  if (nearest === -1) return false;
+  return history.slice(nearest + 1).some((move) => move && move.from !== null);
+}
+
+/** Done, and not reopened since. */
+export function isCompleted(card: Card): boolean {
+  return Boolean(card.completedAt) && !wasReopened(card);
+}
+
 export function getUrgencyLevel(card: Card): UrgencyLevel {
   // Completed cards don't have urgency
-  if (card.completedAt) return "none";
+  if (isCompleted(card)) return "none";
   if (!card.dueDate) return "none";
 
   const now = new Date();

@@ -46,6 +46,7 @@ Most kanban tools assume you have a team and a backlog. Focusboard assumes you h
 
 ### Quality of life
 - Full undo/redo with keyboard shortcuts
+- Sync status in the corner: saved, saving, offline, or could not save (with a retry). Failed saves are retried by themselves, and the browser asks before closing a tab with unsaved changes
 - Drag-and-drop between columns and swimlanes
 - Card relationships ("blocks", "blocked by", "related to")
 - Light/dark/system theme
@@ -147,7 +148,7 @@ claude mcp add focusboard -- fb mcp   # or any MCP client; auth via `fb auth log
 | Shortcut | Action |
 |----------|--------|
 | `Cmd/Ctrl + K` | Open command palette |
-| `Cmd/Ctrl + Z` / `Shift + Z` | Undo / Redo |
+| `Cmd/Ctrl + Z` / `Cmd/Ctrl + Shift + Z` (or `Ctrl + Y`) | Undo / Redo |
 | `Cmd/Ctrl + Shift + C` | Quick capture |
 | `Arrow keys` | Navigate between cards |
 | `Enter` | Open selected card |

@@ -415,7 +415,129 @@ describe("CardModal", () => {
     });
   });
 
+  describe("what was typed is not thrown away", () => {
+    const item = (id: string, text: string, done = false) => ({ id, text, done });
+
+    it("keeps typing when the card changes underneath, and takes the change to fields not edited here", async () => {
+      const user = userEvent.setup();
+      const original = createCard({ notes: "old notes", column: "todo" });
+      const { rerender } = render(<CardModal {...defaultProps} card={original} />);
+
+      const title = screen.getByDisplayValue("Test Card Title");
+      await user.clear(title);
+      await user.type(title, "Typed here");
+
+      // Another device edits the notes and moves the card.
+      rerender(<CardModal {...defaultProps} card={{ ...original, notes: "notes from elsewhere", column: "doing" }} />);
+
+      expect(screen.getByDisplayValue("Typed here")).toBeInTheDocument();
+      expect(screen.getByDisplayValue("notes from elsewhere")).toBeInTheDocument();
+      // Nothing was edited in both places, so there is nothing to warn about.
+      expect(screen.queryByText(/changed somewhere else/i)).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: /^save$/i }));
+      expect(defaultProps.onSave).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Typed here", notes: "notes from elsewhere", column: "doing" })
+      );
+    });
+
+    it("keeps the typed value and says so when the same field was changed elsewhere", async () => {
+      const user = userEvent.setup();
+      const original = createCard();
+      const { rerender } = render(<CardModal {...defaultProps} card={original} />);
+
+      const title = screen.getByDisplayValue("Test Card Title");
+      await user.clear(title);
+      await user.type(title, "Typed here");
+      rerender(<CardModal {...defaultProps} card={{ ...original, title: "Renamed elsewhere" }} />);
+
+      expect(screen.getByDisplayValue("Typed here")).toBeInTheDocument();
+      expect(screen.getByTestId("card-modal-notice")).toHaveTextContent(/changed somewhere else.*title/i);
+    });
+
+    it("keeps a checklist item ticked here and one added elsewhere", async () => {
+      const user = userEvent.setup();
+      const original = createCard({ checklist: [item("1", "First")] });
+      const { rerender } = render(<CardModal {...defaultProps} card={original} />);
+
+      await user.click(screen.getByRole("checkbox"));
+      rerender(<CardModal {...defaultProps} card={{ ...original, checklist: [item("1", "First"), item("2", "Second")] }} />);
+
+      expect(screen.queryByText(/changed somewhere else/i)).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /^save$/i }));
+      expect(defaultProps.onSave).toHaveBeenCalledWith(
+        expect.objectContaining({ checklist: [item("1", "First", true), item("2", "Second")] })
+      );
+    });
+
+    it("does not close on a backdrop click or the X while there are unsaved changes", async () => {
+      const user = userEvent.setup();
+      render(<CardModal {...defaultProps} />);
+      await user.type(screen.getByDisplayValue("Test Card Title"), " plus more");
+
+      fireEvent.click(document.querySelector(".backdrop-blur-sm")!);
+      expect(defaultProps.onClose).not.toHaveBeenCalled();
+      expect(screen.getByTestId("card-modal-notice")).toHaveTextContent(/unsaved changes/i);
+      expect(screen.getByDisplayValue("Test Card Title plus more")).toBeInTheDocument();
+
+      await user.click(screen.getByLabelText(/close/i));
+      expect(defaultProps.onClose).not.toHaveBeenCalled();
+
+      // Cancel is the explicit way to discard.
+      await user.click(screen.getByRole("button", { name: /cancel/i }));
+      expect(defaultProps.onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it("Archive and Complete wait for a Save or a Cancel when there are unsaved changes", async () => {
+      const user = userEvent.setup();
+      const onArchive = vi.fn();
+      const onMarkComplete = vi.fn();
+      render(<CardModal {...defaultProps} onArchive={onArchive} onMarkComplete={onMarkComplete} />);
+      await user.type(screen.getByDisplayValue("Test Card Title"), "!");
+
+      await user.click(screen.getByRole("button", { name: /archive/i }));
+      await user.click(screen.getByRole("button", { name: /complete/i }));
+      expect(onArchive).not.toHaveBeenCalled();
+      expect(onMarkComplete).not.toHaveBeenCalled();
+      expect(screen.getByTestId("card-modal-notice")).toHaveTextContent(/unsaved changes/i);
+    });
+
+    it("with nothing changed, Archive and Complete act at once", async () => {
+      const user = userEvent.setup();
+      const onArchive = vi.fn();
+      const onMarkComplete = vi.fn();
+      render(<CardModal {...defaultProps} onArchive={onArchive} onMarkComplete={onMarkComplete} />);
+      await user.click(screen.getByRole("button", { name: /archive/i }));
+      await user.click(screen.getByRole("button", { name: /complete/i }));
+      expect(onArchive).toHaveBeenCalledWith("test-card-1");
+      expect(onMarkComplete).toHaveBeenCalledWith("test-card-1");
+    });
+
+    it("says so when the card is deleted or archived elsewhere while open", () => {
+      const card = createCard();
+      const { rerender } = render(<CardModal {...defaultProps} card={card} allCards={[card]} />);
+      expect(screen.queryByTestId("card-modal-notice")).not.toBeInTheDocument();
+      rerender(<CardModal {...defaultProps} card={card} allCards={[]} />);
+      expect(screen.getByTestId("card-modal-notice")).toHaveTextContent(/deleted or archived somewhere else/i);
+    });
+
+    it("is marked as a dialog, so the board's keys stay out of it", () => {
+      render(<CardModal {...defaultProps} />);
+      expect(screen.getByRole("dialog", { name: /edit card/i })).toHaveAttribute("aria-modal", "true");
+    });
+  });
+
   describe("state synchronization", () => {
+    it("starts afresh when a different card is shown", async () => {
+      const user = userEvent.setup();
+      const { rerender } = render(<CardModal {...defaultProps} />);
+      await user.type(screen.getByDisplayValue("Test Card Title"), " edited");
+
+      rerender(<CardModal {...defaultProps} card={createCard({ id: "another-card", title: "Another card" })} />);
+      expect(screen.getByDisplayValue("Another card")).toBeInTheDocument();
+      expect(screen.queryByDisplayValue(/edited/)).not.toBeInTheDocument();
+    });
+
     it("updates draft when card prop changes", () => {
       const { rerender } = render(<CardModal {...defaultProps} />);
 

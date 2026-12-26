@@ -402,6 +402,24 @@ describe("state reducer", () => {
       expect(result.current.state.cards[0].column).toBe("doing");
     });
 
+    it("clears the completion date when a completed card is moved back out", () => {
+      const { result } = renderHook(() => useAppState());
+      act(() => {
+        result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Finished, then not" });
+      });
+      const cardId = result.current.state.cards[0].id;
+
+      act(() => {
+        result.current.dispatch({ type: "MOVE_CARD", id: cardId, to: "done" });
+      });
+      expect(result.current.state.cards[0].completedAt).toBeDefined();
+
+      act(() => {
+        result.current.dispatch({ type: "MOVE_CARD", id: cardId, to: "doing" });
+      });
+      expect(result.current.state.cards[0].completedAt).toBeUndefined();
+    });
+
     it("updates the updatedAt timestamp when moving", () => {
       const { result } = renderHook(() => useAppState());
 
@@ -968,6 +986,43 @@ describe("state reducer", () => {
 
       expect(result.current.state.cards).toHaveLength(1);
       expect(result.current.state.cards[0].title).toBe("New Card");
+    });
+  });
+
+  describe("undo and redo from the keyboard", () => {
+    const press = (init: KeyboardEventInit) => {
+      const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+      act(() => {
+        window.dispatchEvent(event);
+      });
+      return event;
+    };
+
+    it("Ctrl+Shift+Z redoes: with Shift held the browser reports an upper-case Z", () => {
+      const { result } = renderHook(() => useAppState());
+      act(() => {
+        result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "Back again" });
+      });
+      act(() => {
+        result.current.dispatch({ type: "UNDO" });
+      });
+      expect(result.current.state.cards).toHaveLength(0);
+
+      const event = press({ key: "Z", ctrlKey: true, shiftKey: true });
+      expect(event.defaultPrevented).toBe(true);
+      expect(result.current.state.cards).toHaveLength(1);
+    });
+
+    it("Ctrl+Z undoes with Caps Lock on, and Ctrl+Y redoes", () => {
+      const { result } = renderHook(() => useAppState());
+      act(() => {
+        result.current.dispatch({ type: "ADD_CARD", column: "todo", title: "There and back" });
+      });
+
+      press({ key: "Z", ctrlKey: true });
+      expect(result.current.state.cards).toHaveLength(0);
+      press({ key: "Y", ctrlKey: true });
+      expect(result.current.state.cards).toHaveLength(1);
     });
   });
 
