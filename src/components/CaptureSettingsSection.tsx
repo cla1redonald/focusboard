@@ -90,7 +90,7 @@ export function CaptureSettingsSection({ settings, onChange, expiryAvailable }: 
             Anything that arrives with an API token is never added for you: Add when clear acts as Review there. Today
             that is the CLI, MCP and the capture relay, which email, the Share Sheet shortcut, browser clips and
             WhatsApp forwards all come through. So for now Add when clear only adds cards from the Slack message
-            shortcut and the add-card webhook.
+            shortcut when you use it yourself, and from the add-card webhook.
           </div>
         </div>
 

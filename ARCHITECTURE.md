@@ -160,6 +160,8 @@ The app uses React's `useReducer` with a custom wrapper for undo/redo support:
 └─────────────────────────────────────────────────────┘
 ```
 
+Two more fields describe this session's view of the server and are never stored: `syncSeq` (the last server change the states include) and `beforeLoad` (until a cloud load has been taken, the stored state without the user's work this session, so the load can carry that work across). See "Undo and server state" in `docs/SUPABASE.md`.
+
 ### Action Types
 
 | Category | Actions |
@@ -175,7 +177,7 @@ The app uses React's `useReducer` with a custom wrapper for undo/redo support:
 | Settings | `SET_SETTINGS` |
 | History | `UNDO`, `REDO` |
 | Bulk | `IMPORT_STATE`, `APPLY_AUTO_PRIORITIES` |
-| From the server | `LOAD_CLOUD_STATE`, `APPLY_REMOTE_CARDS`, `APPLY_REMOTE_BOARD` |
+| From the server | `LOAD_CLOUD_STATE`, `LOAD_CLOUD_CARDS`, `CLOUD_LOAD_DONE`, `APPLY_REMOTE_CARDS`, `APPLY_REMOTE_BOARD` |
 
 ### State Flow
 
@@ -242,8 +244,10 @@ When Supabase is configured:
    means an external writer (CLI/MCP/another tab) got there first — the app
    accepts THEIRS (re-fetch, reconcile) instead of clobbering. Realtime is
    split the same way: per-card INSERT/UPDATE/DELETE events from `cards`
-   (own-write echoes dropped by version) and `app_state` UPDATE events for
-   non-card state (echoes dropped by JSON comparison)
+   and `app_state` UPDATE events for non-card state. Echoes of this client's
+   own writes are dropped in `sync.ts`; real external changes arrive with the
+   last version this client knew the server to hold and are merged field by field (see "Undo and
+   server state" in `docs/SUPABASE.md`)
 
 ```
 ┌──────────┐     ┌──────────┐     ┌──────────┐
@@ -437,7 +441,7 @@ she has set that source to Add when clear.
 |------|------|
 | `src/app/captureRules.ts` | Pure rules shared by the API and the web app: modes, the ignore list, suggestion ids and decisions, possible repeats, what is protected, expiry, digest grouping, the inbox count |
 | `src/app/captureTypes.ts` | Types and the list of sources and statuses |
-| `api/_lib/capture-intake.ts` | The one place that decides what a new capture becomes (`prepareCapture`), plus settings load, exact-repeat keys, repeat labels and the expiry sweep |
+| `api/_lib/capture-intake.ts` | The one place that decides what a new capture becomes (`prepareCapture`), plus settings load, exact-repeat keys, the metadata size limit (checked on what was sent, before secrets are removed, and again after), repeat labels and the expiry sweep |
 | `api/_lib/capture-extract.ts` | The model request (no board content, captured text and subject fenced as data, structured output) and the server-side schema check |
 | `api/capture/process.ts` | Claims a capture, asks the model, labels repeats, and adds clear suggestions when both the caller and her setting allow it |
 | `src/app/useCaptureQueue.ts` | Loads the inbox, keeps the true count, writes each decision with a revision guard, marks items shown, expires and restores |
@@ -449,12 +453,12 @@ she has set that source to Add when clear.
 **Design points:**
 
 1. **Review by default.** Her settings (`settings.capture` in the board settings) hold a mode per source: Off, Review, Digest or Add when clear. A missing or unreadable setting means Review. The server reads the setting itself; a caller cannot ask for a mode.
-2. **Two keys for adding.** A card is added without her only when her mode for the source is Add when clear and the caller is allowed to (`allow_auto_add`, never true for PAT or OAuth callers). Each suggestion is judged by itself.
+2. **Two keys for adding.** A card is added without her only when her mode for the source is Add when clear and the caller is allowed to (`allow_auto_add`, never true for PAT or OAuth callers, and true for the Slack shortcut only when the request carries the owner's Slack member and workspace IDs). Each suggestion is judged by itself.
 3. **One decision per suggestion.** `parsed_cards` holds the suggestions; each gets a `decision` when she accepts or dismisses it. The capture closes when all are decided.
 4. **Accepting cannot double-add.** The card id is `cap_<capture id>_<suggestion id>`, in the processor and in the web app, and the reducer ignores an `ADD_CARD_WITH_DATA` whose id already exists.
 5. **Two devices.** Every inbox write carries the row's `rev`; a write against a stale `rev` matches nothing, and the hook re-reads and tries again. An accept wins over a dismiss made at the same time on another device, because the card already exists.
 6. **Expiry is recoverable and starts when she saw it.** `first_shown_at` is set by the web inbox when an item is on screen. Expired rows stay in the table with the status `expired`.
-7. **Nothing expires on a guess.** The web app expires nothing until the board has loaded from the cloud (`cloudLoaded` from `useAppState`, passed to `useCaptureQueue` as `settingsReady`), and the server sweep is skipped when her settings could not be read (`readCaptureSettings` returns `null`). A stored retention value that cannot be read means keep. Intake still falls back to Review when settings cannot be read, which is the safe side there.
+7. **Nothing expires on a guess.** The web app expires nothing until a cloud load has been taken (`cloudLoaded` from `useAppState`, passed to `useCaptureQueue` as `settingsReady`). That is a full board, cards with no board row, or an empty account: in the last two the server holds no settings, so this device's are the ones that get saved. A load that fails does not count, and the flag stays false until a retry is answered. The server sweep is skipped when her settings could not be read (`readCaptureSettings` returns `null`). A stored retention value that cannot be read means keep. Intake still falls back to Review when settings cannot be read, which is the safe side there.
 8. **Skipped captures do not block a re-send.** A capture stored out of sight (source Off, or ignored) does not hold the source's message id, so the same message sent after the setting changes is taken.
 9. **Capture only ever adds.** No capture path updates, moves, completes or archives an existing card.
 10. **Works before its migration.** Missing `first_shown_at`, `expired_at` or `rev` columns switch off expiry and the revision guard and nothing else.
@@ -631,8 +635,8 @@ See [docs/API.md](docs/API.md) for full API documentation.
 
 | Limitation | Impact | Potential Fix |
 |------------|--------|---------------|
-| **Last-write-wins sync** | Simultaneous edits on two devices = one change lost | Implement CRDT or operational transforms |
-| **Full state replacement** | Every save sends entire state (~50KB) | Switch to granular updates (patch individual cards) |
+| **Same-field conflicts** | Two writers changing the same field of a card: the server's value wins. Different fields are merged | Implement CRDT or operational transforms |
+| **Board settings saved as one blob** | Cards save one row at a time, but columns, settings and tags save together, so two devices changing them at once can overwrite each other until the next save merges them | Split the blob into rows |
 | **No virtualization** | 1000+ cards will slow down rendering | Add `react-window` or `@tanstack/virtual` |
 | **Fixed swimlanes** | Only Work/Personal, can't add custom | Make swimlanes dynamic like columns |
 | **No real-time collaboration** | Can't see other users editing live | Add Supabase Realtime presence |
@@ -661,7 +665,7 @@ Would need changes for:
 | Choice | Alternative | Trade-off |
 |--------|-------------|-----------|
 | Client-side state | Server-side | Faster UX, but sync complexity |
-| Full state sync | Granular patches | Simpler code, but more bandwidth |
+| One blob for board settings | A row per setting | Simpler code, but whole-blob overwrites (cards are already saved per row) |
 | localStorage first | Cloud first | Works offline, but potential conflicts |
 | useReducer | Redux/Zustand | Less boilerplate, but no middleware |
 | Tailwind | CSS Modules | Faster styling, but larger HTML |

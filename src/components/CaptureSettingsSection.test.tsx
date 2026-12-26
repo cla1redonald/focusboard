@@ -91,7 +91,7 @@ describe("CaptureSettingsSection", () => {
     render(<CaptureSettingsSection settings={DEFAULT_SETTINGS} onChange={vi.fn()} />);
     const note = screen.getByText(/arrives with an API token is never added for you/);
     expect(note).toHaveTextContent("email, the Share Sheet shortcut, browser clips and WhatsApp forwards all come through");
-    expect(note).toHaveTextContent("Add when clear only adds cards from the Slack message shortcut and the add-card webhook.");
+    expect(note).toHaveTextContent("Add when clear only adds cards from the Slack message shortcut when you use it yourself, and from the add-card webhook.");
   });
 
   it("says when expiry is not active yet, and only then", () => {

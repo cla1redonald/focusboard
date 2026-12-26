@@ -67,13 +67,16 @@ describe("verifySlack", () => {
 describe("Slack message action", () => {
   const USER = "11111111-1111-4111-8111-111111111111";
   const HOST = "focusboard.roami.help";
+  // Made-up Slack ids for the owner and her workspace.
+  const OWNER = "U0OWNER001";
+  const TEAM = "T0TEAM0001";
   let fetchSpy: MockInstance;
 
   const action = (over: Record<string, unknown> = {}) => ({
     type: "message_action",
-    team: { domain: "studio" },
+    team: { id: TEAM, domain: "studio" },
     channel: { id: "C1", name: "ops" },
-    user: { username: "me" },
+    user: { id: OWNER, username: "me" },
     message: { text: "Send the agenda to the venue", ts: "1700000000.000100", permalink: "https://chat.example/p/1" },
     ...over,
   });
@@ -122,6 +125,8 @@ describe("Slack message action", () => {
     vi.stubEnv("SUPABASE_URL", "http://localhost");
     vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", "placeholder");
     vi.stubEnv("CAPTURE_INTERNAL_SECRET", "placeholder-internal");
+    vi.stubEnv("SLACK_OWNER_USER_ID", OWNER);
+    vi.stubEnv("SLACK_OWNER_TEAM_ID", TEAM);
     db = new FakeDb();
     db.uniques.capture_queue = [["user_id", "idempotency_key"]];
     db.seed("app_state", [{ user_id: USER, state: { settings: {} } }]);
@@ -151,6 +156,108 @@ describe("Slack message action", () => {
       { capture_id: queue()[0].id, user_id: USER, internal_secret: "placeholder-internal", allow_auto_add: true },
     ]);
     expect(String(fetchSpy.mock.calls[0][0])).toBe(`https://${HOST}/api/capture/process`);
+  });
+
+  // A valid signature proves the request came from Slack, not who clicked.
+  // Anyone in a workspace with the app can use the shortcut, so only the
+  // owner's own Slack user, in her own workspace, may let a card be added
+  // without review. Everyone else's message still goes to the inbox.
+  describe("who may have a card added without review", () => {
+    const allowed = async () => (await processCalls()).map((c) => c.allow_auto_add);
+
+    it("the owner, in her workspace", async () => {
+      await post(action());
+      expect(await allowed()).toEqual([true]);
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ["another person in her workspace", { user: { id: "U0OTHER001", username: "someone" } }],
+      ["her user id in another workspace", { team: { id: "T0OTHER001", domain: "elsewhere" } }],
+      ["a request with no user id", { user: { username: "me" } }],
+      ["a request with no workspace id", { team: { domain: "studio" } }],
+      ["a request with no user or workspace at all", { user: undefined, team: undefined }],
+      ["ids that are not text", { user: { id: [OWNER] }, team: { id: { toString: () => TEAM } } }],
+    ])("not %s: the message is queued for review only", async (_who, over) => {
+      const out = await post(action(over));
+      expect(out.status).toBe(200);
+      expect(queue()).toHaveLength(1);
+      expect(queue()[0]).toMatchObject({ status: "pending", source: "slack" });
+      expect(await allowed()).toEqual([false]);
+    });
+
+    it.each<[string, string | undefined, string | undefined]>([
+      ["neither id is set", undefined, undefined],
+      ["only the user id is set", OWNER, undefined],
+      ["only the workspace id is set", undefined, TEAM],
+      ["both are set but empty", "", ""],
+      ["both are set to spaces", "  ", "  "],
+    ])("nobody, when %s", async (_case, ownerId, teamId) => {
+      if (ownerId === undefined) vi.stubEnv("SLACK_OWNER_USER_ID", undefined as unknown as string);
+      else vi.stubEnv("SLACK_OWNER_USER_ID", ownerId);
+      if (teamId === undefined) vi.stubEnv("SLACK_OWNER_TEAM_ID", undefined as unknown as string);
+      else vi.stubEnv("SLACK_OWNER_TEAM_ID", teamId);
+
+      await post(action());
+      expect(queue()).toHaveLength(1);
+      expect(await allowed()).toEqual([false]);
+    });
+
+    it("nobody, when the ids are not set and the request carries none either", async () => {
+      vi.stubEnv("SLACK_OWNER_USER_ID", "");
+      vi.stubEnv("SLACK_OWNER_TEAM_ID", "");
+      await post(action({ user: { id: "", username: "me" }, team: { id: "", domain: "studio" } }));
+      expect(await allowed()).toEqual([false]);
+    });
+
+    it("accepts the configured ids with stray spaces around them", async () => {
+      vi.stubEnv("SLACK_OWNER_USER_ID", ` ${OWNER}\n`);
+      vi.stubEnv("SLACK_OWNER_TEAM_ID", ` ${TEAM} `);
+      await post(action());
+      expect(await allowed()).toEqual([true]);
+    });
+  });
+
+  // The replies about Slack being off, or a channel being ignored, describe
+  // the owner's private settings. Slack shows the reply to whoever used the
+  // shortcut, so anyone else gets one fixed line that says nothing about them.
+  describe("what someone other than the owner is told", () => {
+    const NEUTRAL = { response_type: "ephemeral", text: "Sent to FocusBoard." };
+    const someoneElse = { user: { id: "U0OTHER001", username: "someone" } };
+    const ignoreOps = { ignore: [{ id: "r1", source: "slack", kind: "channel", value: "ops" }] };
+
+    it.each<[string, Row, string]>([
+      ["Slack capture is on", {}, "pending"],
+      ["Slack capture is switched off", { modes: { slack: "off" } }, "dismissed"],
+      ["the channel is on her ignore list", ignoreOps, "dismissed"],
+      ["Slack is set to Digest", { modes: { slack: "digest" } }, "ready"],
+      ["Slack is set to Add when clear", { modes: { slack: "add" } }, "pending"],
+    ])("the same one line when %s", async (_case, capture, stored) => {
+      setCapture(capture);
+      const out = await post(action(someoneElse));
+      expect(out.status).toBe(200);
+      expect(out.body).toEqual(NEUTRAL);
+      // What is stored still follows her settings: only the reply changes.
+      expect(queue().map((r) => r.status)).toEqual([stored]);
+    });
+
+    it("the same one line for a message that was already captured", async () => {
+      await post(action());
+      const out = await post(action(someoneElse));
+      expect(out.body).toEqual(NEUTRAL);
+      expect(queue()).toHaveLength(1);
+    });
+
+    it("the same one line for everyone while the owner ids are not set", async () => {
+      vi.stubEnv("SLACK_OWNER_USER_ID", "");
+      vi.stubEnv("SLACK_OWNER_TEAM_ID", "");
+      setCapture(ignoreOps);
+      expect((await post(action())).body).toEqual(NEUTRAL);
+    });
+
+    it("the owner is still told why a message was not added to the inbox", async () => {
+      setCapture(ignoreOps);
+      expect(String((await post(action())).body.text)).toContain("ignore list");
+    });
   });
 
   it("stores nothing for a request signed with the wrong secret", async () => {

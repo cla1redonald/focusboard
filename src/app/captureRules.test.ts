@@ -260,6 +260,92 @@ describe("redactSecrets", () => {
     expect(redactSecrets(input)).toEqual({ text: input, removed: 0 });
   });
 
+  // Each pattern has an upper bound on how far it reads, so text made to look
+  // like the start of a token over and over cannot make removal slow.
+  describe("on long crafted text", () => {
+    const repeated = (unit: string, length: number) => unit.repeat(Math.ceil(length / unit.length)).slice(0, length);
+
+    const keyBlockStart = ["-----BEGIN ", "PRIVATE KEY-----"].join("");
+    it.each<[string, string, string]>([
+      ["token starts that never complete", "", "-eyJ"],
+      ["a token's first part with no second", "", "-eyJaaaaaaaaaa"],
+      ["a token's first part, then starts that never complete", "eyJaaaaaaaaaaa.", "-eyJ"],
+      ["key prefixes", "", "sk-a "],
+      ["key block openings", "", "-----BEGIN A "],
+      ["key block endings after an opening", keyBlockStart, "-----END PRIVATE KEY "],
+      ["labels with no value", "", "token : "],
+      ["labels with an open quote", "", "secret='abcdef "],
+      ["spaced digits", "", "1 "],
+      ["dashed digits", "", "1-1 "],
+    ])("finishes quickly on %s", (_name, prefix, unit) => {
+      const input = prefix + repeated(unit, 100_000);
+      const started = performance.now();
+      redactSecrets(input);
+      expect(performance.now() - started).toBeLessThan(1000);
+    });
+
+    it("still removes a long real-sized token and key block whole", () => {
+      const part = (n: number) => "a".repeat(n);
+      const longJwt = [`eyJ${part(1500)}`, part(6000), part(600)].join(".");
+      const longKey = ["sk", "ant", part(200)].join("-");
+      const pem = [["-----BEGIN RSA ", "PRIVATE KEY-----"].join(""), part(6400), ["-----END RSA ", "PRIVATE KEY-----"].join("")].join("\n");
+      expect(redactSecrets(`a ${longJwt} b`)).toEqual({ text: "a [removed: looked like a secret] b", removed: 1 });
+      expect(redactSecrets(`a ${longKey} b`)).toEqual({ text: "a [removed: looked like a secret] b", removed: 1 });
+      expect(redactSecrets(`a ${pem} b`)).toEqual({ text: "a [removed: looked like a secret] b", removed: 1 });
+    });
+
+    // The bounds must not leave part of a secret behind. A capture is cut to
+    // 10,000 characters before it is searched, so anything up to that length
+    // has to go whole, however its parts are sized.
+    const part = (n: number) => "a".repeat(n);
+    const whole = { text: "a [removed: looked like a secret] b", removed: 1 };
+    it.each<[string, string]>([
+      ["a token with a 3,000 character first part", [`eyJ${part(3000)}`, part(100), part(100)].join(".")],
+      ["a token with a 9,000 character middle part", [`eyJ${part(100)}`, part(9000), part(100)].join(".")],
+      ["a token with a 3,000 character last part", [`eyJ${part(100)}`, part(100), part(3000)].join(".")],
+      ["a token as long as a capture can be", [`eyJ${part(4000)}`, part(4000), part(1900)].join(".")],
+      ["a provider key of 600 characters", ["sk", part(600)].join("-")],
+      ["a provider key as long as a capture can be", ["sk", part(9900)].join("-")],
+      ["a hosting token of 600 characters", "gh" + "p_" + part(600)],
+      ["a chat token of 600 characters", "xo" + "xb-" + part(600)],
+      ["an access token of 600 characters", "fb_" + "pat_" + part(600)],
+    ])("removes %s whole", (_what, secret) => {
+      expect(redactSecrets(`a ${secret} b`)).toEqual(whole);
+    });
+
+    it("removes a labelled value whole, however long it is", () => {
+      const value = part(4999) + "1";
+      expect(redactSecrets(`password: ${value} b`)).toEqual({
+        text: "password: [removed: looked like a secret] b",
+        removed: 1,
+      });
+      expect(redactSecrets(`secret="${part(9000)}1" b`).text).toBe("secret=[removed: looked like a secret] b");
+    });
+
+    // The wider bounds and the long-token pattern, tried on text made to make
+    // each of them read as far as it can and then fail.
+    it.each<[string, string]>([
+      ["long token starts cut short of the limit", repeated("-eyJ", 2040) + " "],
+      ["a token's first two parts, with no third", `eyJ${part(12)}.${part(9000)} `],
+      ["long quoted values with no closing quote", `secret='${part(9000)} `],
+      ["long values closed by the wrong quote", `token="${part(9000)}' `],
+      ["key prefixes with a long tail", `sk-${part(9000)} `],
+    ])("finishes quickly on %s", (_name, unit) => {
+      const input = repeated(unit, 200_000);
+      const started = performance.now();
+      redactSecrets(input);
+      expect(performance.now() - started).toBeLessThan(1000);
+    });
+
+    it("removes an unfinished key block to the end of the text", () => {
+      const open = ["-----BEGIN ", "PRIVATE KEY-----"].join("");
+      expect(redactSecrets(`note ${open}\n${"A".repeat(9000)}`)).toEqual({
+        text: "note [removed: looked like a secret]",
+        removed: 1,
+      });
+    });
+  });
+
   it("leaves ordinary text untouched", () => {
     const plain = "Book the boiler service for Tuesday and email the landlord.";
     expect(redactSecrets(plain)).toEqual({ text: plain, removed: 0 });

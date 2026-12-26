@@ -21,6 +21,14 @@ import { captureProcessUrl } from "../_lib/own-address.js";
  * What the capture becomes follows her setting for Slack, through the same
  * intake rules as every other route. This function never creates a card.
  *
+ * The signature proves the request came from Slack. It does not say who
+ * clicked: anyone in a workspace that has the app can use the shortcut. So a
+ * card may be added without review only when the request names the owner's
+ * own Slack user and workspace (SLACK_OWNER_USER_ID, SLACK_OWNER_TEAM_ID).
+ * A message from anyone else is still captured, for review only, and the
+ * reply Slack shows them says nothing about her settings. With either
+ * variable unset, every message is treated that way.
+ *
  * Setup: create a Slack app with a Message Shortcut whose Request URL is this
  * endpoint; put its Signing Secret in SLACK_SIGNING_SECRET (Vercel env).
  */
@@ -52,6 +60,24 @@ export function verifySlack(rawBody: string, signature: string | undefined, time
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether a signed message action was clicked by the owner, in her workspace.
+ * Both ids must be configured and both must match exactly. Exported for tests.
+ */
+export function isSlackOwner(
+  payload: { user?: { id?: unknown }; team?: { id?: unknown } },
+  ownerUserId: string | undefined,
+  ownerTeamId: string | undefined
+): boolean {
+  const owner = ownerUserId?.trim();
+  const team = ownerTeamId?.trim();
+  if (!owner || !team) return false;
+  const userId = payload.user?.id;
+  const teamId = payload.team?.id;
+  if (typeof userId !== "string" || typeof teamId !== "string") return false;
+  return userId === owner && teamId === team;
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -92,8 +118,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     type?: string;
     message?: { text?: string; ts?: string; permalink?: string };
     channel?: { id?: string; name?: string };
-    user?: { username?: string };
-    team?: { domain?: string };
+    user?: { id?: unknown; username?: string };
+    team?: { id?: unknown; domain?: string };
   };
   try {
     payload = JSON.parse(payloadRaw);
@@ -107,6 +133,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     res.status(200).json({});
     return;
   }
+
+  // Decided from the signed payload and the server's own configuration only.
+  const fromOwner = isSlackOwner(payload, process.env.SLACK_OWNER_USER_ID, process.env.SLACK_OWNER_TEAM_ID);
 
   const text = (payload.message?.text ?? "").trim();
   if (!text) {
@@ -167,8 +196,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
               capture_id: captureId,
               user_id: userId,
               internal_secret: process.env.CAPTURE_INTERNAL_SECRET,
-              // A signed request from her own Slack: the source's mode decides.
-              allow_auto_add: true,
+              // Her own Slack user in her own workspace: the source's mode
+              // decides. Anyone else: review only, whatever the mode.
+              allow_auto_add: fromOwner,
             }),
           }).catch((err) => console.error("Slack capture process trigger failed:", err))
         );
@@ -179,6 +209,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   } catch (err) {
     console.error("Slack capture unexpected error:", err);
     res.status(500).json({ error: "Internal error" });
+    return;
+  }
+
+  // Slack shows the reply to whoever used the shortcut. The replies below say
+  // what her settings are (Slack off, a channel ignored) and repeat the text
+  // as stored, so they are for her only. Anyone else gets one fixed line,
+  // the same whatever happened to the message.
+  if (!fromOwner) {
+    res.status(200).json({ response_type: "ephemeral", text: "Sent to FocusBoard." });
     return;
   }
 

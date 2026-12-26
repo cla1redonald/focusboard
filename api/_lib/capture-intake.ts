@@ -105,23 +105,37 @@ export function sourceKey(source: CaptureSource, sourceId: string): string {
 
 // ── Metadata ───────────────────────────────────────────────────────────────────
 
+/** The size of a value as stored (UTF-8 bytes of its JSON), or Infinity when it cannot be written as JSON. */
+function jsonBytes(value: unknown): number {
+  try {
+    const json = JSON.stringify(value);
+    return json === undefined ? 0 : Buffer.byteLength(json, "utf8");
+  } catch {
+    return Infinity;
+  }
+}
+
 /**
  * Caller metadata, cleaned: plain object only, no fb_ keys (those are the
  * server's own markers and must not be forgeable), secrets removed from string
  * values, and dropped whole when it is larger than the column should hold.
+ *
+ * The size limit comes first, on the value as the caller sent it, so the
+ * patterns that look for secrets never run over text of unbounded length and
+ * an oversized value cannot get through by shrinking when a secret is removed.
+ * Each string is also cut to the limit before it is searched (a second guard:
+ * the first check already implies it). The size is checked again at the end,
+ * because the note left in place of a secret can be longer than the secret.
  */
 export function cleanMetadata(raw: unknown): Record<string, unknown> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  if (jsonBytes(raw) > MAX_METADATA_BYTES) return {};
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
     if (key.toLowerCase().startsWith("fb_")) continue;
-    out[key] = typeof value === "string" ? redactSecrets(value).text : value;
+    out[key] = typeof value === "string" ? redactSecrets(value.slice(0, MAX_METADATA_BYTES)).text : value;
   }
-  try {
-    if (JSON.stringify(out).length > MAX_METADATA_BYTES) return {};
-  } catch {
-    return {};
-  }
+  if (jsonBytes(out) > MAX_METADATA_BYTES) return {};
   return out;
 }
 

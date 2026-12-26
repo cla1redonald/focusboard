@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { FakeDb } from "../../src/app/memoryDb";
 import { normalizeCaptureSettings } from "../../src/app/captureRules";
 import {
+  MAX_METADATA_BYTES,
   cleanMetadata,
   defaultColumnId,
   expireDue,
@@ -113,6 +114,80 @@ describe("metadata and ids", () => {
     expect(cleanMetadata(["a"])).toEqual({});
     expect(cleanMetadata({ blob: "x".repeat(6000) })).toEqual({});
     expect(cleanMetadata({ a: 1, b: { c: 2 } })).toEqual({ a: 1, b: { c: 2 } });
+  });
+
+  // The limit is on what the caller sent. Checking it only after secrets are
+  // removed lets an oversized value through when removal shrinks it, and makes
+  // the server run its patterns over text of any length first.
+  describe("the metadata size limit", () => {
+    // Built at run time so the repo's secret scan has nothing to find in this file.
+    const pemStart = ["-----BEGIN ", "PRIVATE KEY-----"].join("");
+    const awsKey = (i: number) => ["AK", "IA", String(i).padStart(16, "0")].join("");
+    // Looks like the start of a token over and over, and never completes one:
+    // the slowest input for a pattern that looks for three dotted parts.
+    const crafted = (length: number) => "-eyJ".repeat(Math.ceil(length / 4)).slice(0, length);
+
+    it("is applied to the value as sent, before anything is removed from it", () => {
+      // 6,000 characters as sent; one short note once the key block is removed.
+      const raw = { note: `${pemStart}${"A".repeat(6000)}` };
+      expect(JSON.stringify(raw).length).toBeGreaterThan(MAX_METADATA_BYTES);
+      expect(cleanMetadata(raw)).toEqual({});
+      expect(prepare({ metadata: raw }).row.raw_metadata).toEqual({});
+    });
+
+    it("counts bytes, not characters", () => {
+      const raw = { note: "\u00e9".repeat(3000) };
+      expect(JSON.stringify(raw).length).toBeLessThan(MAX_METADATA_BYTES);
+      expect(cleanMetadata(raw)).toEqual({});
+    });
+
+    it("is checked again afterwards, because the note left in place of a secret can be longer than the secret", () => {
+      const raw = { note: Array.from({ length: 200 }, (_, i) => awsKey(i)).join(" ") };
+      expect(JSON.stringify(raw).length).toBeLessThan(MAX_METADATA_BYTES);
+      expect(cleanMetadata(raw)).toEqual({});
+    });
+
+    it("keeps metadata that is under the limit before and after", () => {
+      const raw = { subject: `key ${awsKey(1)}`, nested: { a: [1, 2] }, count: 3 };
+      expect(cleanMetadata(raw)).toEqual({
+        subject: "key [removed: looked like a secret]",
+        nested: { a: [1, 2] },
+        count: 3,
+      });
+    });
+
+    it("drops metadata that cannot be written as JSON", () => {
+      const loop: Record<string, unknown> = { a: 1 };
+      loop.self = loop;
+      expect(cleanMetadata(loop)).toEqual({});
+    });
+
+    it("drops a very long crafted string quickly, without running the patterns over it", () => {
+      const raw = { note: crafted(200_000), subject: "Agenda" };
+      const started = performance.now();
+      expect(cleanMetadata(raw)).toEqual({});
+      expect(prepare({ metadata: raw }).row.raw_metadata).toEqual({});
+      expect(performance.now() - started).toBeLessThan(500);
+    });
+
+    it("never hands the patterns a string longer than the limit", async () => {
+      const rules = await import("../../src/app/captureRules");
+      const seen: number[] = [];
+      const spy = vi.spyOn(rules, "redactSecrets").mockImplementation((text: string) => {
+        seen.push(text.length);
+        return { text, removed: 0 };
+      });
+      try {
+        cleanMetadata({ a: "x".repeat(MAX_METADATA_BYTES - 20), b: crafted(50_000) });
+        cleanMetadata({ a: "x".repeat(MAX_METADATA_BYTES * 4) });
+        cleanMetadata({ a: "x".repeat(100), b: "y".repeat(200) });
+      } finally {
+        spy.mockRestore();
+      }
+      // The small values were searched, so the check below is not passing on nothing.
+      expect(seen).toEqual(expect.arrayContaining([100, 200]));
+      expect(Math.max(0, ...seen)).toBeLessThanOrEqual(MAX_METADATA_BYTES);
+    });
   });
 
   it("falls back to in_app for a source it does not know", () => {

@@ -92,7 +92,12 @@ acts as Review for those callers. That is the CLI, the MCP server and the
 Cloudflare Worker, so it covers email, the Share Sheet shortcut, browser clips
 and WhatsApp forwards. Today Add when clear only adds cards from:
 
-- the Slack message shortcut,
+- the Slack message shortcut, and only when the person who used it is you:
+  the request must carry the Slack member ID and workspace ID set in
+  `SLACK_OWNER_USER_ID` and `SLACK_OWNER_TEAM_ID`. A message someone else sends
+  with the shortcut, or any message while those two are not set, waits in the
+  inbox. Slack tells that person only "Sent to FocusBoard.", never whether
+  Slack capture is off or the channel is on your ignore list,
 - the add-card webhook (`POST /api/webhook/add-card`, which counts as the
   `shortcut` source),
 - a caller of `POST /api/capture` that sends the webhook secret in the body or
@@ -172,7 +177,8 @@ kept: 7, 14, 30 or 90 days, or until you decide. The default is 30 days.
 ### Ignore list
 
 "Ignore things like this" on an inbox item adds its sender to your ignore list
-(for Slack, its channel, because the sender there is you). It also dismisses
+(for Slack, its channel, because the sender there is whoever used the shortcut,
+normally you). It also dismisses
 what the inbox has loaded from the same sender or channel. It acts at once, and
 the message that confirms it has an Undo for a few seconds: Undo takes the rule
 out again and puts back the captures that tap dismissed, as they were. A
@@ -292,14 +298,20 @@ Gmail on a time trigger and POSTs matching mail to the **Worker** (with
 
 ---
 
-## 3. Slack — copy text/link → quick capture
+## 3. Slack: the message shortcut, or copy and paste
 
-There is no Slack app and no message shortcut. Claire is a **non-admin** member
-of the Slack communities she's in, so she can't install an app there.
+There are two ways, and which one you have depends on the workspace.
 
-**Use it:** copy the message text (or copy the message link), then capture it
-via the **Apple Shortcut** (Share / paste) or in-app quick capture. It lands in
-the inbox like any other capture.
+**Where the FocusBoard Slack app is installed:** use the message shortcut
+("More actions" on a message, then the FocusBoard shortcut). It posts to
+`POST /api/slack/actions`, described in [API.md](API.md), and the capture
+follows your mode for Slack as set out under "A mode for each source" above.
+Installing an app needs the workspace's permission.
+
+**Where you cannot install an app** (a community you are a member of but do
+not run): copy the message text or the message link, then capture it via the
+**Apple Shortcut** (Share / paste) or in-app quick capture. It lands in the
+inbox like any other capture.
 
 ---
 

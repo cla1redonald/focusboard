@@ -208,23 +208,40 @@ export function matchIgnore(settings: CaptureSettings, source: CaptureSource, me
 const SECRET_NOTE = "[removed: looked like a secret]";
 const CARD_NOTE = "[removed: looked like a card number]";
 
+// Every repeat below has an upper bound, so the time taken grows in step with
+// the length of the text however it is written. Without one, text made to look
+// like the start of a token over and over ("-eyJ-eyJ-eyJ...") is read again
+// from each start to the end, which takes minutes for a megabyte.
+//
+// The bounds must not leave part of a secret behind either. A capture is cut
+// to 10,000 characters before it is searched (MAX_CONTENT in the API), so a
+// pattern that cannot fail once it has started reads up to 10,000: whatever
+// fits in a capture goes whole. Only two bounds are lower, because raising
+// them would bring the slow case back: the first part of a token (2,048), and
+// a key block (16,384, already past the limit). A token with a longer first
+// part is caught by the pattern after it.
 const SECRET_PATTERNS: RegExp[] = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g,
-  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{20,}/g,
-  /\b[srp]k_(?:live|test)_[A-Za-z0-9]{16,}/g,
-  /\bgh[pousr]_[A-Za-z0-9]{30,}/g,
-  /\bgithub_pat_[A-Za-z0-9_]{30,}/g,
-  /\bxox[abeprs]-[A-Za-z0-9-]{10,}/g,
+  // A key block to its end marker, or to the end of the text when it has none.
+  // Past the bound with neither in reach, the bounded stretch is still removed.
+  /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----(?:[\s\S]{0,16384}?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)|[\s\S]{0,16384})/g,
+  /\beyJ[A-Za-z0-9_-]{10,2048}\.[A-Za-z0-9_-]{10,10000}\.[A-Za-z0-9_-]{6,10000}/g,
+  // What the pattern above cannot read: a token whose first part is longer
+  // than its bound. Any unbroken run this long that starts like a token goes.
+  /\beyJ[A-Za-z0-9_.-]{2048,10000}/g,
+  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{20,10000}/g,
+  /\b[srp]k_(?:live|test)_[A-Za-z0-9]{16,10000}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{30,10000}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{30,10000}/g,
+  /\bxox[abeprs]-[A-Za-z0-9-]{10,10000}/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
-  /\bAIza[0-9A-Za-z_-]{30,}/g,
-  /\bfb_(?:pat|oat|ort)_[A-Za-z0-9_-]{16,}/g,
+  /\bAIza[0-9A-Za-z_-]{30,10000}/g,
+  /\bfb_(?:pat|oat|ort)_[A-Za-z0-9_-]{16,10000}/g,
 ];
 
 // "password: hunter2" keeps the label and loses the value. The value must look
 // like a credential (a digit, or long) so "token: please resend" is left alone.
 const LABELLED_SECRET =
-  /\b(pass(?:word|wd|code)?|pwd|secret|api[ _-]?key|(?:access|auth|bearer|refresh)[ _-]?token|token)\b(\s*[:=]\s*)(["']?)([^\s"']{6,})\3/gi;
+  /\b(pass(?:word|wd|code)?|pwd|secret|api[ _-]?key|(?:access|auth|bearer|refresh)[ _-]?token|token)\b(\s{0,40}[:=]\s{0,40})(["']?)([^\s"']{6,10000})\3/gi;
 
 /**
  * Whether a run of digits starts and is sized like a payment card. The check

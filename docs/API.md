@@ -228,7 +228,7 @@ Capture raw content. The handler authenticates itself (priority: **PAT > OAuth a
 |-------|----------|-------|
 | `content` | yes | trimmed, truncated to 10,000 chars |
 | `source` | no | one of `email`, `slack`, `shortcut`, `browser`, `whatsapp`, `in_app` (default; invalid → `in_app`) |
-| `metadata` | no | object; dropped if its JSON serializes over 5 KB. Keys starting `fb_` are removed (the server uses them for its own markers). `from`, `channel`, `subject` and `url` or `permalink` are what the inbox shows as the item's origin |
+| `metadata` | no | object; dropped whole if its JSON is over 5,120 bytes as sent, or again after secret-looking strings are removed from its string values. Keys starting `fb_` are removed (the server uses them for its own markers). `from`, `channel`, `subject` and `url` or `permalink` are what the inbox shows as the item's origin |
 | `source_id` | no | the id the source gave the message. A second capture with the same `source` and `source_id` is dropped. Also read from `metadata.source_id` and `metadata.message_id` |
 | `secret` | conditional | webhook secret — only when not using a Bearer token |
 
@@ -473,7 +473,11 @@ Slack message-action endpoint ("right-click a message → Add to FocusBoard"). S
 
 **Auth:** Slack v0 request signature (`x-slack-signature` / `x-slack-request-timestamp`) verified against `SLACK_SIGNING_SECRET`, with a 5-minute replay window. The body is `payload=<url-encoded JSON>` (`message_action`). Captures the message text for `FOCUSBOARD_USER_ID` (source `slack`), idempotent on `team:channel:message-ts`, so the same message captured twice is stored once. A message stored out of sight (Slack off, or the channel ignored) does not hold that key, so capturing it again after the setting changes stores it as new. Non-`message_action` interactions are ack'd `200`. Bad signature → `401`.
 
-The capture goes through the same intake as `POST /api/capture`: the owner's mode for Slack and the ignore list apply (ignore rules for Slack match on the channel), the channel name and message link are kept so the inbox can show where it came from, and a new capture that needs reading is sent to `POST /api/capture/process` (with `allow_auto_add: true`, since the shortcut is the owner acting) when the request came in on one of FocusBoard's own addresses. The reply Slack shows says when the capture was not added to the inbox because Slack capture is switched off or the channel is ignored.
+The capture goes through the same intake as `POST /api/capture`: the owner's mode for Slack and the ignore list apply (ignore rules for Slack match on the channel), the channel name and message link are kept so the inbox can show where it came from, and a new capture that needs reading is sent to `POST /api/capture/process` when the request came in on one of FocusBoard's own addresses. The reply Slack shows the owner says when the capture was not added to the inbox because Slack capture is switched off or the channel is ignored.
+
+**Who may have a card added without review.** The signature proves the request came from Slack. It does not say who clicked: anyone in a workspace that has the app can use the shortcut. The handler sends `allow_auto_add: true` only when `payload.user.id` equals `SLACK_OWNER_USER_ID` and `payload.team.id` equals `SLACK_OWNER_TEAM_ID`. A signed request from anyone else is still captured, with `allow_auto_add: false`, so it waits in the inbox whatever the mode for Slack is. If either variable is not set, every Slack capture is review only.
+
+**What the person who clicked is told.** Slack shows the handler's reply to whoever used the shortcut. The replies that describe the owner's settings (Slack switched off, the channel ignored) and the one that repeats the stored text are sent only when the two IDs match. Anyone else gets one fixed line, `Sent to FocusBoard.`, whatever happened to the message. While the two variables are not set, the owner gets that line too.
 
 ### `POST /api/feedback/submit`
 
@@ -559,8 +563,12 @@ Mutation/read responses wrap this as `{ card: { ...slimCard, version } }` (and `
 | `CAPTURE_INTERNAL_SECRET` | Shared secret authenticating the internal `POST /api/capture/process` trigger |
 | `ANTHROPIC_API_KEY` | Required for the capture AI extraction pipeline |
 | `SLACK_SIGNING_SECRET` | Slack request-signature verification for `POST /api/slack/actions` |
+| `SLACK_OWNER_USER_ID` | The owner's Slack member ID (starts with `U`). With `SLACK_OWNER_TEAM_ID`, decides whether a Slack capture may be added without review. Optional: without both, Slack captures are review only |
+| `SLACK_OWNER_TEAM_ID` | The ID of the owner's Slack workspace (starts with `T`). See `SLACK_OWNER_USER_ID` |
 
 **Finding your User ID:** Supabase dashboard → Authentication → Users → copy the UID.
+
+**Finding your Slack IDs:** in Slack, open your profile, choose the three dots, then "Copy member ID". The workspace ID is the part starting with `T` in the workspace's web address (`app.slack.com/client/T.../...`).
 
 See [SUPABASE.md](./SUPABASE.md) for database setup.
 
