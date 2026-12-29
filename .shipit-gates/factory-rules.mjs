@@ -4,16 +4,18 @@
 // Paths no thread may name and no patch may touch, in any repo. Matched case-insensitively, because
 // macOS and Windows checkouts are.
 export const PROTECTED = [
-  /^\.github\//, /^\.shipit-gates\//, /^\.claude(-plugin)?\//, /^\.factory\//, /^\.vscode\//, /^\.husky\//,
+  /^\.github\//, /^\.shipit-gates\//, /(^|\/)\.claude(-plugin)?\//, /^\.factory\//, /(^|\/)\.vscode\//, /(^|\/)\.husky\//,
   /(^|\/)\.git(\/|$)/, /(^|\/)\.git(attributes|modules|ignore)$/, /(^|\/)\.(npmrc|yarnrc(\.yml)?|nvmrc|mcp\.json)$/,
-  /(^|\/)(claude|agents|gemini|skill|mandatory)(\.local)?\.md$/, /^\.cursor\//, /(^|\/)\.cursorrules$/, /^(hooks|agents|gates)\//, /(^|\/)codeowners$/,
+  /(^|\/)(claude|agents|gemini|skill|mandatory)(\.local)?\.md$/, /(^|\/)\.cursor\//, /(^|\/)\.cursorrules$/, /^(hooks|agents|gates)\//, /(^|\/)codeowners$/,
   /(^|\/)\.env(\.|$)/, /(^|\/)(package|package-lock|npm-shrinkwrap)\.json$/, /(^|\/)(yarn|pnpm-lock|bun)\.(lock|lockb|yaml)$/,
-  /(^|\/)(vitest|vite|jest|playwright|eslint|babel|postcss|tailwind)[^/]*\.(config|setup|workspace)\.[a-z]+$/,
+  /(^|\/)(next|vitest|vite|jest|playwright|eslint|babel|postcss|tailwind)[^/]*\.(config|setup|workspace)\.[a-z]+$/,
   /(^|\/)(tsconfig[^/]*\.json|vercel\.(json|ts)|factory\.config\.json|makefile|dockerfile)$/,
 ].map((re) => new RegExp(re.source, 'i'));
 export const isProtected = (path, config) =>
   PROTECTED.some((re) => re.test(path)) || (config.protected ?? []).some((p) => new RegExp(p, 'i').test(path));
 
+// Criteria a test has to prove. The others are seen in the running app or on the deployed site.
+export const TESTED = new Set(['unit', 'e2e', 'eval']);
 export const DOCS_RE = '^(README\\.md|HISTORY\\.md|CHANGELOG\\.md|docs/)';
 export const TEST_RE = '(\\.(test|spec)\\.[A-Za-z0-9]+$|(^|/)(__tests__|__mocks__|__snapshots__)/)';
 // Records of the past. They were true when written, so nothing later makes them stale.
@@ -44,7 +46,9 @@ export function readJunit(xml, file) {
   const text = xml.replace(/<!--[\s\S]*?-->/g, '').replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '');
   const cases = [], suites = [];
   let cur = null;
-  const isFile = (n) => n === file || n.endsWith(`/${file}`);
+  // Runners write the path in full, from the repo's root, or from the app's own folder ("tests/a.test.ts" for
+  // "web/tests/a.test.ts"). Read as a test's name, a file that failed to load would look like a test that later went missing.
+  const isFile = (n) => n === file || n.endsWith(`/${file}`) || (n !== '' && file.endsWith(`/${n}`));
   for (const m of text.matchAll(/<(\/?)(testsuite|testcase|failure|error|skipped)(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>/g)) {
     const [, close, tag, attrs] = m, single = attrs.trimEnd().endsWith('/');
     const name = (attrs.match(/\sname="([^"]*)"/)?.[1] ?? '').replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&amp;', '&');
