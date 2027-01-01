@@ -39,7 +39,7 @@ Most kanban tools assume you have a team and a backlog. Focusboard assumes you h
 
 ### Views
 - Work/Personal swimlanes (collapsible, separately filtered)
-- Timeline (Gantt-style) by column, urgency, or flat
+- Timeline (Gantt-style) by column, urgency, or flat. When there is nothing to draw by column or by urgency, the panel reads "No cards to show"
 - Metrics dashboard — completed cards, cycle time, WIP violations
 - Filter bar — search, column, tag, due date, blocker status. The Filters button counts the kinds of filter in use, so that two tags count once
 
