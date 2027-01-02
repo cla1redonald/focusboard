@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "run": "small-67",
+  "base": "83a573afd4b0ada3ed591f871fc0fa3f0c3956e1",
+  "criteria": [
+    {
+      "id": "AC1",
+      "verifier": "unit",
+      "route": null
+    },
+    {
+      "id": "AC2",
+      "verifier": "unit",
+      "route": null
+    }
+  ],
+  "docs": [],
+  "threads": [
+    {
+      "id": "T1",
+      "files": [
+        "src/components/TimelinePanel.tsx",
+        "README.md"
+      ],
+      "tests": [
+        "src/components/TimelinePanel.test.tsx"
+      ],
+      "red": "c0686d2f7405f5ce0a0fc22f04adbe3c5c6def26",
+      "proves": [
+        {
+          "criterion": "AC1",
+          "file": "src/components/TimelinePanel.test.tsx"
+        },
+        {
+          "criterion": "AC2",
+          "file": "src/components/TimelinePanel.test.tsx"
+        }
+      ]
+    }
+  ]
+}
