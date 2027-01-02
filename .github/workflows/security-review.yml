@@ -94,7 +94,12 @@ jobs:
           OPENS='^ (89 50 4e 47 0d 0a 1a 0a|ff d8 ff|47 49 46 38 3[79] 61|52 49 46 46( ..){4} 57 45 42 50|00 00 01 00|77 4f 46 (46|32)) '
           MB="$(git merge-base "$base" HEAD)"
           # Asked of the tree, not by rev-parse, which reads a name holding .. as a range and says the file is gone.
-          here() { [ -n "$(git --literal-pathspecs ls-tree HEAD -- "$1")" ]; }
+          here() { [[ "$(git --literal-pathspecs ls-tree HEAD -- "$1")" == 1* ]]; }   # a folder, 040000, is not the file
+          # A name alone proves nothing. Only an ordinary file, before and after, can count as a lockfile or a document: not
+          # a program, a link or a submodule. And a document is text.
+          plain() { ! { git --literal-pathspecs ls-tree HEAD -- "$1"; git --literal-pathspecs ls-tree "$MB" -- "$1"; } | grep -qv '^100644 '; }
+          lockfile() { [[ "$1" =~ (^|/)package-lock\.json$|\.lock$ ]] && plain "$1"; }
+          text() { plain "$1" && [[ "$(bytes "HEAD:$1") " != *" 00 "* ]]; }
           bytes() { git cat-file blob "$1" 2>/dev/null | head -c 8000 | od -An -v -tx1 | tr -s ' \n' ' '; }
           # The diff of one file. A deleted file with no NUL byte is text, and is read in full even if .gitattributes, which
           # the pull request can change, calls it binary.
@@ -139,25 +144,29 @@ jobs:
           WORDS='crypto|jwt|password|passwd|secret|credential|api_?key|cookie|csrf|oauth|service_role|\b(bearer|authorization|cors|redirect|postmessage|localstorage|child_process|eval|execsync|execfile|spawn|anthropic|openai|llm|mcp|prompts?|tool_use|tool_result)\b|innerhtml|process\.env|new Function'
           sensitive() {
             if printf '%s' "$1" | grep -qiE "$INSTRUCTIONS"; then return 0; fi
-            # A submodule brings code in whatever it is called, and .gitmodules says from where.
-            if { git --literal-pathspecs ls-tree HEAD -- "$1"; git --literal-pathspecs ls-tree "$MB" -- "$1"; } | grep -q '^160000 '; then return 0; fi
+            # A submodule brings code in whatever it is called, and .gitmodules says from where. So does a program.
+            if ! plain "$1" && [[ "$1" =~ \.(md|rst|lock)$|package-lock\.json$ || "$(git --literal-pathspecs ls-tree HEAD -- "$1")$(git --literal-pathspecs ls-tree "$MB" -- "$1")" == *160000* ]]; then return 0; fi
             if printf '%s' "$1" | grep -qiE "$DOCS"; then return 1; fi
             printf '%s' "$1" | grep -qiE "$PATHS" \
               || git --literal-pathspecs diff --ignore-submodules=none --text "$base...HEAD" -- "$1" | tr -d '\000' | grep -aE '^[+-]' | grep -aqiE "$WORDS"   # no NULs, so UTF-16 text is searched too
           }
-          git diff --ignore-submodules=none -z -M --name-status "$base...HEAD" -- . ':(exclude,glob)**/package-lock.json' ':(exclude,glob)**/*.lock' > "$W/changed" || no_diff
-          FILES=()
+          git diff --ignore-submodules=none -z -M --name-status "$base...HEAD" -- . > "$W/changed" || no_diff
+          FILES=(); LOCKS=()
           while IFS= read -r -d '' status && IFS= read -r -d '' f; do
             to=""; case "$status" in R*|C*) IFS= read -r -d '' to;; esac
-            if sensitive "$f" || { [ -n "$to" ] && sensitive "$to"; }; then
-              is_picture "$f" || FILES+=("$f")
-              [ -z "$to" ] || is_picture "$to" || FILES+=("$to")
-            fi
+            names=(); any=0
+            for n in "$f" "$to"; do
+              [ -n "$n" ] || continue
+              if lockfile "$n"; then LOCKS+=("$n"); continue; fi
+              names+=("$n"); sensitive "$n" && any=1
+            done
+            [ "$any" -eq 1 ] || continue
+            for n in "${names[@]}"; do is_picture "$n" || FILES+=("$n"); done
           done < "$W/changed"
 
           # Lockfiles are too long to send. A swapped package address in one is a real attack, so say it changed.
           lock=""
-          if [ -n "$(git diff --ignore-submodules=none --name-only "$base...HEAD" -- ':(glob)**/package-lock.json' ':(glob)**/*.lock')" ]; then
+          if [ "${#LOCKS[@]}" -gt 0 ]; then
             lock="A lockfile changed and was **not reviewed**. Check that it only changes the packages you expect."
           fi
 
