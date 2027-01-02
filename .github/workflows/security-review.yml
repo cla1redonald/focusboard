@@ -17,15 +17,14 @@ name: Security review
 # hard limit on that key.
 #
 # Only an answer that ends with a VERDICT line counts as a review. Anything else is NOT
-# REVIEWED, by file: no key, a spent limit, an outage, a fork PR (forks get no secrets). That
-# passes with a warning unless the repo variable SHIPIT_SECURITY_REQUIRED=true is set.
+# REVIEWED, by file, and FAILS the check: no key, a spent limit, an outage, a fork PR (forks get no
+# secrets). The repo variable SHIPIT_SECURITY_REQUIRED=false makes that a warning instead. Pictures
+# and fonts are named in the comment and do not fail it.
 #
 # A must-fix finding FAILS this check. To stop a merge, the check must also be required on the
 # default branch (Settings > Rules). SHIPIT_SECURITY_STRICT=false makes findings advisory.
 #
-# While it blocks, [no-security] in a commit message is refused: the author of a change must not be
-# able to switch off its review. If a finding is wrong, an admin merges past the check. In advisory
-# mode [no-security] skips the review, except on factory branches.
+# Nothing in a commit message can switch it off. If a finding is wrong, only an admin can merge past it.
 #
 # This is a copy of gates/ci-templates/security-review.yml in shipit-factory, where it is tested
 # (tests/security-review.sh). Change it there first.
@@ -48,7 +47,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      REQUIRED: ${{ vars.SHIPIT_SECURITY_REQUIRED || 'false' }}
+      # Anything that should have been reviewed and was not fails the check. Only the exact value 'false' turns that off,
+      # which leaves a NOT REVIEWED warning on a green check.
+      REQUIRED: ${{ vars.SHIPIT_SECURITY_REQUIRED == 'false' && 'false' || 'true' }}
       REVIEW_MODEL: ${{ vars.SHIPIT_SECURITY_MODEL || 'gpt-6.1-terra' }}
       # Fail on any [MUST-FIX] finding or VERDICT: MUST-FIX. Only the exact value 'false' turns it off.
       STRICT: ${{ vars.SHIPIT_SECURITY_STRICT == 'false' && 'false' || 'true' }}
@@ -65,7 +66,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           PR: ${{ github.event.pull_request.number }}
-          SHIPIT_FACTORY_BRANCH_RE: ${{ vars.SHIPIT_FACTORY_BRANCH_RE }}
           BASE_REF: ${{ github.base_ref }}
         run: |
           set +e +u +o pipefail   # aggregator: handle every error manually; never spurious-fail (GH defaults to set -e)
@@ -77,25 +77,42 @@ jobs:
           base="origin/$BASE_REF"
           git fetch -q origin "$BASE_REF" || true
           # If the diff cannot be read, every list below is empty and would look like nothing to review.
-          if ! git diff --name-only "$base...HEAD" >/dev/null 2>&1; then
-            gh pr comment "$PR" --body "## ⚠️ NOT REVIEWED: security review: the diff against $BASE_REF could not be read." || true
-            if [ "$REQUIRED" = "true" ]; then echo "::error title=NOT REVIEWED::The diff could not be read."; exit 1; fi
+          no_diff() {
+            gh pr comment "$PR" --body "## ⚠️ NOT REVIEWED: security review: the diff against $BASE_REF could not be read. This is not an outage at OpenAI. Press Re-run, and if it fails again, bring the branch up to date with $BASE_REF." || true
+            if [ "$REQUIRED" = "true" ]; then echo "::error title=NOT REVIEWED::The diff could not be read. This is not an outage at OpenAI. Press Re-run, and if it fails again, bring the branch up to date with $BASE_REF."; exit 1; fi
             echo "::warning title=NOT REVIEWED::The diff could not be read. This is not a pass."; exit 0
-          fi
+          }
+          git diff --name-only "$base...HEAD" >/dev/null 2>&1 || no_diff
 
-          # Conscious opt-out (mirror independent-review's [no-review]) -- for a verified false positive.
-          if git log --format='%B' "$base..HEAD" 2>/dev/null | grep -qiF '[no-security]'; then
-            # Refused on factory branches (factory design D12 / R2): the agent must not switch off its own review.
-            if printf '%s\n' "${GITHUB_HEAD_REF:-}" | grep -qE -- "${SHIPIT_FACTORY_BRANCH_RE:-^factory/}"; then
-              echo "::warning::[no-security] is refused on factory branch $GITHUB_HEAD_REF; reviewing anyway."
-            elif [ "$STRICT" = "true" ] || [ "$REQUIRED" = "true" ]; then
-              echo "::warning::[no-security] is refused while this check blocks; reviewing anyway."
-            else
-              echo "[no-security] override present in a commit message -- skipping security review."
-              gh pr comment "$PR" --body "Security review **skipped** via the \`[no-security]\` override." || true
-              exit 0
-            fi
-          fi
+          # Pictures and fonts, by file type. No model can read one, so they are named in the comment and do not fail the
+          # check. The file must open with the bytes of one of those types and hold a NUL byte, as they all do. Anything else
+          # with such a name is sent to the model, or fails the check if it cannot be read. A file that no model can read
+          # and that was deleted is treated the same way, whatever its name: nothing is left of it to read.
+          PICS=()
+          #       PNG                     JPEG     GIF                 WEBP                            ICO         WOFF and WOFF2
+          OPENS='^ (89 50 4e 47 0d 0a 1a 0a|ff d8 ff|47 49 46 38 3[79] 61|52 49 46 46( ..){4} 57 45 42 50|00 00 01 00|77 4f 46 (46|32)) '
+          bytes() { git cat-file blob "$1" 2>/dev/null | head -c 8000 | od -An -v -tx1 | tr -s ' \n' ' '; }
+          # unreadable: true if no model can read the diff in $d, and leaves the reason in $why. A single line of PART_CHARS or
+          # more cannot be split and still show what changed.
+          unreadable() {
+            if printf '%s\n' "$d" | grep -qE '^(Binary files .* differ|GIT binary patch)$'; then why="a binary file, which the model cannot read"
+            elif printf '%s\n' "$d" | grep -qE '^(new file mode|index [0-9a-f.]+) 160000$'; then why="a submodule, whose code is not in this diff"
+            elif printf '%s\n' "$d" | awk -v max="$PART_CHARS" 'length($0) >= max {f=1} END{exit !f}'; then why="it has a line too long to send"
+            else return 1; fi
+          }
+          is_picture() {
+            local b d why what="Picture or font"
+            if git rev-parse -q --verify "HEAD:$1" >/dev/null; then
+              [[ "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" =~ \.(png|jpe?g|gif|webp|ico|woff2?)$ ]] || return 1
+              b="$(bytes "HEAD:$1")"; [[ "$b" =~ $OPENS && "$b " == *" 00 "* ]] || return 1
+            else d="$(git --literal-pathspecs diff --no-renames "$base...HEAD" -- "$1")"; what="Unreadable deleted file"; unreadable || return 1; fi
+            PICS+=("$1"); echo "$what, not sent to the model: $(printf '%s' "$1" | tr '[:cntrl:]`' ' ')"
+          }
+          pic_note() {
+            [ "${#PICS[@]}" -gt 0 ] || return 0
+            printf '\n\n_%s picture or font file(s), or unreadable deleted file(s), changed. No model can read them, so look at them by hand (all named in the log):_\n' "${#PICS[@]}"
+            for f in "${PICS[@]:0:20}"; do printf -- '- `%s`\n' "$(printf '%s' "$f" | tr '[:cntrl:]`' ' ')"; done
+          }
 
           # --- PATH GATE ---
           # A file is reviewed if its path matches PATHS, or if it is not a document and its diff matches
@@ -111,13 +128,15 @@ jobs:
             printf '%s' "$1" | grep -qiE "$PATHS" \
               || git --literal-pathspecs diff --text "$base...HEAD" -- "$1" | grep -aE '^[+-]' | grep -aqiE "$WORDS"
           }
+          git diff -z -M --name-status "$base...HEAD" -- . ':(exclude,glob)**/package-lock.json' ':(exclude,glob)**/*.lock' > "$W/changed" || no_diff
           FILES=()
           while IFS= read -r -d '' status && IFS= read -r -d '' f; do
             to=""; case "$status" in R*|C*) IFS= read -r -d '' to;; esac
             if sensitive "$f" || { [ -n "$to" ] && sensitive "$to"; }; then
-              FILES+=("$f"); [ -z "$to" ] || FILES+=("$to")
+              is_picture "$f" || FILES+=("$f")
+              [ -z "$to" ] || is_picture "$to" || FILES+=("$to")
             fi
-          done < <(git diff -z -M --name-status "$base...HEAD" -- . ':(exclude,glob)**/package-lock.json' ':(exclude,glob)**/*.lock')
+          done < "$W/changed"
 
           # Lockfiles are too long to send. A swapped package address in one is a real attack, so say it changed.
           lock=""
@@ -127,7 +146,8 @@ jobs:
 
           if [ "${#FILES[@]}" -eq 0 ]; then
             echo "No security-sensitive files in the diff: security review skipped."
-            gh pr comment "$PR" --body "Security review skipped: no security-sensitive files in this diff. $lock" || true
+            gh pr comment "$PR" --body "Security review skipped: no security-sensitive files in this diff that a model can read. $lock$(pic_note)" || true
+            echo "::notice title=Review result::nothing to review, no security-sensitive files changed${lock:+. A lockfile changed and was not reviewed}"
             exit 0
           fi
           echo "Security-sensitive files: ${#FILES[@]}"
@@ -174,6 +194,31 @@ jobs:
           overall_ok=1
           reviewed=0; calls=0; tokens_in=0; tokens_out=0
           UNREVIEWED=()
+          # Why something was not reviewed, and so what to do: the service was down, it refused, or the file is the reason.
+          down=0; refused=0
+          advice() {
+            local a=""
+            if [ "$down" -gt 0 ]; then a="This looks like an outage at OpenAI, or its spending limit is used up, and not a fault in the change. Look at status.openai.com and the limit on the key, then press Re-run. What has already passed is not sent again."; fi
+            if [ "$refused" -gt 0 ]; then a="${a:+$a }OpenAI refused the request, or this run has no key. That does not look like an outage. Check the secret OPENAI_API_KEY and the name of the model, then press Re-run."; fi
+            if [ "${#UNREVIEWED[@]}" -gt $((down + refused)) ]; then a="${a:+$a }The comment gives a reason for each file${a:+ beyond those}, and it does not look like an outage. An answer that was cut off, or a file past this run's limits, may pass on a re-run. A file no model can read has to be changed or taken out. Failing that, a repo admin can check it by hand and merge past this check."; fi
+            printf '%s' "$a"
+          }
+          # Later pushes only pay for what changed. A diff that already got VERDICT: OK here is not sent again, so the
+          # model cannot raise a new opinion about old lines each time. The proof is a hash in this check's earlier
+          # comments, made with the API key, so nobody without the key can write one. A new model, prompt or diff
+          # gives a different hash. A diff with a MUST-FIX, or no verdict, is always sent again.
+          mark() { { printf '%s\n' "$KEY" "$REVIEW_MODEL" "$1" "$2"; printf '%s' "$KEY"; } | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; }
+          before=""; carried=0; MARKS=()
+          if [ -n "$KEY" ]; then
+            before="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" 2>/dev/null \
+              | jq -r '.[] | select(.user.login == "github-actions[bot]") | .body | scan("<!-- shipit-passed ([0-9a-f ]+) -->")[0]' 2>/dev/null | tr ' ' '\n')"
+          fi
+          # passed <system prompt> <user prompt>: true if this exact question was already answered OK. Leaves its hash in $m.
+          passed() {
+            m="$(mark "$1" "$2")"
+            [ "${#m}" -eq 64 ] && printf '%s\n' "$before" | grep -qxF "$m" || return 1
+            carried=$((carried+1)); reviewed=$((reviewed+1)); MARKS+=("$m")
+          }
           : > "$W/findings.md"
           # ask <system prompt> <user prompt>: one model call. The raw answer is left in $resp.
           ask() {
@@ -194,7 +239,7 @@ jobs:
           # It must be model output that ends with a VERDICT line. An error, an empty body or plain
           # text such as "OK" goes on the UNREVIEWED list and is never a pass.
           record() {
-            local name="$1" heading="$2" resp="$3" content verdict why=""
+            local name="$1" heading="$2" resp="$3" content verdict why="" bad=0
             content="$(printf '%s' "$resp" | jq -r '.choices[0].message.content | strings' 2>/dev/null)"
             # The last line only, not the string mid-prose (reviewing this very workflow would else
             # false-trip). Markdown around it, as in **VERDICT: OK**, is ignored.
@@ -203,10 +248,14 @@ jobs:
               if [ -n "$content" ]; then
                 why="the answer did not end with a VERDICT line, so it may be cut off"
               elif [ -z "$(printf '%s' "$resp" | tr -d '[:space:]')" ]; then
-                why="the model service sent nothing back"
+                why="the model service sent nothing back"; down=$((down+1))
               else
                 why="$(printf '%s' "$resp" | jq -r '(.error | objects | .message) // (.error | strings) // .message | strings' 2>/dev/null)"
                 [ -n "$why" ] || why="$resp"
+                # An answer with no finding in it is about this file. Anything that is not OpenAI's own error is an outage.
+                if printf '%s' "$resp" | jq -e '.choices' >/dev/null 2>&1; then :
+                elif [ -n "$KEY" ] && { ! printf '%s' "$resp" | jq -e '.error' >/dev/null 2>&1 || printf '%s' "$resp" | grep -qiE 'quota|billing|rate.?limit|overloaded|server.?error|had an error|unavailable|timed? ?out|try again'; }; then down=$((down+1))
+                else refused=$((refused+1)); fi
                 why="the model service answered: $(printf '%s' "$why" | tr '\n\r`<>@' '      ' | sed -E 's/sk-[^ ]*/[key]/g' | cut -c1-200)"
               fi
               UNREVIEWED+=("$name")
@@ -217,26 +266,26 @@ jobs:
               { echo "### $heading"; printf '%s\n' "$content"; echo; } >> "$W/findings.md"
             fi
             # A MUST-FIX verdict counts wherever it stands, even in an answer that is cut off or goes on after it.
-            if printf '%s\n' "$content" | tr -d '*`_[]' | grep -qiE '^[[:space:]]*VERDICT:[[:space:]]*MUST-FIX[[:space:].]*$'; then overall_ok=0; fi
+            if printf '%s\n' "$content" | tr -d '*`_[]' | grep -qiE '^[[:space:]]*VERDICT:[[:space:]]*MUST-FIX[[:space:].]*$'; then overall_ok=0; bad=1; fi
             # Strict mode: also trip on a [MUST-FIX] finding that LEADS a line, not a prose mention
             # such as "no [MUST-FIX] issues".
-            if [ "$STRICT" = "true" ] && printf '%s\n' "$content" | grep -qiE '^[[:space:]]*[-*>0-9.)( ]*\[MUST-FIX\]'; then overall_ok=0; fi
+            if [ "$STRICT" = "true" ] && printf '%s\n' "$content" | grep -qiE '^[[:space:]]*[-*#>0-9.)( ]*\[MUST-FIX\]'; then overall_ok=0; bad=1; fi
+            # Recorded as passed only on proof: the last line is VERDICT: OK, read the same way as above, and nothing in
+            # the answer reads as a must-fix, in any mode and however it is bracketed.
+            if [ "$bad" -eq 0 ] && [ "${#m}" -eq 64 ] && printf '%s\n' "$verdict" | grep -qiE '^[[:space:]]*VERDICT:[[:space:]]*OK[[:space:].]*$' \
+              && ! printf '%s\n' "$content" | tr -d '*`_[]' | grep -qiE 'VERDICT:[[:space:]]*MUST-FIX|^[^[:alnum:]]*([0-9]+[.)])?[^[:alnum:]]*MUST-FIX'; then MARKS+=("$m"); fi
           }
 
           for f in "${FILES[@]}"; do
             [ -n "$f" ] || continue
             # shown: the name as printed. A line break or backtick in it could break the comment or the log.
             shown="$(printf '%s' "$f" | tr '[:cntrl:]`' ' ')"
-            d="$(git --literal-pathspecs diff "$base...HEAD" -- "$f")"
+            d="$(git --literal-pathspecs diff --no-renames "$base...HEAD" -- "$f")"
             if [ -z "$d" ]; then UNREVIEWED+=("$shown"); printf '### `%s`\n**NOT REVIEWED**: its diff could not be read\n\n' "$shown" >> "$W/findings.md"; continue; fi
-            if printf '%s\n' "$d" | grep -qE '^(Binary files .* differ|GIT binary patch)$'; then
-              UNREVIEWED+=("$shown"); printf '### `%s`\n**NOT REVIEWED**: a binary file, which the model cannot read\n\n' "$shown" >> "$W/findings.md"; continue
+            if unreadable; then
+              UNREVIEWED+=("$shown"); printf '### `%s`\n**NOT REVIEWED**: %s\n\n' "$shown" "$why" >> "$W/findings.md"; continue
             fi
-            # Split on line ends into parts of at most PART_CHARS. A single line longer than that cannot be
-            # split and still show what changed, so the file is not reviewed.
-            if printf '%s\n' "$d" | awk -v max="$PART_CHARS" 'length($0) >= max {f=1} END{exit !f}'; then
-              UNREVIEWED+=("$shown"); printf '### `%s`\n**NOT REVIEWED**: it has a line too long to send\n\n' "$shown" >> "$W/findings.md"; continue
-            fi
+            # Split on line ends into parts of at most PART_CHARS.
             rm -rf "$W/parts"; mkdir "$W/parts"
             printf '%s\n' "$d" | awk -v max="$PART_CHARS" -v dir="$W/parts" '
               function put(s) { if (len + length(s) + 1 > max && len > 0) { n++; len = 0 } printf "%s\n", s > sprintf("%s/%04d", dir, n); len += length(s) + 1 }
@@ -245,10 +294,12 @@ jobs:
             for part in "$W"/parts/*; do
               i=$((i+1)); name="$shown"; note=""
               if [ "$total" -gt 1 ]; then name="$shown (part $i of $total)"; note=" (NOTE: this is part $i of $total of this file's diff; the other parts are reviewed separately)"; fi
+              question="$(printf 'Review this file diff%s.\nFile: %s\n\n```diff\n%s\n```' "$note" "$shown" "$(cat "$part")")"
+              if passed "$SYS" "$question"; then echo "Unchanged since it passed: $name"; continue; fi
               if [ "$calls" -ge "$MAX_CALLS" ] || [ "$SECONDS" -ge "$MAX_SECONDS" ]; then
                 UNREVIEWED+=("$name"); printf '### `%s`\n**NOT REVIEWED**: past the limit of %s model calls or %s seconds per run\n\n' "$name" "$MAX_CALLS" "$MAX_SECONDS" >> "$W/findings.md"; continue
               fi
-              ask "$SYS" "$(printf 'Review this file diff%s.\nFile: %s\n\n```diff\n%s\n```' "$note" "$shown" "$(cat "$part")")"
+              ask "$SYS" "$question"
               record "$name" "\`$name\`" "$resp"
             done
           done
@@ -257,7 +308,9 @@ jobs:
             if [ "${#UNREVIEWED[@]}" -gt 0 ] || [ "$reviewed" -eq 0 ]; then
               if [ "$reviewed" -eq 0 ]; then
                 echo "## ⚠️ NOT REVIEWED: security review"
-                echo "**No independent model reviewed the security-sensitive files in this PR.** A green \`security-review\` check does not mean it was looked at."
+                echo "**No independent model reviewed the security-sensitive files in this PR.**"
+                if [ "$REQUIRED" = "true" ]; then echo "That is why the \`security-review\` check is red."
+                else echo "A green \`security-review\` check does not mean it was looked at."; fi
               else
                 echo "## ⚠️ PARTLY NOT REVIEWED: security review"
               fi
@@ -266,6 +319,7 @@ jobs:
                 echo "Not reviewed:"
                 printf -- '- `%s`\n' "${UNREVIEWED[@]:0:50}"
                 if [ "${#UNREVIEWED[@]}" -gt 50 ]; then echo "- and $((${#UNREVIEWED[@]} - 50)) more, named in the log of the \`security-review\` check"; fi
+                echo; echo "**What to do.** $(advice)"
               else
                 echo "The diff held no files to send."
               fi
@@ -280,6 +334,7 @@ jobs:
               echo "_Mode: **advisory** — findings are informational and do **NOT** block the merge. Set repo var \`SHIPIT_SECURITY_STRICT=true\` to make \`[MUST-FIX]\` block._"
             fi
             if [ -n "$lock" ]; then echo; echo "$lock"; fi
+            pic_note
             echo
             cat "$W/findings.md"
           } > "$W/full.md"
@@ -287,7 +342,9 @@ jobs:
           {
             head -c 60000 "$W/full.md" | iconv -c -f UTF-8 -t UTF-8
             if [ "$(wc -c < "$W/full.md")" -gt 60000 ]; then printf '\n\n_Cut to fit a GitHub comment. The rest is in the log of the `security-review` check._\n'; sed 's/^/| /' "$W/full.md" >&2; fi
+            if [ "$carried" -gt 0 ]; then printf '\n_%s diff(s) passed on an earlier push and have not changed, so they were not sent again._\n' "$carried"; fi
             printf '\n_This run: %s model calls, %s tokens in, %s tokens out._\n' "$calls" "$tokens_in" "$tokens_out"
+            if [ "${#MARKS[@]}" -gt 0 ]; then printf '\n<!-- shipit-passed %s -->\n' "$(printf '%s\n' "${MARKS[@]}" | sort -u | head -60 | tr '\n' ' ' | sed 's/ $//')"; fi
           } > "$W/comment.md"
           gh pr comment "$PR" --body-file "$W/comment.md" || { echo "::warning title=Review comment not posted::The review is in this log instead."; sed 's/^/| /' "$W/comment.md"; }
 
@@ -303,11 +360,17 @@ jobs:
           if [ "${#UNREVIEWED[@]}" -gt 0 ]; then
             list="$(printf '%s, ' "${UNREVIEWED[@]}")"
             if [ "$REQUIRED" = "true" ]; then level=error; rc=1; else level=warning; fi
-            echo "::$level title=NOT REVIEWED::No security review of: ${list%, }. This is not a pass."
+            echo "::$level title=NOT REVIEWED::No security review of: ${list%, }. This is not a pass. $(advice)"
           elif [ "$reviewed" -eq 0 ]; then
             if [ "$REQUIRED" = "true" ]; then level=error; rc=1; else level=warning; fi
             echo "::$level title=NOT REVIEWED::The diff held no files to send to the reviewer. This is not a pass."
           elif [ "$overall_ok" -eq 1 ]; then
             echo "Security review: OK across $reviewed review(s)."
           fi
+          # Read back by `factory.mjs check`. A green check alone does not say that anything was reviewed.
+          if [ "${#UNREVIEWED[@]}" -gt 0 ] || [ "$reviewed" -eq 0 ]; then
+            if [ "$reviewed" -eq 0 ]; then result="NOT REVIEWED"; else result="PARTLY NOT REVIEWED"; fi
+          else result="reviewed"; fi
+          if [ "$overall_ok" -eq 0 ]; then result="must-fix found, $result"; fi
+          echo "::notice title=Review result::$result"
           exit "$rc"
