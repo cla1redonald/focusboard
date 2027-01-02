@@ -466,6 +466,12 @@ filterCards(cards, filter) {
 - Each swimlane is independently collapsible
 - Drag-and-drop between swimlanes supported
 
+### Styles
+
+- Tailwind v4, set up in `src/index.css`
+- It reads class names only from the app's own `.ts` and `.tsx` files in `src`. Tests, docs and the rest of the repo are left out, so text in them never becomes live CSS
+- A class used anywhere else, such as `index.html`, needs its own `@source` line there
+
 ### Dark Mode
 
 - Three theme modes: Light, Dark, System (follows OS preference)

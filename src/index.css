@@ -1,5 +1,16 @@
-@import "tailwindcss";
+/* Tailwind reads only the app's own source: source(none) turns off its default, which is every file in the
+   repo. Otherwise a class name in a README or a test becomes live CSS, and one line could hide the whole app.
+   The four lines are what `@import "tailwindcss"` stands for; written short, source(none) leaves a stray
+   import in the built CSS. Keep @source below the imports: an @import after any other rule is dropped. */
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/preflight.css" layer(base);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
 @import url("https://fonts.googleapis.com/css2?family=Playfair+Display:wght@500;600;700&family=Inter:wght@400;500;600;700&display=swap");
+@source "./**/*.{ts,tsx}";
+@source not "./**/*.{test,spec}.{ts,tsx}";
+@source not "./**/{__tests__,__mocks__,__snapshots__}/**";
+@source not "./test/**";
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* =====================================================================
