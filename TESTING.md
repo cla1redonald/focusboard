@@ -262,6 +262,19 @@ Tests run automatically on:
   run: npm run test:run
 ```
 
+### Model reviews on a pull request
+
+Two checks send a pull request to an OpenAI model, because Claude wrote most of the code. `review` reads every change except docs and lockfiles, however small. `security-review` reads only security-sensitive files. Both are copies of the workflows in `shipit-factory`, where their tests are. They need the repo secret `OPENAI_API_KEY`, and each push is a paid run.
+
+- **Something that should have been reviewed and was not is red.** The message says whether it looks like an outage and what to do. Nothing in a commit message skips either check.
+- **A must-fix is red.** For `review` that depends on the repo variable `SHIPIT_REVIEW_STRICT` being `true`. Without it, the finding is posted and the check stays green.
+- **Pictures and fonts (png, jpg, jpeg, gif, webp, ico, woff, woff2) and deleted binary files** are named in the comment and stay green. Any other binary file, such as a PDF, is red. A change of only docs and pictures is not sent to `review`.
+
+| Repo variable | Should be | What it does |
+|---|---|---|
+| `SHIPIT_REVIEW_STRICT` | `true` | A must-fix fails `review`. |
+| `SHIPIT_REVIEW_REQUIRED`, `SHIPIT_SECURITY_REQUIRED` | not set | Set to `false` in a long outage, so an unreviewed change is a warning. Remove it afterwards. |
+
 ## Debugging Tests
 
 ### Run Single Test
