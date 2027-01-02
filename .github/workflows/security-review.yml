@@ -74,15 +74,16 @@ jobs:
           KEY="$OPENAI_API_KEY"; unset OPENAI_API_KEY
           REVIEW_MODEL="${REVIEW_MODEL#openai/}"   # GitHub Models wrote its names as openai/<model>
           W="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/review.XXXXXX")" || { echo "::error::No folder for working files."; exit 1; }
-          base="origin/$BASE_REF"
-          git fetch -q origin "$BASE_REF" || true
+          base="refs/remotes/origin/$BASE_REF"   # in full: a tag called origin/main would win over the short name
+          git fetch -q origin "+refs/heads/$BASE_REF:$base" || true
           # If the diff cannot be read, every list below is empty and would look like nothing to review.
           no_diff() {
             gh pr comment "$PR" --body "## ⚠️ NOT REVIEWED: security review: the diff against $BASE_REF could not be read. This is not an outage at OpenAI. Press Re-run, and if it fails again, bring the branch up to date with $BASE_REF." || true
             if [ "$REQUIRED" = "true" ]; then echo "::error title=NOT REVIEWED::The diff could not be read. This is not an outage at OpenAI. Press Re-run, and if it fails again, bring the branch up to date with $BASE_REF."; exit 1; fi
             echo "::warning title=NOT REVIEWED::The diff could not be read. This is not a pass."; exit 0
           }
-          git diff --name-only "$base...HEAD" >/dev/null 2>&1 || no_diff
+          # Every diff below says --ignore-submodules=none, because .gitmodules can tell git to leave a submodule out.
+          git diff --ignore-submodules=none --name-only "$base...HEAD" >/dev/null 2>&1 || no_diff
 
           # Pictures and fonts, by file type. No model can read one, so they are named in the comment and do not fail the
           # check. The file must open with the bytes of one of those types and hold a NUL byte, as they all do. Anything else
@@ -100,7 +101,7 @@ jobs:
           file_diff() {
             local text=()
             here "$1" || [[ "$(bytes "$MB:$1") " == *" 00 "* ]] || text=(--text)
-            git --literal-pathspecs diff --no-renames ${text[@]+"${text[@]}"} "$base...HEAD" -- "$1"
+            git --literal-pathspecs diff --ignore-submodules=none --no-renames ${text[@]+"${text[@]}"} "$base...HEAD" -- "$1"
           }
           # unreadable: true if no model can read the diff in $d, and leaves the reason in $why. A single line of PART_CHARS or
           # more cannot be split and still show what changed.
@@ -116,7 +117,7 @@ jobs:
               [[ "$(git --literal-pathspecs ls-tree HEAD -- "$1")" == 100644* ]] || return 1   # one marked as a program is not a picture
               [[ "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" =~ \.(png|jpe?g|gif|webp|ico|woff2?)$ ]] || return 1
               b="$(bytes "HEAD:$1")"; [[ "$b" =~ $OPENS && "$b " == *" 00 "* ]] || return 1
-              b="$(bytes "$MB:$1")"; [ -z "${b// /}" ] || [[ "$b" =~ $OPENS && "$b " == *" 00 "* ]] || return 1   # what it replaces, too
+              b="$(bytes "$MB:$1")"; [ -z "$(git --literal-pathspecs ls-tree "$MB" -- "$1")" ] || [[ "$b" =~ $OPENS && "$b " == *" 00 "* ]] || return 1   # what it replaces, too
             else d="$(file_diff "$1")"; what="Deleted binary file"; unreadable && [[ "$why" == "a binary file"* ]] || return 1; fi
             PICS+=("$1"); echo "$what, not sent to the model: $(printf '%s' "$1" | tr '[:cntrl:]`' ' ')"
           }
@@ -134,15 +135,17 @@ jobs:
           # of a sensitive path does not hide it. --text scans a file that .gitattributes marks as binary.
           DOCS='\.(md|rst)$'
           INSTRUCTIONS='(^|/)((claude|agents|skill|gemini)(\.local)?|copilot-instructions|[^/]*\.instructions|[^/]*prompt[^/]*)\.(md|txt)$|(^|/)\.(cursor|windsurf|cline)rules$|(^|/)(\.claude|\.cursor|\.windsurf|\.clinerules|agents?|prompts?|skills)/'
-          PATHS='(^|/)(api|ai|server|functions|supabase|\.github|\.husky)/|auth|token|session|middleware|password|secret|credential|crypto|permission|cors|webhook|agent|prompt|mcp|llm|\.sql$|(^|/)(package\.json|\.npmrc|requirements[^/]*\.txt|pyproject\.toml|dockerfile[^/]*|vercel\.json|\.env[^/]*|[^/]*\.config\.[a-z]+)$'
+          PATHS='(^|/)(api|ai|server|functions|supabase|\.github|\.husky)/|auth|token|session|middleware|password|secret|credential|crypto|permission|cors|webhook|agent|prompt|mcp|llm|\.sql$|(^|/)(\.gitmodules|package\.json|\.npmrc|requirements[^/]*\.txt|pyproject\.toml|dockerfile[^/]*|vercel\.json|\.env[^/]*|[^/]*\.config\.[a-z]+)$'
           WORDS='crypto|jwt|password|passwd|secret|credential|api_?key|cookie|csrf|oauth|service_role|\b(bearer|authorization|cors|redirect|postmessage|localstorage|child_process|eval|execsync|execfile|spawn|anthropic|openai|llm|mcp|prompts?|tool_use|tool_result)\b|innerhtml|process\.env|new Function'
           sensitive() {
             if printf '%s' "$1" | grep -qiE "$INSTRUCTIONS"; then return 0; fi
+            # A submodule brings code in whatever it is called, and .gitmodules says from where.
+            if { git --literal-pathspecs ls-tree HEAD -- "$1"; git --literal-pathspecs ls-tree "$MB" -- "$1"; } | grep -q '^160000 '; then return 0; fi
             if printf '%s' "$1" | grep -qiE "$DOCS"; then return 1; fi
             printf '%s' "$1" | grep -qiE "$PATHS" \
-              || git --literal-pathspecs diff --text "$base...HEAD" -- "$1" | grep -aE '^[+-]' | grep -aqiE "$WORDS"
+              || git --literal-pathspecs diff --ignore-submodules=none --text "$base...HEAD" -- "$1" | tr -d '\000' | grep -aE '^[+-]' | grep -aqiE "$WORDS"   # no NULs, so UTF-16 text is searched too
           }
-          git diff -z -M --name-status "$base...HEAD" -- . ':(exclude,glob)**/package-lock.json' ':(exclude,glob)**/*.lock' > "$W/changed" || no_diff
+          git diff --ignore-submodules=none -z -M --name-status "$base...HEAD" -- . ':(exclude,glob)**/package-lock.json' ':(exclude,glob)**/*.lock' > "$W/changed" || no_diff
           FILES=()
           while IFS= read -r -d '' status && IFS= read -r -d '' f; do
             to=""; case "$status" in R*|C*) IFS= read -r -d '' to;; esac
@@ -154,7 +157,7 @@ jobs:
 
           # Lockfiles are too long to send. A swapped package address in one is a real attack, so say it changed.
           lock=""
-          if [ -n "$(git diff --name-only "$base...HEAD" -- ':(glob)**/package-lock.json' ':(glob)**/*.lock')" ]; then
+          if [ -n "$(git diff --ignore-submodules=none --name-only "$base...HEAD" -- ':(glob)**/package-lock.json' ':(glob)**/*.lock')" ]; then
             lock="A lockfile changed and was **not reviewed**. Check that it only changes the packages you expect."
           fi
 
@@ -214,7 +217,7 @@ jobs:
             local a=""
             if [ "$down" -gt 0 ]; then a="This looks like an outage at OpenAI, or its spending limit is used up, and not a fault in the change. Look at status.openai.com and the limit on the key, then press Re-run. What has already passed is not sent again."; fi
             if [ "$refused" -gt 0 ]; then a="${a:+$a }OpenAI refused the request, or this run has no key. That does not look like an outage. Check the secret OPENAI_API_KEY and the name of the model, then press Re-run."; fi
-            if [ "${#UNREVIEWED[@]}" -gt $((down + refused)) ]; then a="${a:+$a }The comment gives a reason for each file${a:+ beyond those}, and it does not look like an outage. An answer that was cut off, or a file past this run's limits, may pass on a re-run. A file no model can read has to be changed or taken out. Failing that, a repo admin can check it by hand and merge past this check."; fi
+            if [ "${#UNREVIEWED[@]}" -gt $((down + refused)) ]; then a="${a:+$a }The comment gives a reason for each file${a:+ beyond those}, and it does not look like an outage. An answer that was cut off, or a file past this run's limits, may pass on a re-run. A line too long to send needs line breaks. A type of file no model can read has to be taken out, or, for \`review\`, have its folder listed in \`.github/review-skip\` on the main branch. Failing that, a repo admin can check it by hand and merge past this check."; fi
             printf '%s' "$a"
           }
           # Later pushes only pay for what changed. A diff that already got VERDICT: OK here is not sent again, so the
@@ -222,7 +225,7 @@ jobs:
           # comments, made with the API key, so nobody without the key can write one. A new model, prompt or diff
           # gives a different hash. A diff with a MUST-FIX, or no verdict, is always sent again.
           mark() { { printf '%s\n' "$KEY" "$REVIEW_MODEL" "$1" "$2"; printf '%s' "$KEY"; } | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; }
-          before=""; carried=0; MARKS=()
+          before=""; carried=0; MARKS=(); OLD=()
           if [ -n "$KEY" ]; then
             before="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" 2>/dev/null \
               | jq -r '.[] | select(.user.login == "github-actions[bot]") | .body | scan("<!-- shipit-passed ([0-9a-f ]+) -->")[0]' 2>/dev/null | tr ' ' '\n')"
@@ -231,7 +234,7 @@ jobs:
           passed() {
             m="$(mark "$1" "$2")"
             [ "${#m}" -eq 64 ] && printf '%s\n' "$before" | grep -qxF "$m" || return 1
-            carried=$((carried+1)); reviewed=$((reviewed+1)); MARKS+=("$m")
+            carried=$((carried+1)); reviewed=$((reviewed+1)); OLD+=("$m")
           }
           : > "$W/findings.md"
           # ask <system prompt> <user prompt>: one model call. The raw answer is left in $resp.
@@ -304,6 +307,9 @@ jobs:
             printf '%s\n' "$d" | awk -v max="$PART_CHARS" -v dir="$W/parts" '
               function put(s) { if (len + length(s) + 1 > max && len > 0) { n++; len = 0 } printf "%s\n", s > sprintf("%s/%04d", dir, n); len += length(s) + 1 }
               { put($0) }'
+            if [ "$(cat "$W"/parts/* 2>/dev/null)" != "$d" ]; then
+              UNREVIEWED+=("$shown"); printf '### `%s`\n**NOT REVIEWED**: its diff could not be split into parts\n\n' "$shown" >> "$W/findings.md"; continue
+            fi
             total="$(ls "$W/parts" | wc -l | tr -d ' ')"; i=0
             for part in "$W"/parts/*; do
               i=$((i+1)); name="$shown"; note=""
@@ -360,7 +366,10 @@ jobs:
             if [ "$(wc -c < "$W/full.md")" -gt 60000 ]; then printf '\n\n_Cut to fit a GitHub comment. The rest is in the log of the `security-review` check._\n'; sed 's/^/| /' "$W/full.md" >&2; fi
             if [ "$carried" -gt 0 ]; then printf '\n_%s diff(s) passed on an earlier push and have not changed, so they were not sent again._\n' "$carried"; fi
             printf '\n_This run: %s model calls, %s tokens in, %s tokens out._\n' "$calls" "$tokens_in" "$tokens_out"
-            if [ "${#MARKS[@]}" -gt 0 ]; then printf '\n<!-- shipit-passed %s -->\n' "$(printf '%s\n' "${MARKS[@]}" | sort -u | head -60 | tr '\n' ' ' | sed 's/ $//')"; fi
+            if [ $((${#MARKS[@]} + ${#OLD[@]})) -gt 0 ]; then
+              # New ones first: the 60 kept must not push out what this run paid for. Old ones are still in an earlier comment.
+              printf '\n<!-- shipit-passed %s -->\n' "$(printf '%s\n' ${MARKS[@]+"${MARKS[@]}"} ${OLD[@]+"${OLD[@]}"} | awk '!s[$0]++' | head -60 | tr '\n' ' ' | sed 's/ $//')"
+            fi
           } > "$W/comment.md"
           gh pr comment "$PR" --body-file "$W/comment.md" || { echo "::warning title=Review comment not posted::The review is in this log instead."; sed 's/^/| /' "$W/comment.md"; }
 
