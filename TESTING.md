@@ -268,7 +268,7 @@ Two checks send a pull request to an OpenAI model, because Claude wrote most of 
 
 - **Something that should have been reviewed and was not is red.** The message says whether it looks like an outage and what to do. Nothing in a commit message skips either check.
 - **A must-fix is red.** For `review` that depends on the repo variable `SHIPIT_REVIEW_STRICT` being `true`. Without it, the finding is posted and the check stays green.
-- **Pictures, fonts and unreadable deleted files** are named in the comment and stay green. A change of only docs and pictures is not sent to `review`.
+- **Pictures, fonts and deleted binary files** are named in the comment and stay green. A change of only docs and pictures is not sent to `review`.
 
 | Repo variable | Should be | What it does |
 |---|---|---|
